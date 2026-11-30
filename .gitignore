@@ -156,3 +156,4 @@ AGENTS.local.md
 
 .hermes/worktrees/
 build-looped/
+.venv-looped/

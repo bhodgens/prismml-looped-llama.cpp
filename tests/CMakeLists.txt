@@ -434,6 +434,12 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
+
+# qwen35-looped gate tests: slot math, config validation, T clamp,
+# rms_match/extrapolate algebra. RED (undefined symbols) until leaf 01.
+# Not wired into ctest: currently fails to link by design.
+llama_build(test-looped-config.cpp)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
