@@ -17,23 +17,43 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import struct
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "gguf-py"))
 
 import gguf  # noqa: E402
 
-try:
-    from safetensors.numpy import load_file as load_safetensors
-except ImportError:
-    from safetensors import safe_open  # type: ignore
+from safetensors import safe_open  # type: ignore
 
-    def load_safetensors(path):
-        out = {}
-        with safe_open(path, framework="numpy") as f:
-            for key in sorted(f.keys()):
+
+def load_safetensors(path):
+    # BF16-safe: safetensors.numpy.load_file dies on bfloat16 (numpy has no
+    # bfloat16 dtype). Read per-key; on BF16 keep a marker tuple and let the
+    # consumer pull the raw 2-byte payload via load_bf16_raw().
+    out = {}
+    with safe_open(path, framework="numpy") as f:
+        for key in sorted(f.keys()):
+            try:
                 out[key] = f.get_tensor(key)
-        return out
+            except TypeError:
+                out[key] = ("__BF16__", key, path)
+    return out
+
+
+def load_bf16_raw(name, path):
+    # safetensors little-endian layout: 8B n_hdr, json hdr, then data at
+    # header.data_offsets; BF16 payload is a raw uint16 view (no numpy dtype)
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(n))
+        base = 8 + n
+        info = hdr[name]
+        st, en = info["data_offsets"]
+        f.seek(base + st)
+        raw = f.read(en - st)
+    arr = np.frombuffer(raw, dtype=np.uint16)  # bit-identical BF16 payload
+    return arr.reshape(info["shape"][::-1])    # safetensors row-major -> ne view
 
 # C2 mapping (master C2): ckpt name prefix -> GGUF overlay prefix; the
 # remainder of the ckpt name is kept unchanged.
@@ -61,9 +81,9 @@ def c1_table(cfg, t_max):
         "qwen35_looped.loop.lora_targets": (str(cfg["lora_targets"]), V.STRING),
         "qwen35_looped.loop.coda_lora_rank": (int(cfg["coda_lora_rank"]), V.UINT32),
         "qwen35_looped.loop.coda_lora_layers": (int(cfg["coda_lora_layers"]), V.UINT32),
-        "qwen35_looped.loop.think_omega_t2": (float(cfg["think_omega_t2"]), V.FLOAT32),
-        "qwen35_looped.loop.think_omega_t3": (float(cfg["think_omega_t3"]), V.FLOAT32),
-        "qwen35_looped.loop.rms_match": (bool(cfg["rms_match"]), V.BOOL),
+        "qwen35_looped.loop.think_omega_t2": (float(cfg.get("think_omega_t2", 0.25)), V.FLOAT32),
+        "qwen35_looped.loop.think_omega_t3": (float(cfg.get("think_omega_t3", 0.15)), V.FLOAT32),
+        "qwen35_looped.loop.rms_match": (bool(cfg.get("rms_match", True)), V.BOOL),
     }
 
 
@@ -113,6 +133,15 @@ def main():
     if arch_field is None:
         sys.exit("error: base GGUF missing general.architecture")
     base_arch = arch_field.contents()
+    bc_field = reader.fields.get(f"{base_arch}.block_count")
+    if bc_field is not None:
+        base_block_count = int(bc_field.contents(0))
+    else:
+        # minimal fixture GGUFs omit block_count; derive from blk.N tensor names
+        import re as _re
+        blk_ids = {int(m.group(1)) for m in
+                   (_re.match(r"blk\.(\d+)\.", t.name) for t in reader.tensors) if m}
+        base_block_count = (max(blk_ids) + 1) if blk_ids else 0
 
     ckpt = load_safetensors(args.ckpt)
     meta = json.loads(Path(args.ckpt_json).read_text(encoding="utf-8"))
@@ -153,10 +182,45 @@ def main():
         overlay.append((gguf_name, arr))
         counts[gguf_name.split(".", 1)[0]] += 1
 
-    # Optional MTP sidecar tensors under their existing nextn names
-    # (also transposed to the GGUF ne convention).
+    # Optional MTP sidecar: HF-style 'mtp.*' names -> llama.cpp nextn names at
+    # blk.{n_layer} (deepseek-style MTP: fc=eh_proj, enorm, hnorm, standard block)
+    nl = base_block_count
+    MTP_MAP = {
+        "mtp.fc.weight":                        f"blk.{nl}.nextn.eh_proj.weight",
+        "mtp.norm.weight":                      f"blk.{nl}.nextn.enorm.weight",
+        "mtp.pre_fc_norm_hidden.weight":        f"blk.{nl}.nextn.hnorm.weight",
+        "mtp.layers.0.input_layernorm.weight":  f"blk.{nl}.attn_norm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight": f"blk.{nl}.attn_post_norm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight": f"blk.{nl}.attn_q_norm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight": f"blk.{nl}.attn_k_norm.weight",
+        "mtp.layers.0.self_attn.q_proj.weight": f"blk.{nl}.attn_q.weight",
+        "mtp.layers.0.self_attn.k_proj.weight": f"blk.{nl}.attn_k.weight",
+        "mtp.layers.0.self_attn.v_proj.weight": f"blk.{nl}.attn_v.weight",
+        "mtp.layers.0.self_attn.o_proj.weight": f"blk.{nl}.attn_output.weight",
+        "mtp.layers.0.mlp.gate_proj.weight":    f"blk.{nl}.ffn_gate.weight",
+        "mtp.layers.0.mlp.up_proj.weight":      f"blk.{nl}.ffn_up.weight",
+        "mtp.layers.0.mlp.down_proj.weight":    f"blk.{nl}.ffn_down.weight",
+    }
+    n_mtp_mapped = 0
     for name, arr in mtp.items():
-        overlay.append((name, np.ascontiguousarray(np.asarray(arr).T)))
+        is_bf16 = isinstance(arr, tuple) and arr[0] == "__BF16__"
+        if is_bf16:
+            _, real_name, src_path = arr
+            arr = load_bf16_raw(real_name, src_path)
+        if name in MTP_MAP:
+            gguf_name = MTP_MAP[name]          # HF 'mtp.*' layout (real sidecar)
+        elif name.startswith("blk."):          # already nextn-form (fixture/older)
+            gguf_name = name
+        else:
+            print(f"  mtp: no mapping for {name} - skipped")
+            continue
+        n_mtp_mapped += 1
+        arr = np.ascontiguousarray(np.asarray(arr).T)  # [out,in] -> ne [in,out]
+        if is_bf16:
+            # numpy has no bf16; widen to F32 (exact) - MTP tensors ignore --dtype
+            arr = arr.view(np.uint32) if False else (arr.astype(np.uint32) << 16).view(np.float32)
+        overlay.append((gguf_name, arr))
+    print(f"  mtp mapped tensors: {n_mtp_mapped}/{len(mtp)}")
 
     for name, arr in overlay:
         writer.add_tensor_info(name, arr.shape, arr.dtype, arr.nbytes)
