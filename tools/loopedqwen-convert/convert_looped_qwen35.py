@@ -100,8 +100,10 @@ def check_finite(arr, name):
         sys.exit(f"error: overlay tensor {name} has {bad} non-finite values; refusing conversion")
 
 
-def copy_base_kv(writer, reader):
-    """Copy base KVs into the output (arch string is rewritten separately)."""
+def copy_base_kv(writer, reader, base_arch="qwen35"):
+    """Copy base KVs into the output, rewriting '{base_arch}.*' keys to
+    'qwen35_looped.*' (the loader resolves KV names against the arch string)."""
+    prefix = base_arch + "."
     for field in reader.fields.values():
         if field.name == gguf.Keys.General.ARCHITECTURE or field.name.startswith("GGUF."):
             continue
@@ -110,7 +112,10 @@ def copy_base_kv(writer, reader):
         val = field.contents()
         if val is None:
             continue
-        writer.add_key_value(field.name, val, val_type, sub_type=sub_type)
+        name = field.name
+        if name.startswith(prefix):
+            name = "qwen35_looped." + name[len(prefix):]
+        writer.add_key_value(name, val, val_type, sub_type=sub_type)
 
 
 def main():
@@ -150,8 +155,10 @@ def main():
     mtp = load_safetensors(args.mtp) if args.mtp else {}
 
     writer = gguf.GGUFWriter(args.out, arch="qwen35_looped")
+    if args.mtp:
+        writer.add_uint32("qwen35_looped.nextn_predict_layers", 1)
     writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
-    copy_base_kv(writer, reader)
+    copy_base_kv(writer, reader, base_arch)
     for key, (val, vtype) in c1_table(cfg, t_max).items():
         writer.add_key_value(key, val, vtype)
 
@@ -172,11 +179,18 @@ def main():
             sys.exit(f"error: unmapped ckpt tensor name: {ckpt_name}")
         arr = np.asarray(ckpt[ckpt_name], dtype=np.float32)
         check_finite(arr, gguf_name)
+        # ckpt pass-conditional arrays store max_passes-1 = 7 slots; the runtime
+        # only addresses T_max-1 (loader sizes from loop.count), so slice to the
+        # first T_max-1 slots. Pass arrays are [slots, S] row-major -> gguf ne
+        # [S, slots]; slicing axis 0 keeps the layout.
+        if arr.ndim == 2 and arr.shape[0] == cfg["max_passes"] - 1 and \
+                gguf_name.endswith(("_pass", "_rem", "pass_delta", "rem_delta")):
+            arr = arr[: t_max - 1, :]
         # GGUF stores dims ne0..neN-1 = python shape reversed; the reader
         # reports the stored dims, so hand the writer the transposed view
         # (ckpt row-major [out,in] -> GGUF ne [in,out] convention matches
         # llama.cpp mul_mat layout and the gate's expected reader shapes).
-        arr = np.ascontiguousarray(arr.T)
+        arr = np.ascontiguousarray(arr)
         if args.dtype == "f16":
             arr = arr.astype(np.float16)
         overlay.append((gguf_name, arr))
@@ -184,13 +198,13 @@ def main():
 
     # Optional MTP sidecar: HF-style 'mtp.*' names -> llama.cpp nextn names at
     # blk.{n_layer} (deepseek-style MTP: fc=eh_proj, enorm, hnorm, standard block)
-    nl = base_block_count
+    nl = base_block_count + (t_max - 1) * (cfg["core_end"] - cfg["core_start"])
     MTP_MAP = {
         "mtp.fc.weight":                        f"blk.{nl}.nextn.eh_proj.weight",
         "mtp.norm.weight":                      f"blk.{nl}.nextn.enorm.weight",
         "mtp.pre_fc_norm_hidden.weight":        f"blk.{nl}.nextn.hnorm.weight",
         "mtp.layers.0.input_layernorm.weight":  f"blk.{nl}.attn_norm.weight",
-        "mtp.layers.0.post_attention_layernorm.weight": f"blk.{nl}.attn_post_norm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight": f"blk.{nl}.post_attention_norm.weight",
         "mtp.layers.0.self_attn.q_norm.weight": f"blk.{nl}.attn_q_norm.weight",
         "mtp.layers.0.self_attn.k_norm.weight": f"blk.{nl}.attn_k_norm.weight",
         "mtp.layers.0.self_attn.q_proj.weight": f"blk.{nl}.attn_q.weight",
@@ -207,7 +221,8 @@ def main():
         if is_bf16:
             _, real_name, src_path = arr
             arr = load_bf16_raw(real_name, src_path)
-        if name in MTP_MAP:
+        hf_layout = name in MTP_MAP
+        if hf_layout:
             gguf_name = MTP_MAP[name]          # HF 'mtp.*' layout (real sidecar)
         elif name.startswith("blk."):          # already nextn-form (fixture/older)
             gguf_name = name
@@ -215,7 +230,11 @@ def main():
             print(f"  mtp: no mapping for {name} - skipped")
             continue
         n_mtp_mapped += 1
-        arr = np.ascontiguousarray(np.asarray(arr).T)  # [out,in] -> ne [in,out]
+        if hf_layout:
+            # HF row-major [out,in] -> gguf ne [in,out]
+            arr = np.ascontiguousarray(np.asarray(arr).T)
+        else:
+            arr = np.ascontiguousarray(np.asarray(arr))
         if is_bf16:
             # numpy has no bf16; widen to F32 (exact) - MTP tensors ignore --dtype
             arr = arr.view(np.uint32) if False else (arr.astype(np.uint32) << 16).view(np.float32)

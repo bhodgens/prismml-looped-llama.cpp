@@ -135,11 +135,12 @@ def test_c2_tensor_names_and_shapes(base_gguf, synthetic_ckpt, tmp_path):
     reader = read_gguf(out)
     by_name = {t.name: t for t in reader.tensors}
 
-    # Every expected C2 overlay tensor present with the exact tiny-scale shape
+    # Every expected C2 overlay tensor present; reader ne = reversed(numpy
+    # shape) per gguf-py dim convention (real-ckpt orientation, no transpose)
     for name, shape in expected_c2.items():
         assert name in by_name, f"C2 tensor missing: {name}"
         got = list(by_name[name].shape)
-        assert got == shape, f"C2 tensor {name} shape {got} != expected {shape}"
+        assert got == list(reversed(shape)), f"C2 tensor {name} shape {got} != expected {list(reversed(shape))}"
 
     # No unprefixed ckpt-family names leak through (rename is mandatory)
     leaked = [
@@ -202,8 +203,8 @@ def test_mtp_tensors_present_with_flag(base_gguf, synthetic_ckpt, mtp_safetensor
     by_name = {t.name: t for t in reader.tensors}
     for name, shape in MTP_TENSORS.items():
         assert name in by_name, f"MTP tensor missing with --mtp: {name}"
-        assert [int(x) for x in by_name[name].shape] == [int(x) for x in shape], (
-            f"MTP tensor {name} shape {list(by_name[name].shape)} != {shape}"
+        assert [int(x) for x in by_name[name].shape] == [int(x) for x in reversed(shape)], (
+            f"MTP tensor {name} shape {list(by_name[name].shape)} != {list(reversed(shape))}"
         )
 
 
