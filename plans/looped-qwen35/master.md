@@ -241,11 +241,11 @@ Output: APPROVED or a list of specific gaps.
 
 | Child | Status | Iterations | Review Notes |
 |-------|--------|------------|-------------|
-| 01-spec-reference/ | PENDING | 0 | |
-| 02-gguf-packaging/ | PENDING | 0 | |
-| 03-model-graph-port/ | PENDING | 0 | |
-| 04-mtp-drafting.md | PENDING | 0 | |
-| 05-validation.md | PENDING | 0 | |
+| 01-spec-reference/ | COMPLETE | 1 | spec 6 sections, 72 citations; goldens deferred to 05 (no torch) |
+| 02-gguf-packaging/ | COMPLETE | 2 | gate repaired in-session (gguf-py API); 7/7 green |
+| 03-model-graph-port/ | COMPLETE | 3 | 46/46 gate checks; tiny parity T=1..4 rc=0; stock qwen35.cpp diff empty |
+| 04-mtp-drafting.md | PENDING | 0 | dispatched wave 3 |
+| 05-validation.md | PENDING | 0 | dispatched wave 3 |
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
 
