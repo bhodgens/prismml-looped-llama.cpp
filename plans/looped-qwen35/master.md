@@ -244,8 +244,8 @@ Output: APPROVED or a list of specific gaps.
 | 01-spec-reference/ | COMPLETE | 1 | spec 6 sections, 72 citations; goldens deferred to 05 (no torch) |
 | 02-gguf-packaging/ | COMPLETE | 2 | gate repaired in-session (gguf-py API); 7/7 green |
 | 03-model-graph-port/ | COMPLETE | 3 | 46/46 gate checks; tiny parity T=1..4 rc=0; stock qwen35.cpp diff empty |
-| 04-mtp-drafting.md | PENDING | 0 | dispatched wave 3 |
-| 05-validation.md | PENDING | 0 | dispatched wave 3 |
+| 04-mtp-drafting.md | COMPLETE | 1 | MTP routing + determinism harness; real-sidecar leg deferred (hardware) |
+| 05-validation.md | COMPLETE | 1 | 9-stage sweep ALL GREEN, idempotent, re-verified by orchestrator |
 
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED
 
