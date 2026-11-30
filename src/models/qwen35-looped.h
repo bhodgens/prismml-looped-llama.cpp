@@ -96,7 +96,8 @@ protected:
     ggml_tensor * create_loop_tensor(llama_model_loader & ml, const char * name,
             const std::initializer_list<int64_t> & ne, bool required);
     void load_proj_lora(llama_model_loader & ml, const char * prefix,
-            std::unordered_map<std::string, proj_lora> & dst, int idx, bool core_lora_base);
+            std::unordered_map<std::string, proj_lora> & dst, int idx, bool core_lora_base,
+            const char * module_seg, bool is_recr_slot);
 
     // Unrolled looped graph; reuses the stock qwen35 per-layer builders via the
     // protected shim in models.h (master C4).

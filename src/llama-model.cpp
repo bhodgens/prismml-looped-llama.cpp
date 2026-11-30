@@ -2172,6 +2172,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN3MOE:
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
+            case LLM_ARCH_QWEN35_LOOPED: // same folded-weight path as QWEN35; the loop overlay adds unfused mul_mats only
             case LLM_ARCH_QWEN3NEXT:
             case LLM_ARCH_DSPARK:
             case LLM_ARCH_GEMMA4:
