@@ -2619,10 +2619,16 @@ struct llama_model_qwen35 : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
 
+        // no-build ctor: member init only, for subclasses that reuse the builders
+        enum no_build { no_build_tag };
+        graph(const llama_model & model, const llm_graph_params & params, no_build);
+
         // device-dependent path choices, scanned once per graph build (not per layer)
         bool gdn_state_rows_dev_ok = true; // every GPU device is Metal: fused GDN may read state rows in place
         bool gdn_raw_gates_dev_ok  = true; // every device is CPU/Metal/CUDA/ROCm/MUSA: fused GDN takes raw gates
-    private:
+    protected:
+        // qwen35_looped subclasses this graph and reuses the per-layer builders
+        // (plans/looped-qwen35 leaf 01; smallest-diff private->protected shim)
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -2662,6 +2668,11 @@ struct llama_model_qwen35 : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+
+struct llama_model_qwen35_looped;
+
+#include "qwen35-looped.h"
 
 
 // Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states

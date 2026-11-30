@@ -3049,6 +3049,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_BAILINGMOE3 ||
         model.arch == LLM_ARCH_QWEN35 ||
         model.arch == LLM_ARCH_QWEN35MOE ||
+        model.arch == LLM_ARCH_QWEN35_LOOPED ||
         model.arch == LLM_ARCH_CLEF ||
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
@@ -3058,7 +3059,13 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_HY_V4) {
-        res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+        // qwen35_looped: the unrolled pass graph costs ~(passes/2) stack passes
+        // over the stock budget; scale by runtime pass count (default 1)
+        const uint32_t loop_mult = model.arch == LLM_ARCH_QWEN35_LOOPED
+            ? std::max<uint32_t>(1u, model.hparams.n_layer_all > model.hparams.n_layer()
+                                      ? model.hparams.n_layer_all / model.hparams.n_layer() : 1u)
+            : 1u;
+        res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors()) * loop_mult;
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft

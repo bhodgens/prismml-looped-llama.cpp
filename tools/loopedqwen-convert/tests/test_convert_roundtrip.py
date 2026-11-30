@@ -27,14 +27,17 @@ def field_scalar(reader, key):
     field = reader.fields.get(key)
     if field is None:
         return None
-    return field.contents[0]
+    return field.contents(0)
 
 
 def field_string(reader, key):
     field = reader.fields.get(key)
     if field is None:
         return None
-    return field.contents[0].tobytes().decode("utf-8")
+    val = field.contents(0)
+    if isinstance(val, bytes):
+        return val.decode("utf-8")
+    return str(val)
 
 
 def field_type(reader, key):
@@ -199,7 +202,7 @@ def test_mtp_tensors_present_with_flag(base_gguf, synthetic_ckpt, mtp_safetensor
     by_name = {t.name: t for t in reader.tensors}
     for name, shape in MTP_TENSORS.items():
         assert name in by_name, f"MTP tensor missing with --mtp: {name}"
-        assert list(by_name[name].shape) == shape, (
+        assert [int(x) for x in by_name[name].shape] == [int(x) for x in shape], (
             f"MTP tensor {name} shape {list(by_name[name].shape)} != {shape}"
         )
 

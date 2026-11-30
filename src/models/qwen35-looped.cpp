@@ -1,0 +1,629 @@
+// qwen35_looped: Bonsai 2.5 looping port (plans/looped-qwen35 leaf 01).
+// Forward-pass formulas: docs/looped-qwen35-spec.md, sections cited per builder.
+
+#include "qwen35-looped.h"
+
+#include "llama-impl.h"
+#include "llama-memory-recurrent.h"
+#include "llama-kv-cache.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+// ---------------------------------------------------------------------------
+// pure-math surface (C03-2 / master C4; consumed by tests/test-looped-config.cpp)
+// ---------------------------------------------------------------------------
+
+uint32_t looped_n_slots(uint32_t n_phys, uint32_t core_start, uint32_t core_end, uint32_t t_max) {
+    if (t_max == 0) {
+        return n_phys;
+    }
+    return n_phys + (t_max - 1) * (core_end - core_start);
+}
+
+uint32_t looped_layer_phys(uint32_t il, uint32_t n_phys, uint32_t core_start, uint32_t core_end) {
+    return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+}
+
+uint32_t looped_pass_of(uint32_t il, uint32_t n_phys, uint32_t core_span) {
+    return il < n_phys ? 0 : (il - n_phys) / core_span;
+}
+
+bool looped_validate_cfg(const loop_cfg * cfg) {
+    if (cfg == nullptr) {
+        return false;
+    }
+    if (cfg->runtime_t == 0 || cfg->rank == 0) {
+        return false;
+    }
+    if (cfg->core_start >= cfg->core_end || cfg->core_end > cfg->n_phys) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool ternary) {
+    if (runtime_t == 0) {
+        return 0;
+    }
+    uint32_t t = std::min(runtime_t, gguf_count);
+    if (ternary) {
+        t = std::min(t, 3u);
+    }
+    return t;
+}
+
+// rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n)
+void looped_rms_match(float * out, const float * m, const float * ref, int n) {
+    float ms = 0.0f;
+    float rs = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        ms += m[i] * m[i];
+        rs += ref[i] * ref[i];
+    }
+    const float scale = sqrtf(rs / n) / sqrtf(ms / n);
+    for (int i = 0; i < n; ++i) {
+        out[i] = m[i] * scale;
+    }
+}
+
+// extrapolate: pre = last + omega * (last - ref); out = rms_match(pre, last)
+void looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n) {
+    std::vector<float> pre(n);
+    for (int i = 0; i < n; ++i) {
+        pre[i] = m_last[i] + omega * (m_last[i] - ref[i]);
+    }
+    looped_rms_match(out, pre.data(), m_last, n);
+}
+
+// ---------------------------------------------------------------------------
+// placeholder arch/tensor enum ids (orchestrator integration point)
+// ---------------------------------------------------------------------------
+// Branch 02 owns the real llama-arch.h rows (LLM_ARCH_QWEN35_LOOPED after
+// QWEN35MOE; LLM_TENSOR_QW35_LOOP_* name rows byte-exact per master C1/C2).
+// Until that lands, this TU carries matching placeholder ids so the class
+// compiles standalone; integration = delete this block, the names below are
+// already referenced everywhere else in this file. Runtime key lookup uses raw
+// GGUF strings, so only the tensor-name rows gate execution, not compilation.
+
+// ---------------------------------------------------------------------------
+// config load (master C1; keys read as raw GGUF strings)
+// ---------------------------------------------------------------------------
+
+// row view of a [n_embd, n_slots] conditioning tensor
+static ggml_tensor * loop_cond_row(ggml_context * ctx0, ggml_tensor * t, int idx) {
+    return ggml_view_1d(ctx0, t, t->ne[0], idx * t->nb[1]);
+}
+
+void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
+    // stock qwen35 hparams first (rms eps, rope sections, ssm dims, rec layers)
+    llama_model_qwen35::load_arch_hparams(ml);
+
+    ml.get_key<uint32_t>("qwen35_looped.loop.start",         cfg.start, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.end",           cfg.end, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.count",         cfg.count, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.max_passes",    cfg.max_passes, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.mixer_rank",    cfg.mixer_rank, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.entry_rank",    cfg.entry_rank, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.lora_rank",     cfg.lora_rank, true);
+    ml.get_key<float>     ("qwen35_looped.loop.lora_alpha",  cfg.lora_alpha, true);
+    ml.get_key<std::string>("qwen35_looped.loop.lora_targets", cfg.lora_targets, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.coda_lora_rank",   cfg.coda_lora_rank, true);
+    ml.get_key<uint32_t>("qwen35_looped.loop.coda_lora_layers", cfg.coda_lora_layers, true);
+    ml.get_key<float>("qwen35_looped.loop.think_omega_t2", cfg.omega_t2, true);
+    ml.get_key<float>("qwen35_looped.loop.think_omega_t3", cfg.omega_t3, true);
+    ml.get_key<bool>("qwen35_looped.loop.rms_match", cfg.rms_match, true);
+
+    // n_layer_all here is still the physical block count (expansion below)
+    const uint32_t n_phys = hparams.n_layer_all;
+
+    loop_cfg check = { n_phys, cfg.start, cfg.end, cfg.count, cfg.mixer_rank };
+    if (!looped_validate_cfg(&check)) {
+        throw std::runtime_error(format("qwen35_looped: invalid loop config [%u, %u) count %u for %u layers",
+                    cfg.start, cfg.end, cfg.count, n_phys));
+    }
+
+    // master C5: expand the cache slots BEFORE load_tensors allocates layers
+    // and memory (inkling2 pattern). T_max scales: n_slots = n_phys + (T_max-1)*span.
+    const uint32_t n_slots = looped_n_slots(n_phys, cfg.start, cfg.end, cfg.count);
+    if (n_slots > (uint32_t) LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("qwen35_looped: %u cache slots exceed the maximum of %d", n_slots, LLAMA_MAX_LAYERS));
+    }
+
+    hparams.n_layer_all = n_slots;
+    for (uint32_t il = n_phys; il < n_slots; ++il) {
+        const uint32_t p = looped_layer_phys(il, n_phys, cfg.start, cfg.end);
+        hparams.n_head_arr[il]        = hparams.n_head_arr[p];
+        hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
+        hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
+        hparams.n_ff_exp_arr[il]      = hparams.n_ff_exp_arr[p];
+        hparams.n_expert_used_arr[il] = hparams.n_expert_used_arr[p];
+        hparams.is_swa_impl[il]       = hparams.is_swa_impl[p];
+        hparams.is_recr_impl[il]      = hparams.is_recr_impl[p];
+    }
+
+    LLAMA_LOG_INFO("%s: loop core [%u, %u) T_max %u max_passes %u, %u physical -> %u cache slots\n",
+            __func__, cfg.start, cfg.end, cfg.count, cfg.max_passes, n_phys, n_slots);
+}
+
+// ---------------------------------------------------------------------------
+// overlay tensor load (master C2)
+// ---------------------------------------------------------------------------
+
+ggml_tensor * llama_model_qwen35_looped::create_loop_tensor(llama_model_loader & ml,
+        const char * name, const std::initializer_list<int64_t> & ne, bool required) {
+    // verify shape against the file when present
+    const ggml_tensor * meta = ml.get_tensor_meta(name);
+    if (meta == nullptr) {
+        if (required) {
+            throw std::runtime_error(format("qwen35_looped: missing loop tensor '%s'", name));
+        }
+        return nullptr;
+    }
+    int64_t n_file = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        n_file *= meta->ne[i];
+    }
+    int64_t n_exp = 1;
+    bool check = false;
+    for (int64_t v : ne) {
+        check = true; // any declared dim means "verify"
+        n_exp *= v;
+    }
+    if (check && n_file != n_exp) {
+        throw std::runtime_error(format("qwen35_looped: tensor '%s' has wrong element count: expected %lld, got %lld",
+                    name, (long long) n_exp, (long long) n_file));
+    }
+    GGML_UNUSED(ne);
+    GGML_UNUSED(required);
+    // name-string probing only; real creation happens through the enum-driven
+    // create_tensor at each load site (see load_arch_tensors)
+    return nullptr;
+}
+
+void llama_model_qwen35_looped::load_proj_lora(llama_model_loader & ml, const char * prefix,
+        std::unordered_map<std::string, proj_lora> & dst, int idx, bool core_lora_base) {
+    static const char * projs[] = {
+        "in_proj_a", "in_proj_b", "in_proj_qkv", "out_proj",
+        "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj",
+    };
+    const llm_tensor t_a  = core_lora_base ? LLM_TENSOR_QW35_LOOP_CORE_LORA_A : LLM_TENSOR_QW35_LOOP_CODA_LORA_A;
+    const llm_tensor t_b  = core_lora_base ? LLM_TENSOR_QW35_LOOP_CORE_LORA_B : LLM_TENSOR_QW35_LOOP_CODA_LORA_B;
+    const llm_tensor t_pd = LLM_TENSOR_QW35_LOOP_CORE_PASS_DELTA;
+    const llm_tensor t_rd = LLM_TENSOR_QW35_LOOP_CORE_REM_DELTA;
+    const bool has_deltas = core_lora_base;
+    // probe existence by raw name (presence), then create through the enum
+    // table with the proj.kind riding the suffix: str() = base + "." + suffix
+    for (const char * proj : projs) {
+        const std::string sa = std::string(proj) + ".lora_a";
+        if (ml.get_tensor_meta(tn(t_a, sa.c_str(), idx).str().c_str()) == nullptr) {
+            continue;
+        }
+        // shapes come from the file meta: rank and proj dims vary per proj;
+        // passing empty ne makes check_tensor_dims's shape loop index out of range
+        proj_lora l;
+        const ggml_tensor * ma = ml.get_tensor_meta(tn(t_a, sa.c_str(), idx).str().c_str());
+        l.a = create_tensor(ml, tn(t_a, sa.c_str(), idx), { ma->ne[0], ma->ne[1] }, TENSOR_NOT_REQUIRED);
+        const ggml_tensor * mb = ml.get_tensor_meta(tn(t_b, (std::string(proj) + ".lora_b").c_str(), idx).str().c_str());
+        if (mb != nullptr) {
+            l.b = create_tensor(ml, tn(t_b, (std::string(proj) + ".lora_b").c_str(), idx), { mb->ne[0], mb->ne[1] }, TENSOR_NOT_REQUIRED);
+        }
+        if (has_deltas) {
+            const ggml_tensor * mp = ml.get_tensor_meta(tn(t_pd, (std::string(proj) + ".pass_delta").c_str(), idx).str().c_str());
+            const ggml_tensor * mr = ml.get_tensor_meta(tn(t_rd, (std::string(proj) + ".rem_delta").c_str(), idx).str().c_str());
+            if (mp != nullptr) {
+                l.pass_delta = create_tensor(ml, tn(t_pd, (std::string(proj) + ".pass_delta").c_str(), idx), { mp->ne[0], mp->ne[1] }, TENSOR_NOT_REQUIRED);
+            }
+            if (mr != nullptr) {
+                l.rem_delta = create_tensor(ml, tn(t_rd, (std::string(proj) + ".rem_delta").c_str(), idx), { mr->ne[0], mr->ne[1] }, TENSOR_NOT_REQUIRED);
+            }
+        }
+        dst[proj] = l;
+    }
+}
+
+void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
+    // stock trunk first (physical layers 0..n_layer-1). Pin n_layer_all to the
+    // physical count during the stock call: stock loops [n_layer, n_layer_all)
+    // as MTP blocks, but our expanded slots are loop cache slots (aliased from
+    // physical weights below), not MTP blocks. n_layer_nextn is 0 here (no
+    // nextn KV in a looped GGUF), so compute physical from the loop config.
+    const uint32_t expanded = hparams.n_layer_all;
+    const uint32_t n_phys_layers = expanded - (cfg.count - 1) * (cfg.end - cfg.start);
+    hparams.n_layer_all = n_phys_layers;
+    LLAMA_LOG_INFO("%s: pin n_layer_all=%u n_layer=%u nextn=%u\n", __func__,
+            hparams.n_layer_all, hparams.n_layer(), hparams.n_layer_nextn);
+    llama_model_qwen35::load_arch_tensors(ml);
+    LLAMA_LOG_INFO("%s: stock trunk done\n", __func__);
+    hparams.n_layer_all = expanded;
+
+    const int64_t n_embd = hparams.n_embd;
+    const uint32_t n_phys = hparams.n_layer_all - (cfg.count - 1) * (cfg.end - cfg.start);
+    const uint32_t span = cfg.end - cfg.start;
+    const uint32_t n_pass_slots = cfg.count - 1;
+
+    // workspace entry (C2 loop_ws.*) - enum-driven creation
+    ws_entry_a     = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_ENTRY_A),          { 2*n_embd, (int64_t) cfg.entry_rank }, 0);
+    ws_entry_b     = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_ENTRY_B),          { (int64_t) cfg.entry_rank, n_embd }, 0);
+    ws_norm_a      = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_NORM_A),           { n_embd }, 0);
+    ws_norm_s      = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_NORM_S),           { n_embd }, 0);
+    ws_g_mix_base  = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_MIX_BASE),       { n_embd }, 0);
+    ws_g_mix_pass  = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_MIX_PASS),       { n_embd, (int64_t) n_pass_slots }, 0);
+    ws_g_mix_rem   = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_MIX_REM),        { n_embd, (int64_t) n_pass_slots }, 0);
+    ws_g_state_base = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_STATE_BASE),  { n_embd }, 0);
+    ws_g_state_pass = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_STATE_PASS),  { n_embd, (int64_t) n_pass_slots }, 0);
+    ws_g_state_rem  = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_WS_G_STATE_REM),   { n_embd, (int64_t) n_pass_slots }, 0);
+
+    // per core step mixer (C2 loop_core.N.mixer.*)
+    core.resize(span);
+    core_lora.resize(span);
+    for (uint32_t i = 0; i < span; ++i) {
+        auto & c = core[i];
+        c.mix_a       = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_A, i),       { n_embd, (int64_t) cfg.mixer_rank }, 0);
+        c.mix_b       = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_B, i),       { (int64_t) cfg.mixer_rank, n_embd }, 0);
+        c.mix_norm    = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_NORM, i),        { n_embd }, 0);
+        c.gamma       = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA, i),       { n_embd }, 0);
+        c.gamma_pass  = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_PASS, i),  { n_embd, (int64_t) n_pass_slots }, 0);
+        c.gamma_rem   = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_REM, i),   { n_embd, (int64_t) n_pass_slots }, 0);
+        c.delta_kappa = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_DELTA_KAPPA, i), { n_embd }, 0);
+        c.dkappa_pass = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_PASS, i), { n_embd, (int64_t) n_pass_slots }, 0);
+        c.dkappa_rem  = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_REM, i),  { n_embd, (int64_t) n_pass_slots }, 0);
+
+        load_proj_lora(ml, "loop_core", core_lora[i], (int) i, true);
+    }
+
+    // coda lora (C2 loop_coda.N.<proj>.*, NOT pass-gated)
+    coda_lora.resize(cfg.coda_lora_layers);
+    for (uint32_t j = 0; j < cfg.coda_lora_layers; ++j) {
+        load_proj_lora(ml, "loop_coda", coda_lora[j], (int) j, false);
+    }
+
+    // share the physical weights into every virtual cache slot (inkling2
+    // post_arch_tensors pattern): the stock per-layer builders then work
+    // verbatim with il = virtual slot (weights aliased, cache per slot)
+    for (uint32_t il = n_phys; il < hparams.n_layer_all; ++il) {
+        layers[il] = layers[looped_layer_phys(il, n_phys, cfg.start, cfg.end)];
+    }
+
+    LLAMA_LOG_INFO("%s: loop overlay loaded: ws %d, core %d, coda %d\n",
+            __func__, (int) (ws_entry_a != nullptr), (int) core.size(), (int) coda_lora.size());
+}
+
+// ---------------------------------------------------------------------------
+// graph (master C4; formulas per spec sections 1-6)
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(const llm_graph_params & params) const {
+    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+        // MTP on the looped graph is leaf 04; delegate to the stock builder
+        return llama_model_qwen35::build_arch_graph(params);
+    }
+    return std::make_unique<graph>(*this, params);
+}
+
+// no-build base ctor (protected shim in models.h): shared member init only
+llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_params & params, no_build) :
+    llm_build_delta_net_base(params), model(model) {}
+
+llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_graph_params & params) :
+    llama_model_qwen35::graph(model, params, no_build{}) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+
+    // device scan for the GDN path choices (mirror of the stock ctor body)
+    for (const auto & ldev : model.devices) {
+        if (ldev.dev == nullptr) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ldev.dev);
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (reg_name == nullptr) {
+            gdn_state_rows_dev_ok = false;
+            gdn_raw_gates_dev_ok  = false;
+            break;
+        }
+        const bool is_gpu = ggml_backend_dev_type(ldev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+            ggml_backend_dev_type(ldev.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        if (is_gpu && strcmp(reg_name, "MTL") != 0) {
+            gdn_state_rows_dev_ok = false;
+        }
+        if (strcmp(reg_name, "MTL") != 0 && strcmp(reg_name, "CUDA") != 0 &&
+                strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "MUSA") != 0 &&
+                strcmp(reg_name, "CPU") != 0) {
+            gdn_raw_gates_dev_ok = false;
+        }
+    }
+
+    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections_m);
+    inp_pos_m = build_inp_pos();
+
+    // runtime T knob (T8): env override, clamped per C03-2; hard cap 3 on ternary
+    const bool ternary = model.tok_embd && model.tok_embd->type == GGML_TYPE_PTQ1_0;
+    uint32_t t = looped_clamp_passes(m.cfg.count, m.cfg.count, ternary);
+    if (const char * env = getenv("LLAMA_LOOPED_PASSES")) {
+        const uint32_t req = (uint32_t) atoi(env);
+        const uint32_t clamped = looped_clamp_passes(req, m.cfg.count, ternary);
+        if (clamped == 0 && req != 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_LOOPED_PASSES=%u rejected, using %u\n", __func__, req, t);
+        } else {
+            t = clamped;
+        }
+    }
+    passes = (int) t;
+    LLAMA_LOG_INFO("%s: looped graph passes = %d\n", __func__, passes);
+
+    // per spec section 3: max_slot = T_max - 2 when configured, pass slots clamp
+    const uint32_t span = m.cfg.end - m.cfg.start;
+    const int max_slot = m.cfg.count >= 2 ? (int) m.cfg.count - 2 : 0;
+    const int m_loop_n_phys = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
+
+    // thinking flag: off -> omega_eff 0 -> LoopCD short-circuits (spec section 4)
+    bool thinking = getenv("LLAMA_LOOPED_THINKING") == nullptr ||
+        strcmp(getenv("LLAMA_LOOPED_THINKING"), "0") != 0;
+
+    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+    cb(inpL, "model.input_embed", -1);
+
+    auto * inp = build_inp_mem_hybrid();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    std::vector<ggml_tensor *> h_capture(cparams.n_capture_layers, nullptr);
+    const bool narrow_last = crop_before_nextn(inp_out_ids);
+
+    // one full decoder block at cache slot il (weights aliased to layer_phys);
+    // mirrors the stock qwen35 graph body verbatim
+    auto run_layer = [&](ggml_tensor * cur, int il) -> ggml_tensor * {
+        res->t_layer_inp[il] = cur;
+        ggml_tensor * inpSA = cur;
+
+        ggml_tensor * tmp = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(tmp, "attn_norm", il);
+        ggml_build_forward_expand(gf, tmp);
+
+        ggml_tensor * out;
+        if (hparams.is_recr(il)) {
+            out = build_layer_attn_linear(inp->get_recr(), tmp, il);
+        } else {
+            out = build_layer_attn(inp->get_attn(), tmp, inp_pos_m, sections_m, il);
+        }
+
+        // NOTE: stock crops the last layer's output here (narrow_last). The looped
+        // graph defers the crop to after result_norm so per-pass outputs keep full
+        // token width (crop_after_nextn below).
+
+        out = ggml_add(ctx0, out, inpSA);
+        cb(out, "attn_residual", il);
+
+        ggml_tensor * ffn_residual = out;
+        ggml_tensor * attn_post_norm = build_norm(out, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        cb(attn_post_norm, "attn_post_norm", il);
+
+        out = build_layer_ffn(attn_post_norm, il);
+        cb(out, "ffn_out", il);
+
+        out = ggml_add(ctx0, out, ffn_residual);
+        cb(out, "post_ffn", il);
+
+        out = build_cvec(out, il);
+        cb(out, "l_out", il);
+
+        for (uint32_t c = 0; c < cparams.n_capture_layers; ++c) {
+            if (cparams.capture_layer_idx[c] == il) {
+                h_capture[c] = out;
+                cb(out, "h_capture", il);
+            }
+        }
+        return out;
+    };
+
+    // per-token RMS ratio helper (eps 1e-6 inside the sqrt, per loop_guards):
+    // returns x scaled to the RMS of ref
+    auto rms_match = [&](ggml_tensor * x, ggml_tensor * ref) -> ggml_tensor * {
+        ggml_tensor * inv_ref = ggml_div(ctx0, ggml_rms_norm(ctx0, ref, 1e-6f), ref);
+        return ggml_div(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), inv_ref);
+    };
+
+    // ---- prelude: layers 0..core_start-1 (physical slots) ----
+    ggml_tensor * cur = inpL;
+    for (int il = 0; il < (int) m.cfg.start; ++il) {
+        cur = run_layer(cur, il);
+    }
+    ggml_tensor * anchor = cur; // spec: anchor = hidden after layer core_start-1
+
+    // ---- pass 0: frozen core, no adapters/mixer/gate (spec section 3) ----
+    for (uint32_t i = 0; i < span; ++i) {
+        cur = run_layer(cur, (int) m.cfg.start + i);
+    }
+    ggml_tensor * m_0 = cur;
+    ggml_tensor * m_prev = m_0;
+    ggml_tensor * m_penult = m_0;
+
+    // ---- extra passes p = 1..T-1 (spec sections 1-2) ----
+    for (int p = 1; p < passes; ++p) {
+        const int p_idx   = std::min(p - 1, max_slot);
+        const int rem_idx = std::min(passes - 1 - p, max_slot);
+
+        // workspace entry gate once per pass (spec section 1)
+        cur = build_workspace_gate(anchor, m_prev, p_idx, rem_idx);
+
+        // mixer before every core layer, then the shared-base layer (spec section 2)
+        for (uint32_t i = 0; i < span; ++i) {
+            cur = build_cross_pass_mixer(cur, m_prev, i, p_idx, rem_idx);
+            cur = run_layer(cur, (int) m_loop_n_phys + (p - 1) * (int) span + (int) i);
+            fprintf(stderr, "[loopstage] p=%d i=%u slot=%d cur=[%lld,%lld]\n", p, i,
+                    m_loop_n_phys + (p - 1) * (int) span + (int) i,
+                    (long long) cur->ne[0], (long long) cur->ne[1]);
+            fflush(stderr);
+        }
+        m_penult = m_prev;
+        m_prev = cur;
+    }
+
+    // ---- LoopCD-Hidden once after the last extra pass (spec section 4) ----
+    if (passes >= 2) {
+        float omega = passes == 2 ? m.cfg.omega_t2 : m.cfg.omega_t3;
+        if (!thinking) {
+            omega = 0.0f;
+        }
+        ggml_tensor * m_ref = passes == 2 ? m_0 : m_penult;
+        cur = build_loopcd_hidden(m_prev, m_ref, omega);
+    }
+
+    // ---- exit layers core_end..n_layer-1 (physical slots) ----
+    for (int il = (int) m.cfg.end; il < hparams.n_layer(); ++il) {
+        cur = run_layer(cur, il);
+    }
+
+    // capture concat (stock parity)
+    if (cparams.n_capture_layers > 0) {
+        ggml_tensor * cap = h_capture[0];
+        GGML_ASSERT(cap && "capture layer 0 was not produced");
+        for (uint32_t c = 1; c < cparams.n_capture_layers; ++c) {
+            GGML_ASSERT(h_capture[c] && "a requested capture layer was not produced");
+            cap = ggml_concat(ctx0, cap, h_capture[c], 0);
+        }
+        cb(cap, "h_capture_cat", -1);
+        res->t_h_capture = cap;
+        ggml_build_forward_expand(gf, cap);
+    }
+
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    if (crop_before_nextn(inp_out_ids)) {
+        // the in-loop narrow_last crop was deferred to here (loop slots must keep
+        // full token width through the core)
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    if (model.cls_out) {
+        ggml_tensor * embd = build_lora_mm(model.cls_out, cur);
+        if (model.cls_out_b) {
+            embd = ggml_add(ctx0, embd, model.cls_out_b);
+        }
+        cb(embd, "result_embd_proj", -1);
+        res->t_embd = embd;
+        ggml_build_forward_expand(gf, embd);
+    }
+
+    cur = build_lora_mm(model.output, cur, model.output_s);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+}
+
+// spec section 1: workspace entry gate, once per extra pass p >= 1.
+// concat [ns, na] STATE FIRST anchor SECOND; gs_eff = tanh(base+pass+rem);
+// gm_eff = base+pass+rem; out = anchor + gs*(s_hat - anchor) + gm*delta.
+ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
+        ggml_tensor * anchor, ggml_tensor * m_prev, int p_idx, int rem_idx) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+
+    ggml_tensor * ns = build_norm(m_prev, m.ws_norm_s, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * na = build_norm(anchor, m.ws_norm_a, nullptr, LLM_NORM_RMS, -1);
+
+    // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
+    ggml_tensor * inv_a = ggml_div(ctx0, ggml_rms_norm(ctx0, anchor, 1e-6f), anchor);
+    ggml_tensor * s_hat = ggml_div(ctx0, ggml_rms_norm(ctx0, ns, 1e-6f), inv_a);
+
+    ggml_tensor * cat = ggml_concat(ctx0, ns, na, 0); // [2S, N]: state first
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, m.ws_entry_a, cat); // [R, N]
+    delta = ggml_mul_mat(ctx0, m.ws_entry_b, delta);             // [S, N]
+
+    ggml_tensor * gs = ggml_add(ctx0, m.ws_g_state_base, loop_cond_row(ctx0, m.ws_g_state_pass, p_idx));
+    gs = ggml_add(ctx0, gs, loop_cond_row(ctx0, m.ws_g_state_rem, rem_idx));
+    gs = ggml_tanh(ctx0, gs);
+
+    ggml_tensor * gm = ggml_add(ctx0, m.ws_g_mix_base, loop_cond_row(ctx0, m.ws_g_mix_pass, p_idx));
+    gm = ggml_add(ctx0, gm, loop_cond_row(ctx0, m.ws_g_mix_rem, rem_idx));
+
+    ggml_tensor * out = ggml_sub(ctx0, s_hat, anchor);
+    out = ggml_mul(ctx0, out, gs);
+    out = ggml_add(ctx0, anchor, out);
+    out = ggml_add(ctx0, out, ggml_mul(ctx0, delta, gm));
+    cb(out, "loop_ws_gate", -1);
+    return out;
+}
+
+// spec section 2: cross-pass mixer before every core layer of an extra pass.
+// u = norm(m_prev) only; out = x*(1+dk_eff) + g_eff*delta; dk zero-init identity.
+ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
+        ggml_tensor * cur, ggml_tensor * m_prev, int core_i, int p_idx, int rem_idx) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+    const auto & c = m.core[core_i];
+
+    ggml_tensor * u = build_norm(m_prev, c.mix_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_a, u); // [R, N]
+    delta = ggml_mul_mat(ctx0, c.mix_b, delta);           // [S, N]
+
+    ggml_tensor * g_eff = ggml_add(ctx0, c.gamma, loop_cond_row(ctx0, c.gamma_pass, p_idx));
+    g_eff = ggml_add(ctx0, g_eff, loop_cond_row(ctx0, c.gamma_rem, rem_idx));
+
+    ggml_tensor * dk_eff = ggml_add(ctx0, c.delta_kappa, loop_cond_row(ctx0, c.dkappa_pass, p_idx));
+    dk_eff = ggml_add(ctx0, dk_eff, loop_cond_row(ctx0, c.dkappa_rem, rem_idx));
+
+    // zig-folded form: out = x*(1 + dk) + g*delta (identical algebra)
+    ggml_tensor * ones = ggml_scale(ctx0, dk_eff, 0.0f);
+    ggml_tensor * one_plus_dk = ggml_add(ctx0, dk_eff, ggml_add(ctx0, ones, ones));
+    ggml_tensor * out = ggml_mul(ctx0, cur, one_plus_dk);
+    out = ggml_add(ctx0, out, ggml_mul(ctx0, delta, g_eff));
+    cb(out, "loop_mixer", -1);
+    return out;
+}
+
+// spec section 4: LoopCD-Hidden; omega 0 short-circuits to m_prev unchanged.
+ggml_tensor * llama_model_qwen35_looped::graph::build_loopcd_hidden(
+        ggml_tensor * m_prev, ggml_tensor * m_ref, float omega) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+    if (omega == 0.0f) {
+        return m_prev; // guard short-circuit (loop_guards.py:274-280)
+    }
+    LLAMA_LOG_INFO("%s: m_prev=[%lld,%lld,%lld] m_ref=[%lld,%lld,%lld] omega=%f passes=%d\n", __func__,
+            (long long) m_prev->ne[0], (long long) m_prev->ne[1], (long long) m_prev->ne[2],
+            (long long) m_ref->ne[0], (long long) m_ref->ne[1], (long long) m_ref->ne[2],
+            omega, passes);
+    ggml_tensor * delta = ggml_sub(ctx0, m_prev, m_ref);
+    ggml_tensor * h = ggml_add(ctx0, m_prev, ggml_scale(ctx0, delta, omega));
+    if (m.cfg.rms_match) {
+        ggml_tensor * inv_m = ggml_div(ctx0, ggml_rms_norm(ctx0, m_prev, 1e-6f), m_prev);
+        h = ggml_div(ctx0, ggml_rms_norm(ctx0, h, 1e-6f), inv_m);
+    }
+    cb(h, "loop_cd_hidden", -1);
+    return h;
+}
+
+// master C4: one core pass at the pass's cache slots. Pass 0 runs the physical
+// slots (identity path); extra passes run the virtual slots n_phys + (p-1)*span.
+ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cur, int pass,
+        llm_graph_input_rs * inp, llm_graph_input_attn_kv * inp_attn) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+    const uint32_t span = m.cfg.end - m.cfg.start;
+    const int n_phys_l = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
+    const int base = pass == 0 ? (int) m.cfg.start : n_phys_l + (pass - 1) * (int) span;
+
+    for (uint32_t i = 0; i < span; ++i) {
+        const int il = base + (int) i;
+        res->t_layer_inp[il] = cur;
+
+        ggml_tensor * tmp = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_build_forward_expand(gf, tmp);
+
+        ggml_tensor * out;
+        if (hparams.is_recr(il)) {
+            out = build_layer_attn_linear(inp, tmp, il);
+        } else {
+            out = build_layer_attn(inp_attn, tmp, inp_pos_m, sections_m, il);
+        }
+        out = ggml_add(ctx0, out, cur);
+
+        ggml_tensor * ffn_residual = out;
+        ggml_tensor * attn_post_norm = build_norm(out, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        out = build_layer_ffn(attn_post_norm, il);
+        cur = ggml_add(ctx0, out, ffn_residual);
+    }
+    return cur;
+}

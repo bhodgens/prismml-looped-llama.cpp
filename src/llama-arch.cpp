@@ -42,6 +42,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_QWEN3VLMOE,       "qwen3vlmoe"       },
     { LLM_ARCH_QWEN35,           "qwen35"           },
     { LLM_ARCH_QWEN35MOE,        "qwen35moe"        },
+    { LLM_ARCH_QWEN35_LOOPED,    "qwen35_looped"    },
     { LLM_ARCH_DSPARK,           "dspark"           },
     { LLM_ARCH_CLEF,             "clef"             },
     { LLM_ARCH_VLLM_DECISION2,   "vllm-decision2"   },
@@ -275,6 +276,22 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
     { LLM_KV_NUM_LOOPS,                         "%s.num_loops"                         },
     { LLM_KV_SKIP_LOOP_FINAL_NORM,              "%s.skip_loop_final_norm"              },
+
+    // qwen35_looped loop config (master C1)
+    { LLM_KV_QW35_LOOP_START,                   "%s.loop.start"                        },
+    { LLM_KV_QW35_LOOP_END,                     "%s.loop.end"                          },
+    { LLM_KV_QW35_LOOP_COUNT,                   "%s.loop.count"                        },
+    { LLM_KV_QW35_LOOP_MAX_PASSES,              "%s.loop.max_passes"                   },
+    { LLM_KV_QW35_LOOP_MIXER_RANK,              "%s.loop.mixer_rank"                   },
+    { LLM_KV_QW35_LOOP_ENTRY_RANK,              "%s.loop.entry_rank"                   },
+    { LLM_KV_QW35_LOOP_LORA_RANK,               "%s.loop.lora_rank"                    },
+    { LLM_KV_QW35_LOOP_LORA_ALPHA,              "%s.loop.lora_alpha"                   },
+    { LLM_KV_QW35_LOOP_LORA_TARGETS,            "%s.loop.lora_targets"                 },
+    { LLM_KV_QW35_LOOP_CODA_LORA_RANK,          "%s.loop.coda_lora_rank"               },
+    { LLM_KV_QW35_LOOP_CODA_LORA_LAYERS,        "%s.loop.coda_lora_layers"             },
+    { LLM_KV_QW35_LOOP_THINK_OMEGA_T2,          "%s.loop.think_omega_t2"               },
+    { LLM_KV_QW35_LOOP_THINK_OMEGA_T3,          "%s.loop.think_omega_t3"               },
+    { LLM_KV_QW35_LOOP_RMS_MATCH,               "%s.loop.rms_match"                    },
     { LLM_KV_HRM_LAYERS_PER_STACK,              "%s.hrm.layers_per_stack"              },
     { LLM_KV_HRM_H_CYCLES,                      "%s.hrm.h_cycles"                      },
     { LLM_KV_HRM_L_CYCLES,                      "%s.hrm.l_cycles"                      },
@@ -861,6 +878,33 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD,               "lilicorr.anchor_out_head" },
     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
+
+    // qwen35_looped loop overlay (master C2); N = loop_core / loop_coda layer id
+    { LLM_TENSOR_QW35_LOOP_WS_ENTRY_A,                   "loop_ws.entry_a" },
+    { LLM_TENSOR_QW35_LOOP_WS_ENTRY_B,                   "loop_ws.entry_b" },
+    { LLM_TENSOR_QW35_LOOP_WS_NORM_A,                    "loop_ws.norm_a.weight" },
+    { LLM_TENSOR_QW35_LOOP_WS_NORM_S,                    "loop_ws.norm_s.weight" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_MIX_BASE,                "loop_ws.g_mix_base" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_MIX_PASS,                "loop_ws.g_mix_pass" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_MIX_REM,                 "loop_ws.g_mix_rem" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_STATE_BASE,              "loop_ws.g_state_base" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_STATE_PASS,              "loop_ws.g_state_pass" },
+    { LLM_TENSOR_QW35_LOOP_WS_G_STATE_REM,               "loop_ws.g_state_rem" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_A,             "loop_core.%d.mixer.mix_a" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_B,             "loop_core.%d.mixer.mix_b" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_NORM,              "loop_core.%d.mixer.norm.weight" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA,             "loop_core.%d.mixer.gamma" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_PASS,        "loop_core.%d.mixer.gamma_pass" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_REM,         "loop_core.%d.mixer.gamma_rem" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_DELTA_KAPPA,       "loop_core.%d.mixer.delta_kappa" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_PASS,       "loop_core.%d.mixer.dkappa_pass" },
+    { LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_REM,        "loop_core.%d.mixer.dkappa_rem" },
+    { LLM_TENSOR_QW35_LOOP_CORE_LORA_A,                  "loop_core.%d.layer" },
+    { LLM_TENSOR_QW35_LOOP_CORE_LORA_B,                  "loop_core.%d.layer" },
+    { LLM_TENSOR_QW35_LOOP_CORE_PASS_DELTA,              "loop_core.%d.layer" },
+    { LLM_TENSOR_QW35_LOOP_CORE_REM_DELTA,               "loop_core.%d.layer" },
+    { LLM_TENSOR_QW35_LOOP_CODA_LORA_A,                  "loop_coda.%d" },
+    { LLM_TENSOR_QW35_LOOP_CODA_LORA_B,                  "loop_coda.%d" },
 };
 
 // declare information about the model weight tensors:
@@ -878,6 +922,32 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_POS_EMBD,                   {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_TOKEN_TYPES,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_HRM_Z_L_INIT,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+    // qwen35_looped overlay (loop adapters; small mul_mat + elementwise)
+    {LLM_TENSOR_QW35_LOOP_WS_ENTRY_A,       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_WS_ENTRY_B,       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_WS_NORM_A,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_NORM_S,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_MIX_BASE,    {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_MIX_PASS,    {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_MIX_REM,     {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_STATE_BASE,  {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_STATE_PASS,  {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_WS_G_STATE_REM,   {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_A,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_B,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_PASS,   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_GAMMA_REM,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_DELTA_KAPPA,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_PASS,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_MIXER_DKAPPA_REM,   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_LORA_A,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_CORE_LORA_B,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_CORE_PASS_DELTA,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CORE_REM_DELTA,   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_QW35_LOOP_CODA_LORA_A,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_QW35_LOOP_CODA_LORA_B,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_TOKEN_EMBD_NORM,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},  // do the norms on the first layer (not the input layer)
     {LLM_TENSOR_OUTPUT,                     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CLS,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1327,6 +1397,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN35_LOOPED:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
