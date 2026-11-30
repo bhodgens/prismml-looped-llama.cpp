@@ -523,8 +523,6 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         for (uint32_t i = 0; i < span; ++i) {
             cur = build_cross_pass_mixer(cur, m_prev, i, p_idx, rem_idx);
             cur = run_layer(cur, (int) m_loop_n_phys + (p - 1) * (int) span + (int) i);
-                    (long long) cur->ne[0], (long long) cur->ne[1]);
-            fflush(stderr);
         }
         m_penult = m_prev;
         m_prev = cur;
