@@ -69,6 +69,18 @@ PREFIX_MAP = (
 
 FAMILY_NAMES = ("loop_ws", "loop_core", "loop_coda")
 
+# LoopCD defaults stamped into a fresh GGUF. The adapter checkpoint carries no
+# think_omega keys, so these values are what ships.
+# Sweep on the ternary export (V100, 5 Codeforces, greedy, 4096 cap, shipped
+# v3.1 adapter): T=2 omega 0.00 -> 3/5; 0.05 and 0.15 -> 2/5; 0.10 and 0.20 ->
+# 3/5; 0.25 -> 1/5 with 70% more reasoning tokens. T=3 omega 0.00 -> 3/5 at
+# 12764 reasoning tokens; 0.05 and 0.10 -> 0/5 total degeneration; 0.15..0.25
+# -> 3/5. Zero is the only value with no failure mode at either depth and the
+# cheapest healthy cell at T=3. The vendor card values (0.25 at T=2, 0.15 at
+# T=3) were tuned on the 1.76-bit Bonsai trunk and are harmful on this one.
+THINK_OMEGA_T2_DEFAULT = 0.0
+THINK_OMEGA_T3_DEFAULT = 0.0
+
 
 def c1_table(cfg, t_max):
     """C1 GGUF keys (master C1) with values taken from the ckpt json."""
@@ -85,8 +97,8 @@ def c1_table(cfg, t_max):
         "qwen35_looped.loop.lora_targets": (str(cfg["lora_targets"]), V.STRING),
         "qwen35_looped.loop.coda_lora_rank": (int(cfg["coda_lora_rank"]), V.UINT32),
         "qwen35_looped.loop.coda_lora_layers": (int(cfg["coda_lora_layers"]), V.UINT32),
-        "qwen35_looped.loop.think_omega_t2": (float(cfg.get("think_omega_t2", 0.25)), V.FLOAT32),
-        "qwen35_looped.loop.think_omega_t3": (float(cfg.get("think_omega_t3", 0.15)), V.FLOAT32),
+        "qwen35_looped.loop.think_omega_t2": (float(cfg.get("think_omega_t2", THINK_OMEGA_T2_DEFAULT)), V.FLOAT32),
+        "qwen35_looped.loop.think_omega_t3": (float(cfg.get("think_omega_t3", THINK_OMEGA_T3_DEFAULT)), V.FLOAT32),
         "qwen35_looped.loop.rms_match": (bool(cfg.get("rms_match", True)), V.BOOL),
     }
 
