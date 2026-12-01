@@ -348,6 +348,12 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
         layer.nextn.eh_proj = create_tensor(ml, tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il), { 2 * n_embd, n_embd }, 0);
         layer.nextn.enorm   = create_tensor(ml, tn(LLM_TENSOR_NEXTN_ENORM,   "weight", il), { n_embd }, 0);
         layer.nextn.hnorm   = create_tensor(ml, tn(LLM_TENSOR_NEXTN_HNORM,   "weight", il), { n_embd }, 0);
+        // pre-LM-head norm of the MTP block (vendor 15-tensor head carries it).
+        // NOT_REQUIRED so pre-fix / vendor-head GGUFs without it still load and
+        // the graph falls back to model.output_norm.
+        layer.nextn.shared_head_norm = create_tensor(ml,
+                tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },
+                TENSOR_NOT_REQUIRED);
     }
 
     // share the physical weights into every virtual cache slot (inkling2

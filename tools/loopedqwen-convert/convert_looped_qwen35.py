@@ -224,11 +224,11 @@ def main():
         "mtp.layers.0.mlp.up_proj.weight":      f"blk.{nl}.ffn_up.weight",
         "mtp.layers.0.mlp.down_proj.weight":    f"blk.{nl}.ffn_down.weight",
     }
-    # Set to True once src/models/qwen35-looped.cpp creates
-    # blk.<n_layer>.nextn.shared_head_norm (one create_tensor line, mirror of
-    # qwen35.cpp:121). While False the graph falls back to model.output_norm,
-    # which still yields MTP acceptance (42/61 on the looped T=1 trunk).
-    MTP_SHARED_HEAD_NORM = False
+    # src/models/qwen35-looped.cpp creates blk.<n_layer>.nextn.shared_head_norm
+    # (mirror of qwen35.cpp:121) with TENSOR_NOT_REQUIRED, so the
+    # 15-tensor head loads on the qwen35_looped arch. GGUFs built without it
+    # still load (graph falls back to model.output_norm).
+    MTP_SHARED_HEAD_NORM = True
 
     n_mtp_mapped = 0
     for name, arr in mtp.items():
