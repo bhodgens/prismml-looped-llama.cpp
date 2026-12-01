@@ -639,10 +639,10 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
     ggml_tensor * dk_eff = ggml_add(ctx0, c.delta_kappa, loop_cond_row(ctx0, c.dkappa_pass, p_idx));
     dk_eff = ggml_add(ctx0, dk_eff, loop_cond_row(ctx0, c.dkappa_rem, rem_idx));
 
-    // zig-folded form: out = x*(1 + dk) + g*delta (identical algebra)
-    ggml_tensor * ones = ggml_scale(ctx0, dk_eff, 0.0f);
-    ggml_tensor * one_plus_dk = ggml_add(ctx0, dk_eff, ggml_add(ctx0, ones, ones));
-    ggml_tensor * out = ggml_mul(ctx0, cur, one_plus_dk);
+    // out = x*(1 + dk) + g*delta. The "+1" must not be synthesised from dk_eff:
+    // ggml_scale(t, 0.0f) yields zeros, not ones, so folding it into dk_eff
+    // multiplies the residual stream by dk (|dk| < 0.1) instead of (1 + dk).
+    ggml_tensor * out = ggml_add(ctx0, cur, ggml_mul(ctx0, cur, dk_eff));
     out = ggml_add(ctx0, out, ggml_mul(ctx0, delta, g_eff));
     cb(out, "loop_mixer", -1);
     return out;
