@@ -224,6 +224,19 @@ def main():
         "mtp.layers.0.mlp.up_proj.weight":      f"blk.{nl}.ffn_up.weight",
         "mtp.layers.0.mlp.down_proj.weight":    f"blk.{nl}.ffn_down.weight",
     }
+    # Unit-offset norms. The sidecar stores q_norm, k_norm and mtp.norm as
+    # (w - 1); the runtime applies them as plain RMSNorm weights (build_norm
+    # with LLM_NORM_RMS multiplies by the stored weight, no +1). The vendor
+    # GGUF carries sidecar + 1 for every element of these three tensors
+    # (corr 1.000000, maxdiff <= 1 bf16 ulp = 0.024 over 5120/256 elements),
+    # so the +1 belongs in the data. Without it the draft block's q/k are
+    # scaled by ~0.44x: looped T=1 draft acceptance 50.1% -> 55.7% with it
+    # (5 prompts, 424 drafts, slot print_timing counters).
+    MTP_UNIT_OFFSET = (
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.norm.weight",
+    )
     # src/models/qwen35-looped.cpp creates blk.<n_layer>.nextn.shared_head_norm
     # (mirror of qwen35.cpp:121) with TENSOR_NOT_REQUIRED, so the
     # 15-tensor head loads on the qwen35_looped arch. GGUFs built without it
@@ -256,6 +269,8 @@ def main():
         if is_bf16:
             # numpy has no bf16; widen to F32 (exact) - MTP tensors ignore --dtype
             arr = arr.view(np.uint32) if False else (arr.astype(np.uint32) << 16).view(np.float32)
+        if hf_layout and name in MTP_UNIT_OFFSET:
+            arr = (arr.astype(np.float32) + np.float32(1.0))
         overlay.append((gguf_name, arr))
     print(f"  mtp mapped tensors: {n_mtp_mapped}/{len(mtp)}")
 
