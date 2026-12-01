@@ -561,9 +561,12 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    if (crop_before_nextn(inp_out_ids)) {
-        // the in-loop narrow_last crop was deferred to here (loop slots must keep
-        // full token width through the core)
+    // the in-loop narrow_last crop was deferred to here (loop slots must keep
+    // full token width through the core). narrows on both stock paths:
+    // crop_before (no nextn reader or masked) and crop_after (unmasked nextn
+    // reader, e.g. the MTP draft's target pass) - otherwise out_ids would be
+    // an input with no consumer and no buffer (GGML_ASSERT(buffer) abort).
+    if (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids)) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
