@@ -53,7 +53,11 @@ def load_bf16_raw(name, path):
         f.seek(base + st)
         raw = f.read(en - st)
     arr = np.frombuffer(raw, dtype=np.uint16)  # bit-identical BF16 payload
-    return arr.reshape(info["shape"][::-1])    # safetensors row-major -> ne view
+    # keep the safetensors shape: its row-major flat order IS the ggml ne order
+    # (gguf ne [in,out] flat == safetensors [out,in] row-major flat). Reshaping
+    # to the reversed dims here used to hand a ne-ordered view to the .T below,
+    # which then transposed every head matrix.
+    return arr.reshape(info["shape"])
 
 # C2 mapping (master C2): ckpt name prefix -> GGUF overlay prefix; the
 # remainder of the ckpt name is kept unchanged.
@@ -201,8 +205,13 @@ def main():
     nl = base_block_count + (t_max - 1) * (cfg["core_end"] - cfg["core_start"])
     MTP_MAP = {
         "mtp.fc.weight":                        f"blk.{nl}.nextn.eh_proj.weight",
-        "mtp.norm.weight":                      f"blk.{nl}.nextn.enorm.weight",
+        "mtp.pre_fc_norm_embedding.weight":     f"blk.{nl}.nextn.enorm.weight",
         "mtp.pre_fc_norm_hidden.weight":        f"blk.{nl}.nextn.hnorm.weight",
+        # mtp.norm is the pre-LM-head norm (vendor blk.N.nextn.shared_head_norm,
+        # corr 1.0000). It needs src/models/qwen35-looped.cpp to create the
+        # tensor (mirror of qwen35.cpp:121); until then the loader rejects the
+        # file on llama-model-loader.cpp:1423 (tensor count), so it is opt-in.
+        "mtp.norm.weight":                      f"blk.{nl}.nextn.shared_head_norm.weight",
         "mtp.layers.0.input_layernorm.weight":  f"blk.{nl}.attn_norm.weight",
         "mtp.layers.0.post_attention_layernorm.weight": f"blk.{nl}.post_attention_norm.weight",
         "mtp.layers.0.self_attn.q_norm.weight": f"blk.{nl}.attn_q_norm.weight",
@@ -215,6 +224,12 @@ def main():
         "mtp.layers.0.mlp.up_proj.weight":      f"blk.{nl}.ffn_up.weight",
         "mtp.layers.0.mlp.down_proj.weight":    f"blk.{nl}.ffn_down.weight",
     }
+    # Set to True once src/models/qwen35-looped.cpp creates
+    # blk.<n_layer>.nextn.shared_head_norm (one create_tensor line, mirror of
+    # qwen35.cpp:121). While False the graph falls back to model.output_norm,
+    # which still yields MTP acceptance (42/61 on the looped T=1 trunk).
+    MTP_SHARED_HEAD_NORM = False
+
     n_mtp_mapped = 0
     for name, arr in mtp.items():
         is_bf16 = isinstance(arr, tuple) and arr[0] == "__BF16__"
@@ -222,6 +237,9 @@ def main():
             _, real_name, src_path = arr
             arr = load_bf16_raw(real_name, src_path)
         hf_layout = name in MTP_MAP
+        if hf_layout and name == "mtp.norm.weight" and not MTP_SHARED_HEAD_NORM:
+            print("  mtp: shared_head_norm skipped (MTP_SHARED_HEAD_NORM=False)")
+            continue
         if hf_layout:
             gguf_name = MTP_MAP[name]          # HF 'mtp.*' layout (real sidecar)
         elif name.startswith("blk."):          # already nextn-form (fixture/older)
@@ -230,11 +248,11 @@ def main():
             print(f"  mtp: no mapping for {name} - skipped")
             continue
         n_mtp_mapped += 1
-        if hf_layout:
-            # HF row-major [out,in] -> gguf ne [in,out]
-            arr = np.ascontiguousarray(np.asarray(arr).T)
-        else:
-            arr = np.ascontiguousarray(np.asarray(arr))
+        # HF row-major [out,in] flat == ggml ne [in,out] flat: the writer takes
+        # the array's own shape and stores ne = reversed(shape), so no transpose.
+        # (Transposing here stored every head matrix in the wrong layout: MTP
+        # draft acceptance was 0/183 tokens; flat gives 35/78 on the same trunk.)
+        arr = np.ascontiguousarray(np.asarray(arr))
         if is_bf16:
             # numpy has no bf16; widen to F32 (exact) - MTP tensors ignore --dtype
             arr = arr.view(np.uint32) if False else (arr.astype(np.uint32) << 16).view(np.float32)
