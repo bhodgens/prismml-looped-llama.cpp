@@ -89,6 +89,16 @@ void looped_cross_pass_mixer(float * out, const float * xf, const float * dk,
     }
 }
 
+// per-token reciprocal RMS used by the loopcd norm path: 1 / sqrt(sum(v^2)/n + eps).
+// eps 1e-6 floors the denominator, so a row with a zero channel stays finite.
+float looped_inv_rms(const float * v, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        ss += v[i] * v[i];
+    }
+    return 1.0f / sqrtf(ss / n + 1e-6f);
+}
+
 // ---------------------------------------------------------------------------
 // placeholder arch/tensor enum ids (orchestrator integration point)
 // ---------------------------------------------------------------------------
@@ -607,6 +617,18 @@ static ggml_tensor * looped_overlay_f32(ggml_context * ctx0, ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
 }
 
+// per-token rms_match: out = x * rms_eps(ref) / rms_eps(x). Built from
+// sum-of-squares so no channel is divided by itself; the direct div form is
+// 0/0 when a ref channel is exactly zero.
+ggml_tensor * llama_model_qwen35_looped::graph::build_rms_match(ggml_tensor * x, ggml_tensor * ref) {
+    const float eps = 1e-6f;
+    ggml_tensor * ss   = ggml_sum_rows(ctx0, ggml_sqr(ctx0, ref));         // [1, N]
+    ggml_tensor * mean = ggml_scale(ctx0, ss, 1.0f / (float) ref->ne[0]);  // [1, N]
+    ggml_tensor * e    = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1), eps);
+    ggml_tensor * rms  = ggml_sqrt(ctx0, ggml_add(ctx0, mean, e));         // [1, N]
+    return ggml_mul(ctx0, ggml_rms_norm(ctx0, x, eps), rms);               // [S, N]
+}
+
 // spec section 1: workspace entry gate, once per extra pass p >= 1.
 // concat [ns, na] STATE FIRST anchor SECOND; gs_eff = tanh(base+pass+rem);
 // gm_eff = base+pass+rem; out = anchor + gs*(s_hat - anchor) + gm*delta.
@@ -618,8 +640,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
     ggml_tensor * na = build_norm(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), nullptr, LLM_NORM_RMS, -1);
 
     // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
-    ggml_tensor * inv_a = ggml_div(ctx0, ggml_rms_norm(ctx0, anchor, 1e-6f), anchor);
-    ggml_tensor * s_hat = ggml_div(ctx0, ggml_rms_norm(ctx0, ns, 1e-6f), inv_a);
+    ggml_tensor * s_hat = build_rms_match(ns, anchor);
 
     ggml_tensor * cat = ggml_concat(ctx0, ns, na, 0); // [2S, N]: state first
 
@@ -684,8 +705,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_loopcd_hidden(
     ggml_tensor * delta = ggml_sub(ctx0, m_prev, m_ref);
     ggml_tensor * h = ggml_add(ctx0, m_prev, ggml_scale(ctx0, delta, omega));
     if (m.cfg.rms_match) {
-        ggml_tensor * inv_m = ggml_div(ctx0, ggml_rms_norm(ctx0, m_prev, 1e-6f), m_prev);
-        h = ggml_div(ctx0, ggml_rms_norm(ctx0, h, 1e-6f), inv_m);
+        h = build_rms_match(h, m_prev);
     }
     cb(h, "loop_cd_hidden", -1);
     return h;

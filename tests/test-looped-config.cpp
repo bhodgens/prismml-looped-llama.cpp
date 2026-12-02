@@ -41,6 +41,7 @@ uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool terna
 void     looped_rms_match(float * out, const float * m, const float * ref, int n);
 void     looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n);
 void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
+float    looped_inv_rms(const float * v, int n);
 
 static int fails = 0;
 static int checks = 0;
@@ -302,6 +303,22 @@ static void test_cross_pass_mixer(void) {
     CHECK_U32("mixer old zeros-form differs", (uint32_t) old_matches, 0u);
 }
 
+static void test_inv_rms(void) {
+    // a zero channel must not produce a NaN/inf reciprocal RMS
+    {
+        float v[4] = { 1.0f, 0.0f, 2.0f, 0.0f };
+        const float r = looped_inv_rms(v, 4);
+        CHECK_BOOL("inv_rms(zero channel finite)", std::isfinite(r), true);
+    }
+    // an all-zero row keeps the eps floor: 1/sqrt(1e-6) = 1000
+    {
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const float r = looped_inv_rms(v, 4);
+        CHECK_BOOL("inv_rms(all-zero finite)", std::isfinite(r), true);
+        CHECK_F32("inv_rms(all-zero floor)", r, 1.0f / sqrtf(1e-6f));
+    }
+}
+
 int main(int argc, char ** argv) {
     // silence unused warnings; the binary takes no arguments
     (void) argc;
@@ -315,6 +332,7 @@ int main(int argc, char ** argv) {
     test_rms_match();
     test_extrapolate();
     test_cross_pass_mixer();
+    test_inv_rms();
 
     printf("%d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
