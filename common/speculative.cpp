@@ -2895,6 +2895,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        // pending_h carry hygiene (cross-request NaN leak: a token-wall request's final NaN hidden row
+        // otherwise seeds the next request's first prefill pair and zeroes speculation for that whole
+        // generation - C3b req 4184 accepted 0/6090 with perfectly healthy target text). The carry is
+        // legitimate only as the hidden row of exactly p_first-1 (accept() / the previous batch wrote it
+        // within this task):
+        //   - p_first == 0: cold/wiped start (server did seq_rm [0, end)); the designed input for
+        //     position 0 is the zero row (ctor state on the very first request) - re-zero it, a stale
+        //     carry from the previous task must not pair with prompt token 0.
+        //   - pos_max < p_first-1: a position gap (rollback without a matching draft trim) - no valid
+        //     continuation role, same treatment.
+        //   - non-finite rows: a leftover NaN is never a valid draft input, in-task or not (the target
+        //     verifies, so zeroing can only help; the next accept()/process() re-seeds the real row).
+        // Aligned prefix-reuse carries (pos_max == p_first-1, finite) pass through untouched, mirroring
+        // the deferred-reuse test in begin().
+        if (!is_mem_shared && !chain_heads) {
+            auto * mem_dft = llama_get_memory(ctx_dft);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+
+                bool stale = p_first == 0 || pos_max < p_first - 1;
+                if (!stale) {
+                    const float * ph = pending_h[seq_id].data();
+                    for (int32_t k = 0; k < n_embd; ++k) {
+                        if (!std::isfinite(ph[k])) {
+                            stale = true;
+                            break;
+                        }
+                    }
+                }
+                if (stale) {
+                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                }
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared && prefill_lean() && !chain_heads) {
             int  n_seq_lean = 0;
@@ -3294,7 +3333,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (!(cur_p->data[0].p >= params.p_min)) {
+                    // NaN draft probabilities (degenerate draft state, e.g. after a token-wall) must
+                    // drop the draft: bare "p < p_min" fails open on NaN and wastes full-cost drafts
                     drafting[seq_id] = false;
                     n_drafting--;
 
