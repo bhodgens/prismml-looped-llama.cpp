@@ -53,7 +53,11 @@ def load_bf16_raw(name, path):
         f.seek(base + st)
         raw = f.read(en - st)
     arr = np.frombuffer(raw, dtype=np.uint16)  # bit-identical BF16 payload
-    return arr.reshape(info["shape"][::-1])    # safetensors row-major -> ne view
+    # keep the safetensors shape: its row-major flat order IS the ggml ne order
+    # (gguf ne [in,out] flat == safetensors [out,in] row-major flat). Reshaping
+    # to the reversed dims here used to hand a ne-ordered view to the .T below,
+    # which then transposed every head matrix.
+    return arr.reshape(info["shape"])
 
 # C2 mapping (master C2): ckpt name prefix -> GGUF overlay prefix; the
 # remainder of the ckpt name is kept unchanged.
@@ -213,8 +217,13 @@ def main():
     nl = base_block_count + (t_max - 1) * (cfg["core_end"] - cfg["core_start"])
     MTP_MAP = {
         "mtp.fc.weight":                        f"blk.{nl}.nextn.eh_proj.weight",
-        "mtp.norm.weight":                      f"blk.{nl}.nextn.enorm.weight",
+        "mtp.pre_fc_norm_embedding.weight":     f"blk.{nl}.nextn.enorm.weight",
         "mtp.pre_fc_norm_hidden.weight":        f"blk.{nl}.nextn.hnorm.weight",
+        # mtp.norm is the pre-LM-head norm (vendor blk.N.nextn.shared_head_norm,
+        # corr 1.0000). It needs src/models/qwen35-looped.cpp to create the
+        # tensor (mirror of qwen35.cpp:121); until then the loader rejects the
+        # file on llama-model-loader.cpp:1423 (tensor count), so it is opt-in.
+        "mtp.norm.weight":                      f"blk.{nl}.nextn.shared_head_norm.weight",
         "mtp.layers.0.input_layernorm.weight":  f"blk.{nl}.attn_norm.weight",
         "mtp.layers.0.post_attention_layernorm.weight": f"blk.{nl}.post_attention_norm.weight",
         "mtp.layers.0.self_attn.q_norm.weight": f"blk.{nl}.attn_q_norm.weight",
@@ -227,6 +236,25 @@ def main():
         "mtp.layers.0.mlp.up_proj.weight":      f"blk.{nl}.ffn_up.weight",
         "mtp.layers.0.mlp.down_proj.weight":    f"blk.{nl}.ffn_down.weight",
     }
+    # Unit-offset norms. The sidecar stores q_norm, k_norm and mtp.norm as
+    # (w - 1); the runtime applies them as plain RMSNorm weights (build_norm
+    # with LLM_NORM_RMS multiplies by the stored weight, no +1). The vendor
+    # GGUF carries sidecar + 1 for every element of these three tensors
+    # (corr 1.000000, maxdiff <= 1 bf16 ulp = 0.024 over 5120/256 elements),
+    # so the +1 belongs in the data. Without it the draft block's q/k are
+    # scaled by ~0.44x: looped T=1 draft acceptance 50.1% -> 55.7% with it
+    # (5 prompts, 424 drafts, slot print_timing counters).
+    MTP_UNIT_OFFSET = (
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.norm.weight",
+    )
+    # src/models/qwen35-looped.cpp creates blk.<n_layer>.nextn.shared_head_norm
+    # (mirror of qwen35.cpp:121) with TENSOR_NOT_REQUIRED, so the
+    # 15-tensor head loads on the qwen35_looped arch. GGUFs built without it
+    # still load (graph falls back to model.output_norm).
+    MTP_SHARED_HEAD_NORM = True
+
     n_mtp_mapped = 0
     for name, arr in mtp.items():
         is_bf16 = isinstance(arr, tuple) and arr[0] == "__BF16__"
@@ -234,6 +262,9 @@ def main():
             _, real_name, src_path = arr
             arr = load_bf16_raw(real_name, src_path)
         hf_layout = name in MTP_MAP
+        if hf_layout and name == "mtp.norm.weight" and not MTP_SHARED_HEAD_NORM:
+            print("  mtp: shared_head_norm skipped (MTP_SHARED_HEAD_NORM=False)")
+            continue
         if hf_layout:
             gguf_name = MTP_MAP[name]          # HF 'mtp.*' layout (real sidecar)
         elif name.startswith("blk."):          # already nextn-form (fixture/older)
@@ -242,14 +273,16 @@ def main():
             print(f"  mtp: no mapping for {name} - skipped")
             continue
         n_mtp_mapped += 1
-        if hf_layout:
-            # HF row-major [out,in] -> gguf ne [in,out]
-            arr = np.ascontiguousarray(np.asarray(arr).T)
-        else:
-            arr = np.ascontiguousarray(np.asarray(arr))
+        # HF row-major [out,in] flat == ggml ne [in,out] flat: the writer takes
+        # the array's own shape and stores ne = reversed(shape), so no transpose.
+        # (Transposing here stored every head matrix in the wrong layout: MTP
+        # draft acceptance was 0/183 tokens; flat gives 35/78 on the same trunk.)
+        arr = np.ascontiguousarray(np.asarray(arr))
         if is_bf16:
             # numpy has no bf16; widen to F32 (exact) - MTP tensors ignore --dtype
             arr = arr.view(np.uint32) if False else (arr.astype(np.uint32) << 16).view(np.float32)
+        if hf_layout and name in MTP_UNIT_OFFSET:
+            arr = (arr.astype(np.float32) + np.float32(1.0))
         overlay.append((gguf_name, arr))
     print(f"  mtp mapped tensors: {n_mtp_mapped}/{len(mtp)}")
 
