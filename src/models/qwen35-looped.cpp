@@ -600,6 +600,13 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     res->t_logits = cur;
 }
 
+// f16 loop overlays met the f32 hidden stream; the mixed types abort the
+// binary ops (no f32/f16 kernel). Upcast the overlay to f32 - the reference
+// does all loop math in FP32. No-op when the overlay is already f32.
+static ggml_tensor * looped_overlay_f32(ggml_context * ctx0, ggml_tensor * t) {
+    return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+}
+
 // spec section 1: workspace entry gate, once per extra pass p >= 1.
 // concat [ns, na] STATE FIRST anchor SECOND; gs_eff = tanh(base+pass+rem);
 // gm_eff = base+pass+rem; out = anchor + gs*(s_hat - anchor) + gm*delta.
@@ -607,8 +614,8 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
         ggml_tensor * anchor, ggml_tensor * m_prev, int p_idx, int rem_idx) {
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
 
-    ggml_tensor * ns = build_norm(m_prev, m.ws_norm_s, nullptr, LLM_NORM_RMS, -1);
-    ggml_tensor * na = build_norm(anchor, m.ws_norm_a, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * ns = build_norm(m_prev, looped_overlay_f32(ctx0, m.ws_norm_s), nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * na = build_norm(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), nullptr, LLM_NORM_RMS, -1);
 
     // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
     ggml_tensor * inv_a = ggml_div(ctx0, ggml_rms_norm(ctx0, anchor, 1e-6f), anchor);
@@ -621,10 +628,11 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
 
     ggml_tensor * gs = ggml_add(ctx0, m.ws_g_state_base, loop_cond_row(ctx0, m.ws_g_state_pass, p_idx));
     gs = ggml_add(ctx0, gs, loop_cond_row(ctx0, m.ws_g_state_rem, rem_idx));
-    gs = ggml_tanh(ctx0, gs);
+    gs = ggml_tanh(ctx0, looped_overlay_f32(ctx0, gs));
 
     ggml_tensor * gm = ggml_add(ctx0, m.ws_g_mix_base, loop_cond_row(ctx0, m.ws_g_mix_pass, p_idx));
     gm = ggml_add(ctx0, gm, loop_cond_row(ctx0, m.ws_g_mix_rem, rem_idx));
+    gm = looped_overlay_f32(ctx0, gm);
 
     ggml_tensor * out = ggml_sub(ctx0, s_hat, anchor);
     out = ggml_mul(ctx0, out, gs);
@@ -641,15 +649,17 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
     const auto & c = m.core[core_i];
 
-    ggml_tensor * u = build_norm(m_prev, c.mix_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * u = build_norm(m_prev, looped_overlay_f32(ctx0, c.mix_norm), nullptr, LLM_NORM_RMS, -1);
     ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_a, u); // [R, N]
     delta = ggml_mul_mat(ctx0, c.mix_b, delta);           // [S, N]
 
     ggml_tensor * g_eff = ggml_add(ctx0, c.gamma, loop_cond_row(ctx0, c.gamma_pass, p_idx));
     g_eff = ggml_add(ctx0, g_eff, loop_cond_row(ctx0, c.gamma_rem, rem_idx));
+    g_eff = looped_overlay_f32(ctx0, g_eff);
 
     ggml_tensor * dk_eff = ggml_add(ctx0, c.delta_kappa, loop_cond_row(ctx0, c.dkappa_pass, p_idx));
     dk_eff = ggml_add(ctx0, dk_eff, loop_cond_row(ctx0, c.dkappa_rem, rem_idx));
+    dk_eff = looped_overlay_f32(ctx0, dk_eff);
 
     // out = x*(1 + dk) + g*delta. The "+1" must not be synthesised from dk_eff:
     // ggml_scale(t, 0.0f) yields zeros, not ones, so folding it into dk_eff
