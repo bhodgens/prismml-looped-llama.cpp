@@ -178,18 +178,29 @@ def build(flavor, out_path, seed):
             add(p + "delta_kappa", np.zeros((S,), dtype=np.float32))
             add(p + "dkappa_pass", np.zeros((3, S), dtype=np.float32))
             add(p + "dkappa_rem", np.zeros((3, S), dtype=np.float32))
-        # core LoRA projections (shapes mirror ckpt families at tiny scale)
+        # core LoRA projections: module segment follows the slot type as the
+        # graph probes it (linear_attn on GDN slots, self_attn on attention
+        # slots, mlp on every slot); shapes mirror the ckpt families
+        q_dim = N_EMBD_HEAD * N_HEAD * 2
+        kv_dim = N_EMBD_HEAD * N_HEAD_KV
         for i in range(CORE_END - CORE_START):
-            base = f"loop_core.{i}.layer."
-            for proj, d_in, d_out in [
-                ("in_proj_a", S, key_dim), ("in_proj_b", S, val_dim),
-                ("in_proj_qkv", S, key_dim * 2 + val_dim), ("out_proj", val_dim, S),
-                ("up_proj", S, N_FF), ("down_proj", N_FF, S),
-            ]:
-                add(base + proj + ".lora_a", np.zeros((R, d_in), dtype=np.float32))
-                add(base + proj + ".lora_b", np.zeros((d_out, R), dtype=np.float32))
-                add(base + proj + ".pass_delta", np.zeros((3, R), dtype=np.float32))
-                add(base + proj + ".rem_delta", np.zeros((3, R), dtype=np.float32))
+            phys = CORE_START + i
+            if rec[phys]:
+                groups = [("linear_attn", [
+                    ("in_proj_a", S, key_dim), ("in_proj_b", S, val_dim),
+                    ("in_proj_qkv", S, key_dim * 2 + val_dim), ("out_proj", val_dim, S)])]
+            else:
+                groups = [("self_attn", [
+                    ("q_proj", S, q_dim), ("k_proj", S, kv_dim),
+                    ("v_proj", S, kv_dim), ("o_proj", N_EMBD_HEAD * N_HEAD, S)])]
+            groups.append(("mlp", [("up_proj", S, N_FF), ("down_proj", N_FF, S)]))
+            for mod, projs in groups:
+                for proj, d_in, d_out in projs:
+                    base = f"loop_core.{i}.layer.{mod}.{proj}."
+                    add(base + "lora_a", np.zeros((R, d_in), dtype=np.float32))
+                    add(base + "lora_b", np.zeros((d_out, R), dtype=np.float32))
+                    add(base + "pass_delta", np.zeros((3, R), dtype=np.float32))
+                    add(base + "rem_delta", np.zeros((3, R), dtype=np.float32))
 
     ww.write_header_to_file()
     ww.write_kv_data_to_file()
