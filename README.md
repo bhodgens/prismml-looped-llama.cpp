@@ -1,3 +1,28 @@
+# prismml-looped-llama.cpp
+
+> [!NOTE]
+> **This repository** is bhodgens' private working fork of the PrismML llama.cpp fork.
+> Its active branch, `looped-qwen35`, ports **LoopedQwen** - test-time layer looping for
+> Qwen3.8-27B / Ternary Bonsai 2.5 - onto the PrismML PTQ1_0 ternary runtime.
+>
+> **Origin of the looping work:** the reference implementation is
+> [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) (vLLM/Zig plugin,
+> tag `v3.1.2`), with the model card at blog.tiltastech.com. This port reimplements that
+> design natively in llama.cpp: a new `qwen35_looped` architecture
+> (`src/models/qwen35-looped.cpp`), the adapter/MTP-head GGUF converter
+> (`tools/loopedqwen-convert/`), and LoopCD hidden-state contrastive decoding.
+> The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
+> the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
+>
+> **Status (2026-12-01):** engine verified. T=1 is byte-identical to stock Bonsai PTQ1_0
+> on Metal and CUDA. Looped T=1 + MTP drafts at 84.7 tok/s vs 62.4 vanilla on a 32 GB
+> V100 (+36%), 15/20 LiveCodeBench easy. T>=2 looping is research-only - see
+> [`loopedqwen-next-steps.md`](loopedqwen-next-steps.md) for the full verdict.
+>
+> New to the underlying model? See [Ternary Bonsai 2.5](https://docs.prismml.com/models/bonsai-2-5-27b).
+
+---
+
 # llama.cpp
 
 > [!IMPORTANT]
