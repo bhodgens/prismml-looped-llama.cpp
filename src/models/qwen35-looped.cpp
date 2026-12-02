@@ -54,7 +54,9 @@ uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool terna
     return t;
 }
 
-// rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n)
+// rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n + eps).
+// eps 1e-6 is the value the graph passes to ggml_rms_norm; it floors the ratio
+// so an all-zero m stays finite.
 void looped_rms_match(float * out, const float * m, const float * ref, int n) {
     float ms = 0.0f;
     float rs = 0.0f;
@@ -62,7 +64,8 @@ void looped_rms_match(float * out, const float * m, const float * ref, int n) {
         ms += m[i] * m[i];
         rs += ref[i] * ref[i];
     }
-    const float scale = sqrtf(rs / n) / sqrtf(ms / n);
+    const float eps = 1e-6f;
+    const float scale = sqrtf(rs / n + eps) / sqrtf(ms / n + eps);
     for (int i = 0; i < n; ++i) {
         out[i] = m[i] * scale;
     }
@@ -75,6 +78,15 @@ void looped_extrapolate(float * out, const float * m_last, const float * ref, fl
         pre[i] = m_last[i] + omega * (m_last[i] - ref[i]);
     }
     looped_rms_match(out, pre.data(), m_last, n);
+}
+
+// cross-pass mixer: out_i = xf_i * (1 + dk_i) + g_i * delta_i. The "+1" is the
+// residual identity; dk zero-init leaves the stream at xf when g is zero.
+void looped_cross_pass_mixer(float * out, const float * xf, const float * dk,
+        const float * g, const float * delta, int n) {
+    for (int i = 0; i < n; ++i) {
+        out[i] = xf[i] * (1.0f + dk[i]) + g[i] * delta[i];
+    }
 }
 
 // ---------------------------------------------------------------------------

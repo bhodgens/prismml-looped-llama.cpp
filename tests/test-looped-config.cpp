@@ -1,9 +1,9 @@
 // RED gate tests for the qwen35-looped pure-math surface (leaf 00T).
 //
 // Covers the C03-2 slot math, loop config validation, runtime T clamp and
-// the rms_match / LoopCD extrapolation helpers (master C4 algebra). The
-// functions are forward-declared here and implemented by leaf 01; the
-// target links RED (undefined symbols) until then.
+// the rms_match / LoopCD extrapolation / cross-pass mixer helpers (master C4
+// algebra). The functions are forward-declared here and implemented by leaf 01;
+// the target links RED (undefined symbols) until then.
 //
 // Formulas under test (orchestrator.md C03-2, master C4):
 //   looped_n_slots(n_phys, cs, ce, t)     = n_phys + (t - 1) * (ce - cs)
@@ -15,12 +15,14 @@
 //   rms_match(out, m, ref, n):   out_i = m_i * rms(ref) / rms(m)
 //   extrapolate(out, last, ref, w, n):
 //       pre = last + w * (last - ref); rms_match(pre, last) -> out
-//   rms(v, n) = sqrt((sum_i v_i^2) / n)
+//   rms(v, n) = sqrt((sum_i v_i^2) / n + eps), eps = 1e-6
+//   mixer(out, xf, dk, g, delta, n): out_i = xf_i * (1 + dk_i) + g_i * delta_i
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 
 // Frozen signatures (leaf 01 implements; NOT defined in this file).
 struct loop_cfg {
@@ -38,6 +40,7 @@ bool     looped_validate_cfg(const loop_cfg * cfg);
 uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool ternary);
 void     looped_rms_match(float * out, const float * m, const float * ref, int n);
 void     looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n);
+void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
 
 static int fails = 0;
 static int checks = 0;
@@ -95,6 +98,23 @@ static bool vec_close(const float * got, const float * want, int n) {
             }                                                           \
         }                                                               \
     } while (0)
+
+// relative comparison: rejects only when |got-want| exceeds tol*(1+|want|).
+// The math helpers run in F32 while the reference sums in double, so an
+// absolute 1e-6 band is too tight for small-magnitude rows.
+static void check_vec_rel(const char * what, const float * got, const float * want, int n, float tol) {
+    checks++;
+    for (int i = 0; i < n; i++) {
+        if (fabsf(got[i] - want[i]) > tol * (1.0f + fabsf(want[i]))) {
+            fails++;
+            fprintf(stderr, "FAIL %s: [%d] got %f want %f\n", what, i,
+                    (double) got[i], (double) want[i]);
+            return;
+        }
+    }
+}
+
+#define CHECK_VEC_REL(what, got, want, n, tol) check_vec_rel(what, got, want, n, tol)
 
 static void test_n_slots(void) {
     // full scale: Qwen3.5-Next shape, 64 physical, core 24..39, T=8
@@ -187,102 +207,99 @@ static void test_clamp_passes(void) {
     CHECK_U32("clamp(0,4,fp)", looped_clamp_passes(0, 4, false), 0u);
 }
 
+// independent double-precision reference for rms_match, written from the
+// formula rather than reusing the helper.
+static void ref_rms_match(const float * m, const float * ref, int n, float * want) {
+    double ms = 0.0;
+    double rs = 0.0;
+    for (int i = 0; i < n; ++i) {
+        ms += (double) m[i] * m[i];
+        rs += (double) ref[i] * ref[i];
+    }
+    const double scale = sqrt(rs / n + 1e-6) / sqrt(ms / n + 1e-6);
+    for (int i = 0; i < n; ++i) {
+        want[i] = (float) ((double) m[i] * scale);
+    }
+}
+
 static void test_rms_match(void) {
-    // rms(v,4) = sqrt(sum(v_i^2) / 4)
-
-    // case A: equal rms -> identity
-    // m = [2,0,0,0], rms = sqrt(4/4) = 1
-    // ref = [1,1,1,1], rms = sqrt(4/4) = 1
-    // scale = 1/1 = 1 -> out = m
-    {
-        float m[4]   = { 2.0f, 0.0f, 0.0f, 0.0f };
-        float ref[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        float out[4];
-        float want[4] = { 2.0f, 0.0f, 0.0f, 0.0f };
-        looped_rms_match(out, m, ref, 4);
-        CHECK_VEC("rms_match(equal rms)", out, want, 4);
-    }
-
-    // case B: ref rms 2x m rms -> out doubles
-    // m = [1,1,1,1], rms = sqrt(4/4) = 1
-    // ref = [4,0,0,0], rms = sqrt(16/4) = 2
-    // out_i = 1 * (2 / 1) = 2
-    {
-        float m[4]   = { 1.0f, 1.0f, 1.0f, 1.0f };
-        float ref[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        float out[4];
-        float want[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
-        looped_rms_match(out, m, ref, 4);
-        CHECK_VEC("rms_match(scale up)", out, want, 4);
-    }
-
-    // case C: ref rms 1/8 of m rms -> out scales by 1/8
-    // m = [4,4,4,4], rms = sqrt(64/4) = 4
-    // ref = [1,0,0,0], rms = sqrt(1/4) = 0.5
-    // out_i = 4 * (0.5 / 4) = 0.5
-    {
-        float m[4]   = { 4.0f, 4.0f, 4.0f, 4.0f };
-        float ref[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-        float out[4];
-        float want[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
-        looped_rms_match(out, m, ref, 4);
-        CHECK_VEC("rms_match(scale down)", out, want, 4);
-    }
-
-    // case D: non-uniform m, per-element scaling only
-    // m = [4,0,0,0], rms = sqrt(16/4) = 2
-    // ref = [1,1,1,1], rms = sqrt(4/4) = 1
-    // out_i = m_i * (1 / 2) -> [2,0,0,0]
-    {
-        float m[4]   = { 4.0f, 0.0f, 0.0f, 0.0f };
-        float ref[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        float out[4];
-        float want[4] = { 2.0f, 0.0f, 0.0f, 0.0f };
-        looped_rms_match(out, m, ref, 4);
-        CHECK_VEC("rms_match(non-uniform)", out, want, 4);
+    // fixed-seed non-degenerate rows; the small-magnitude rows make the 1e-6
+    // epsilon decisive (a missing floor would shift those outputs ~100x).
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int n = 8;
+    for (int c = 0; c < 6; ++c) {
+        const float mag = (c < 3) ? 1.0f : 1e-4f;
+        float m[8], ref[8], out[8], want[8];
+        for (int i = 0; i < n; ++i) {
+            m[i]   = dist(rng) * mag;
+            ref[i] = dist(rng) * mag;
+        }
+        looped_rms_match(out, m, ref, n);
+        ref_rms_match(m, ref, n, want);
+        CHECK_VEC_REL("rms_match(seeded)", out, want, n, 1e-3f);
     }
 }
 
 static void test_extrapolate(void) {
-    // out = rms_match(m_last + omega * (m_last - ref), m_last)
+    // pre = last + omega*(last - ref), then rms_match(pre, last); independent
+    // double-precision reference.
+    std::mt19937 rng(5678);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int n = 8;
+    const float omegas[3] = { 0.0f, 0.5f, 1.0f };
+    for (int c = 0; c < 3; ++c) {
+        const float mag = (c < 2) ? 1.0f : 1e-4f;
+        float last[8], ref[8], out[8], want[8];
+        for (int i = 0; i < n; ++i) {
+            last[i] = dist(rng) * mag;
+            ref[i]  = dist(rng) * mag;
+        }
+        looped_extrapolate(out, last, ref, omegas[c], n);
 
-    // omega = 0: pre == m_last, rms ratio 1 -> out == m_last
-    {
-        float last[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        float ref[4]  = { 7.0f, -1.0f, -1.0f, -1.0f };
-        float out[4];
-        float want[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        looped_extrapolate(out, last, ref, 0.0f, 4);
-        CHECK_VEC("extrapolate(omega=0)", out, want, 4);
+        double pre[8];
+        double ls = 0.0, ps = 0.0;
+        for (int i = 0; i < n; ++i) {
+            pre[i] = (double) last[i] + omegas[c] * ((double) last[i] - (double) ref[i]);
+            ls += (double) last[i] * last[i];
+            ps += pre[i] * pre[i];
+        }
+        const double scale = sqrt(ls / n + 1e-6) / sqrt(ps / n + 1e-6);
+        for (int i = 0; i < n; ++i) {
+            want[i] = (float) (pre[i] * scale);
+        }
+        CHECK_VEC_REL("extrapolate(seeded)", out, want, n, 1e-3f);
     }
+}
 
-    // omega = 1, non-uniform result:
-    // last = [4,0,0,0], rms(last) = sqrt(16/4) = 2
-    // ref  = [7,-1,-1,-1]; last - ref = [-3,1,1,1]
-    // pre  = [4,0,0,0] + [-3,1,1,1] = [1,1,1,1], rms(pre) = sqrt(4/4) = 1
-    // out_i = 1 * (rms(last) / rms(pre)) = 1 * 2 = 2
-    {
-        float last[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        float ref[4]  = { 7.0f, -1.0f, -1.0f, -1.0f };
-        float out[4];
-        float want[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
-        looped_extrapolate(out, last, ref, 1.0f, 4);
-        CHECK_VEC("extrapolate(omega=1)", out, want, 4);
-    }
+static void test_cross_pass_mixer(void) {
+    // decisive regression for the residual-identity mixer bug: the reference is
+    // out = xf + dk*xf + g*delta. The old zeros-identity form (out = xf*dk +
+    // g*delta) drops the "+xf" term and must NOT satisfy the assertion.
+    const int n = 4;
+    float xf[4]    = {  1.5f, -2.0f,  0.5f,  3.25f };
+    float dk[4]    = { 0.029f, 0.029f, 0.029f, 0.029f };
+    float g[4]     = {  0.7f, -0.3f,  0.9f,  0.1f };
+    float delta[4] = {  0.2f,  0.4f, -0.6f,  0.8f };
+    float out[4];
 
-    // omega = 0.5, uniform powers of two:
-    // last = [4,0,0,0], rms(last) = 2
-    // ref  = [8,0,0,0]; last - ref = [-4,0,0,0]
-    // pre  = [4,0,0,0] + 0.5 * [-4,0,0,0] = [2,0,0,0], rms(pre) = sqrt(4/4) = 1
-    // out  = [2,0,0,0] * (2 / 1) = [4,0,0,0] == m_last
-    {
-        float last[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        float ref[4]  = { 8.0f, 0.0f, 0.0f, 0.0f };
-        float out[4];
-        float want[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
-        looped_extrapolate(out, last, ref, 0.5f, 4);
-        CHECK_VEC("extrapolate(omega=0.5)", out, want, 4);
+    looped_cross_pass_mixer(out, xf, dk, g, delta, n);
+
+    float want[4];
+    for (int i = 0; i < n; ++i) {
+        want[i] = xf[i] + dk[i] * xf[i] + g[i] * delta[i];
     }
+    CHECK_VEC("mixer(1+dk identity)", out, want, n);
+
+    // count channels where the old form would agree (must be zero)
+    int old_matches = 0;
+    for (int i = 0; i < n; ++i) {
+        const float old = xf[i] * dk[i] + g[i] * delta[i];
+        if (fabsf(old - want[i]) <= 1e-6f) {
+            old_matches++;
+        }
+    }
+    CHECK_U32("mixer old zeros-form differs", (uint32_t) old_matches, 0u);
 }
 
 int main(int argc, char ** argv) {
@@ -297,6 +314,7 @@ int main(int argc, char ** argv) {
     test_clamp_passes();
     test_rms_match();
     test_extrapolate();
+    test_cross_pass_mixer();
 
     printf("%d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;

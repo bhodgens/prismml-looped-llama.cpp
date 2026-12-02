@@ -29,6 +29,7 @@ bool     looped_validate_cfg(const loop_cfg * cfg);
 uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool ternary);
 void     looped_rms_match(float * out, const float * m, const float * ref, int n);
 void     looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n);
+void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
 
 struct llama_model_qwen35_looped : public llama_model_qwen35 {
     llama_model_qwen35_looped(const struct llama_model_params & params)
