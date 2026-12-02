@@ -1,24 +1,19 @@
 # LoopedQwen on Bonsai 2.5 - final state (2026-12-01)
 
 Status: engine correct and verified on Metal and CUDA. All defects found today are fixed.
-FINAL VERDICT (n=20 quality matrix, WS25): T=1 + transplanted head + MTP is the shipping
-configuration (GO). T>=2 looping is NO-GO: quality drops to 4/20 (T=2) and 7/20 (T=3)
-against T=1's 15/20, matched-outcome token savings do not exist, and MTP acceptance
-collapses to ~0 on long real-world generations at T>=2. Earlier short-prompt tables showed
-1.6-1.8x MTP wins at all depths; that regime does not survive LCB-length decoding.
+FINAL VERDICT (replanned 2026-12-02): objective is the BEST DEPTH (T=2/T=3) + MTP + no draft-acceptance decay, max tok/s, CUDA first then AMD.
+Current blockers: WS32 root-causing the CUDA-only T>=2 token-wall numerics bug (Metal reference: T=2 14/20, T=3 17/20, zero walls, MTP lossless bit-identical); WS33 attacking launch gaps (43% of looped decode time).
+Superseded prior verdict: T=1 + MTP as the ship config (still valid as fallback while WS32 runs). MTP itself: works - NaN gate (cad1d84e6) + pending_h (6f7c80c2c) fixed and validated; acceptance healthy through long gens on non-walled output.
 
-## Quality (n=20, 4096 cap, greedy, one session) - THE DECIDING MEASUREMENT
+## Quality (n=20, 4096 cap, greedy, one session) - SUPERSEDED: CUDA numbers were backend-numerics artifacts
 
-| depth | pass  | paired sign test vs T=1 | matched median token delta |
+| depth | pass (CUDA) | pass (Metal, authoritative) | paired sign test vs T=1 (Metal) |
 |---|---|---|---|
-| T=1 | 15/20 | - | - |
-| T=2 |  4/20 | 11-0, p=0.001 | +6 (worse) |
-| T=3 |  7/20 | 10-2, p=0.039 | +20 (worse) |
+| T=1 | 15/20 | 15/20 | - |
+| T=2 |  4/20 | 14/20 | pending after WS32 fix |
+| T=3 |  7/20 | 17/20 (beats T=1) | pending after WS32 fix |
 
-Zero wrong-code failures in 60 generations; every failure is cap exhaustion without a
-closing fence. Intent-to-treat token cost at T>=2 is 1.4-1.7x MORE, not less. The prior
-5.8%/14.7% token-saving claims were n=3 artifacts and are withdrawn. Only defensible use
-of depth: T=3 as a last-resort retry for cap-failures (rescued 1873_D).
+Zero wrong-code; CUDA failures are a numerics wall attractor (WS32), not model behavior. MTP on/off decisions bit-identical on Metal (no losslessness loss, no hiding). Mixer-recal (wk/ws27/recal300 -> looped-mixer-recal-f32.gguf) demoted to amplifier-role A/B only.
 
 ## Performance (short-prompt regime, 256 tokens) - superseded by WS25 for real workloads
 
@@ -129,25 +124,55 @@ degenerate on ternary weights; the vendor's 0.25 and 0.15 were tuned on the 1.76
 - The 200-step ternary recalibration produced a neutral adapter. Do not ship it.
 - Nothing is pushed. Branches `looped-qwen35` and `ws1-mtp-map` are local.
 
-## Open items
+## Replanned for T>1 + MTP objective
 
-1. Closed. The shipping branch's `convert_looped_qwen35.py` was ported from socrates at
-   `de9c97b6d`. The divergence was six changes, not three: the reversed reshape in
-   `load_bf16_raw`, the `mtp.norm` to `shared_head_norm` mapping, the missing
-   `mtp.pre_fc_norm_embedding` entry, the `MTP_UNIT_OFFSET` pair, the
-   `MTP_SHARED_HEAD_NORM` gate, and a dropped `.T` on the hf-layout head matmuls. Both
-   clones now carry the same file (md5 `db5fb0f4d324f45806019bf85f6fd7ca`), and a Mac
-   reconversion from canonical inputs reproduces `looped-omega0-socrates.gguf` as a
-   whole-file byte match, sha256 `dd3ea0c07eeee70f5e08923985aec9084acd817f35388b4b482329fa89e4a2c5`.
-   With the offset disabled, exactly three tensors differ by 1.000000, as intended.
-2. `tools/loopedqwen-convert/tests/conftest.py:191-211` builds a synthetic checkpoint without
-   the module segment. Fidelity gap, not a bug - the converter is a pure prefix rename.
-   The fixture suite also could not be run for lack of pytest in the MLX venv; the
-   byte-exact reconversion is the stronger end-to-end check.
-3. Closed. The n>=20 benchmark ran (WS25): quality NO-GO for T>=2, token savings absent,
-   MTP acceptance collapses to ~0 on long generations at T>=2. VRAM is fine at every depth
-   (+6 to +32 MiB T=1 to T=3, peak ~15.3 GiB of 32 GiB).
-4. Two follow-ups filed as issues on bhodgens/llama.cpp with revisit conditions:
-   the T>=2 long-generation acceptance collapse, and an honest ternary recalibration
-   re-evaluation on the n=20 harness.
-5. Push decision.
+GOAL (2026-12-02): ship the best depth - T=2 or T=3 - with MTP spec decode and NO
+draft-acceptance decay, at maximum tok/s. CUDA (V100, socrates) first, then AMD
+(borg: R9700/Strix, gfx1151/gfx1201, ROCm 7.2.1). Metal is the reference/debug lens
+only, never the ship target. The prior T=1-only ship framing is SUPERSEDED; T=1 + MTP
+remains the fallback while the critical path below runs.
+
+Critical path, in order:
+
+1. WS32: root-cause and fix the CUDA-only T>=2 token-repetition wall (4-5/20 on CUDA
+   vs 14/17 on Metal). First suspects: FA-off path and cache type. This gates everything.
+2. Post-fix CUDA matrix on WS32: n>=20 quality re-run at T=1/T=2/T=3, MTP acceptance
+   curves through long generations (decay must be gone), and the T=2-vs-T=3 decision
+   table. This answers the one open quality question (below).
+3. WS33: kill the per-pass decode cost - ~6-7 ms/token with 43% launch gaps - via CUDA
+   graph capture / launch fusion (lever P3 in the merged ranked port list). Runs on
+   socrates with GPU-window etiquette (never touch the RTX 3060).
+4. `--cache-type q8_0` KV test (lever P2, near-zero-cost perf win; fold into the
+   post-fix matrix runs).
+5. Drafter recalibration on looped hidden states (Mac CPU/MLX pipeline prep done):
+   close the acceptance gap vs the 0.678-0.731 vendor reference without reintroducing
+   decay.
+6. AMD port to borg AFTER CUDA is clean. HIP gets PTQ1_0 via globbed CUDA sources;
+   the hand-written RDNA decode kernel is vecdotq.cuh:1012; PT-planar/MMQ are
+   CUDA-only; no Q2_0 fallback for looped. See
+   /Users/caimlas/loopedqwen-amd-feasibility.md. Smoke agent runs in a separate dir.
+7. LoopVQ codebook fit (48-step, lever P5) and LoopKV profile (lever P0, post-recal)
+   - ranked BEHIND items 1-6; only pursue once the depth+MTP+no-decay config ships.
+8. Deck/summary refresh last, once numbers above are final.
+
+Explicit demotions from the prior plan:
+
+- Mixer recalibration (wk/ws27/recal300, exported looped-mixer-recal-f32.gguf) is
+  optional, amplifier-role A/B only, pending WS32. Not a ship prerequisite.
+- "T=1 + MTP is the shipping configuration" framing is superseded by this replan.
+- The n=20 T>=2 quality NO-GO is reclassified: the CUDA collapses are a backend
+  numerics wall, not model behavior. Metal reference says quality IMPROVES with
+  depth (T=2 14/20, T=3 17/20, zero walls, MTP bit-identical lossless).
+
+Carried from the old open-items list, still true:
+
+- Converter parity is closed (de9c97b6d); the conftest.py:191-211 fixture fidelity gap
+  is a known gap, not a bug.
+- Nothing is pushed. Branches `looped-qwen35` and `ws1-mtp-map` are local. Follow-up
+  issues #1/#2 exist on bhodgens/prismml-looped-llama.cpp; revisit conditions now
+  include WS32 results.
+- Push decision remains open.
+
+ONE OPEN QUALITY QUESTION: does the CUDA wall fix (item 1) restore Metal-level T>=2
+quality on CUDA - 14/20 at T=2 and 17/20 at T=3 with healthy, non-decaying MTP
+acceptance? Until item 2 answers it, every depth decision is provisional.
