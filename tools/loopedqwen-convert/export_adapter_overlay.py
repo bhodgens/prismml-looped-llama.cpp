@@ -13,6 +13,15 @@ Two output shapes:
                             and copy the base KVs, producing a complete
                             loadable qwen35_looped model. Never requantizes.
 
+MTP head:
+  ``--mtp model-mtp.safetensors`` writes the 15-tensor MTP head at
+  ``blk.<n_layer>.`` (4 nextn norms + the head block's 11 layer tensors) from
+  the calibrated sidecar and stamps ``nextn_predict_layers = 1``, so the
+  exported model drives speculative decoding on its own. Without ``--mtp`` a
+  base that already carries a head keeps it (and its nextn KV) verbatim.
+  ``--head-quant q4_0`` stores the head's 8 matmuls as ggml Q4_0 (the 7 norms
+  stay F32), matching the vendor layout and saving ~1.46 GB.
+
 Tensor naming, dim order, pass-slot slicing and the C1 metadata table are taken
 from ``convert_looped_qwen35.py`` in this directory so both writers stay
 byte-compatible.
@@ -24,6 +33,7 @@ per-family PASS/FAIL and exiting non-zero on any mismatch.
 
 import argparse
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -35,27 +45,74 @@ sys.path.insert(0, str(REPO_ROOT / "gguf-py"))
 sys.path.insert(0, str(HERE))
 
 import gguf  # noqa: E402
+from gguf.constants import GGMLQuantizationType as GT  # noqa: E402
+from gguf.quants import quantize as gguf_quantize  # noqa: E402
 
 from convert_looped_qwen35 import (  # noqa: E402
     FAMILY_NAMES,
     c1_table,
     c2_gguf_name,
     copy_base_kv,
-    load_bf16_raw,
     load_safetensors,
 )
 
 ARCH = "qwen35_looped"
 LOOP_KV_PREFIX = ARCH + ".loop."
+NEXTN_KV = ARCH + ".nextn_predict_layers"
+
+# MTP head: sidecar key -> suffix under blk.<n_layer>. The 4 nextn norms are
+# named .nextn.*; the 11 others are the head block's regular layer tensors. The
+# sidecar stores row-major at the same dim order the GGUF uses, so no transpose.
+HEAD_MTP_MAP = (
+    ("mtp.fc.weight",                        "nextn.eh_proj.weight"),
+    ("mtp.norm.weight",                      "nextn.shared_head_norm.weight"),
+    ("mtp.pre_fc_norm_embedding.weight",     "nextn.enorm.weight"),
+    ("mtp.pre_fc_norm_hidden.weight",        "nextn.hnorm.weight"),
+    ("mtp.layers.0.input_layernorm.weight",           "attn_norm.weight"),
+    ("mtp.layers.0.post_attention_layernorm.weight",  "post_attention_norm.weight"),
+    ("mtp.layers.0.self_attn.q_norm.weight",          "attn_q_norm.weight"),
+    ("mtp.layers.0.self_attn.k_norm.weight",          "attn_k_norm.weight"),
+    ("mtp.layers.0.self_attn.q_proj.weight",          "attn_q.weight"),
+    ("mtp.layers.0.self_attn.k_proj.weight",          "attn_k.weight"),
+    ("mtp.layers.0.self_attn.v_proj.weight",          "attn_v.weight"),
+    ("mtp.layers.0.self_attn.o_proj.weight",          "attn_output.weight"),
+    ("mtp.layers.0.mlp.gate_proj.weight",             "ffn_gate.weight"),
+    ("mtp.layers.0.mlp.up_proj.weight",               "ffn_up.weight"),
+    ("mtp.layers.0.mlp.down_proj.weight",             "ffn_down.weight"),
+)
+
+# the 8 head matmuls; the other 7 head tensors are 1-D norms kept F32.
+HEAD_MATMUL = frozenset((
+    "nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+    "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+))
 
 
 def to_numpy(entry, name):
     """safetensors value -> float32 numpy array (BF16 read as raw uint16)."""
     if isinstance(entry, tuple) and entry and entry[0] == "__BF16__":
         _, real_name, src = entry
-        raw = load_bf16_raw(real_name, src)          # uint16 bit pattern
-        return (raw.astype(np.uint32) << 16).view(np.float32)
+        return _sidecar_f32(real_name, src)
     return np.asarray(entry)
+
+
+def _sidecar_f32(name, path):
+    """Read one safetensors tensor as float32 in GGUF dim order (row-major)."""
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(n))
+        info = hdr[name]
+        st, en = info["data_offsets"]
+        f.seek(8 + n + st)
+        raw = f.read(en - st)
+    if info["dtype"] == "BF16":
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        arr = (u16.astype(np.uint32) << 16).view(np.float32)
+    elif info["dtype"] == "F32":
+        arr = np.frombuffer(raw, dtype=np.float32)
+    else:
+        sys.exit(f"error: sidecar {name} has unsupported dtype {info['dtype']}")
+    return np.ascontiguousarray(arr.reshape(info["shape"]))
 
 
 def build_overlay(ckpt, cfg, t_max, dtype):
@@ -86,14 +143,72 @@ def build_overlay(ckpt, cfg, t_max, dtype):
     return out, counts
 
 
-def write_gguf(path, overlay, kvs, base_reader=None, base_arch=None):
-    """Write the overlay (and optionally the verbatim base) to ``path``."""
+def store_head(arr, head_quant, is_matmul):
+    """(array, raw_ggml_type) for a head tensor: Q4_0 matmul or F32."""
+    if head_quant == "q4_0" and is_matmul:
+        q = gguf_quantize(np.ascontiguousarray(arr, dtype=np.float32), GT.Q4_0)
+        return q, GT.Q4_0
+    return np.ascontiguousarray(np.asarray(arr, dtype=np.float32)), None
+
+
+def head_from_mtp(path, nl, head_quant):
+    """15 head tensors at blk.<nl> built from model-mtp.safetensors."""
+    side = load_safetensors(path)
+    out = []
+    for side_name, suffix in HEAD_MTP_MAP:
+        if side_name not in side:
+            sys.exit(f"error: MTP sidecar missing tensor {side_name}")
+        arr = to_numpy(side[side_name], side_name)
+        arr, raw = store_head(arr, head_quant, suffix in HEAD_MATMUL)
+        out.append((f"blk.{nl}.{suffix}", arr, raw))
+    return out
+
+
+def head_from_base(reader, nl, head_quant):
+    """Requantize a base's in-place head. Returns (entries, skipped_names)."""
+    prefix = f"blk.{nl}."
+    out, skip = [], set()
+    for t in reader.tensors:
+        if not t.name.startswith(prefix):
+            continue
+        suffix = t.name[len(prefix):]
+        if suffix not in HEAD_MATMUL:
+            continue
+        arr, raw = store_head(np.asarray(t.data), head_quant, True)
+        out.append((t.name, arr, raw))
+        skip.add(t.name)
+    return out, skip
+
+
+def apply_loopcd(kvs, cfg):
+    """Prefer the checkpoint's LoopCD keys when present (else keep constants)."""
+    t2 = cfg.get("think_omega_t2", cfg.get("loop_cd_omega"))
+    t3 = cfg.get("think_omega_t3", cfg.get("loop_cd_omega"))
+    rms = cfg.get("rms_match", cfg.get("loop_cd_rms_match"))
+    V = gguf.GGUFValueType
+    if t2 is not None:
+        kvs[f"{LOOP_KV_PREFIX}think_omega_t2"] = (float(t2), V.FLOAT32)
+    if t3 is not None:
+        kvs[f"{LOOP_KV_PREFIX}think_omega_t3"] = (float(t3), V.FLOAT32)
+    if rms is not None:
+        kvs[f"{LOOP_KV_PREFIX}rms_match"] = (bool(rms), V.BOOL)
+    return kvs
+
+
+def write_gguf(path, overlay, kvs, base_reader=None, base_arch=None, skip=()):
+    """Write the overlay (and optionally the verbatim base) to ``path``.
+
+    ``overlay`` entries are (name, ndarray, raw_ggml_type|None). ``skip`` names
+    base tensors replaced by an overlay/head entry (dedup, no duplicate tensors).
+    """
+    skip = set(skip)
     writer = gguf.GGUFWriter(str(path), arch=ARCH)
     if base_reader is not None:
         writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
         copy_base_kv(writer, base_reader, base_arch)
-        # block_count is rewritten by copy_base_kv; the loop block adds the rest.
         for tensor in base_reader.tensors:
+            if tensor.name in skip:
+                continue
             writer.add_tensor_info(tensor.name, tensor.data.shape, tensor.data.dtype,
                                    tensor.data.nbytes, tensor.tensor_type)
     else:
@@ -101,16 +216,18 @@ def write_gguf(path, overlay, kvs, base_reader=None, base_arch=None):
                              gguf.GGUFValueType.STRING)
     for key, (val, vtype) in kvs.items():
         writer.add_key_value(key, val, vtype)
-    for name, arr in overlay:
-        writer.add_tensor_info(name, arr.shape, arr.dtype, arr.nbytes)
+    for name, arr, raw in overlay:
+        writer.add_tensor_info(name, arr.shape, arr.dtype, arr.nbytes, raw)
 
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_ti_data_to_file()
     if base_reader is not None:
         for tensor in base_reader.tensors:
+            if tensor.name in skip:
+                continue
             writer.write_tensor_data(tensor.data, tensor_endianess=base_reader.endianess)
-    for _, arr in overlay:
+    for _, arr, _ in overlay:
         writer.write_tensor_data(arr)
     writer.close()
 
@@ -190,6 +307,16 @@ def verify(path, reference, expect_block_count=False):
     return total_bad == 0 and all(o for _, o, _ in kv_rows)
 
 
+def base_head_index(reader):
+    """Head block index from a base that carries blk.<n>.nextn.* tensors."""
+    import re
+    for t in reader.tensors:
+        m = re.match(r"blk\.(\d+)\.nextn\.", t.name)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -200,9 +327,17 @@ def main():
                     help="overlay storage dtype (C2 storage contract: f32)")
     ap.add_argument("--base", default=None,
                     help="optional base GGUF to merge into a complete looped model")
+    ap.add_argument("--mtp", default=None,
+                    help="optional model-mtp.safetensors; adds the 15-tensor MTP head")
+    ap.add_argument("--head-quant", choices=("f32", "q4_0"), default="f32",
+                    help="head storage for the 8 matmuls (q4_0 matches the vendor)")
     ap.add_argument("--verify-against", default=None,
                     help="optional reference GGUF; compare loop_* tensors and KVs")
     args = ap.parse_args()
+
+    out_path = Path(args.out)
+    if out_path.exists():
+        sys.exit(f"error: refusing to overwrite existing file {out_path}")
 
     meta = json.loads(Path(args.ckpt_json).read_text(encoding="utf-8"))
     cfg = meta["loop_config"]
@@ -210,17 +345,56 @@ def main():
 
     ckpt = load_safetensors(args.ckpt)
     overlay, counts = build_overlay(ckpt, cfg, t_max, args.dtype)
-    kvs = c1_table(cfg, t_max)
+    kvs = apply_loopcd(c1_table(cfg, t_max), cfg)
 
     base_reader = base_arch = None
+    base_block_count = 0
     if args.base:
         base_reader = gguf.GGUFReader(str(args.base))
         arch_field = base_reader.fields.get(gguf.Keys.General.ARCHITECTURE)
         if arch_field is None:
             sys.exit("error: base GGUF missing general.architecture")
         base_arch = arch_field.contents()
+        bc_field = base_reader.fields.get(f"{base_arch}.block_count")
+        if bc_field is not None:
+            base_block_count = int(bc_field.contents())
 
-    write_gguf(args.out, overlay, kvs, base_reader, base_arch)
+    # the head block sits after the loop expansion of the base trunk.
+    nl = base_block_count + (int(t_max) - 1) * (int(cfg["core_end"]) - int(cfg["core_start"]))
+
+    entries = [(name, arr, None) for name, arr in overlay]
+    skip = set()
+    head_present = False
+    head_src = None
+
+    if args.mtp:
+        if base_reader is None:
+            sys.exit("error: --mtp needs --base (the head slot depends on the base)")
+        entries += head_from_mtp(args.mtp, nl, args.head_quant)
+        head_present = True
+        head_src = f"sidecar {args.mtp}"
+
+    if base_reader is not None:
+        bnl = base_head_index(base_reader)
+        if bnl is not None and not args.mtp:
+            head_present = True
+            head_src = f"base blk.{bnl}"
+            if args.head_quant != "f32":
+                bentries, bskip = head_from_base(base_reader, bnl, args.head_quant)
+                entries += bentries
+                skip |= bskip
+
+    # overlay and injected head names replace any colliding base tensors.
+    skip |= {name for name, _, _ in entries}
+
+    base_has_nextn = base_reader is not None and (
+        f"{base_arch}.nextn_predict_layers" in base_reader.fields
+        or f"{ARCH}.nextn_predict_layers" in base_reader.fields
+    )
+    if head_present and not base_has_nextn:
+        kvs[NEXTN_KV] = (1, gguf.GGUFValueType.UINT32)
+
+    write_gguf(args.out, entries, kvs, base_reader, base_arch, skip)
 
     print("== adapter overlay exported ==")
     print(f"  ckpt: {args.ckpt}")
@@ -228,7 +402,10 @@ def main():
     print(f"  loop_core tensors: {counts['loop_core']}")
     print(f"  loop_coda tensors: {counts['loop_coda']}")
     print(f"  loop KVs: {len(kvs)}")
-    print(f"  base merged: {'yes (' + str(len(base_reader.tensors)) + ' tensors)' if base_reader else 'no (overlay only)'}")
+    print(f"  MTP head: {'15 tensors (' + str(head_src) + ', ' + args.head_quant + ')' if head_present else 'none'}"
+          + (f" blk.{nl}" if head_present else ""))
+    print(f"  nextn_predict_layers: {1 if head_present else 0}")
+    print(f"  base merged: {'yes (' + str(len(base_reader.tensors)) + ' tensors, ' + str(len(skip)) + ' replaced)' if base_reader else 'no (overlay only)'}")
     print(f"  total size: {Path(args.out).stat().st_size:,} bytes")
 
     if args.verify_against:
