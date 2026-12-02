@@ -87,6 +87,13 @@ HEAD_MATMUL = frozenset((
     "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
 ))
 
+# the sidecar stores these three head norms as (w - 1); the runtime multiplies
+# by the stored weight, so add 1.0 to recover w (the base conversion does the same).
+HEAD_NORM_OFFSET = 1.0
+HEAD_OFFSET_NORMS = frozenset((
+    "attn_q_norm.weight", "attn_k_norm.weight", "nextn.shared_head_norm.weight",
+))
+
 
 def to_numpy(entry, name):
     """safetensors value -> float32 numpy array (BF16 read as raw uint16)."""
@@ -159,6 +166,8 @@ def head_from_mtp(path, nl, head_quant):
         if side_name not in side:
             sys.exit(f"error: MTP sidecar missing tensor {side_name}")
         arr = to_numpy(side[side_name], side_name)
+        if suffix in HEAD_OFFSET_NORMS:
+            arr = arr + HEAD_NORM_OFFSET
         arr, raw = store_head(arr, head_quant, suffix in HEAD_MATMUL)
         out.append((f"blk.{nl}.{suffix}", arr, raw))
     return out
