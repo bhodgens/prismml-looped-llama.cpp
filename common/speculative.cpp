@@ -3294,7 +3294,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (!(cur_p->data[0].p >= params.p_min)) {
+                    // NaN draft probabilities (degenerate draft state, e.g. after a token-wall) must
+                    // drop the draft: bare "p < p_min" fails open on NaN and wastes full-cost drafts
                     drafting[seq_id] = false;
                     n_drafting--;
 
