@@ -31,6 +31,7 @@ void     looped_rms_match(float * out, const float * m, const float * ref, int n
 void     looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n);
 void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
 float    looped_inv_rms(const float * v, int n);
+bool     looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all);
 
 struct llama_model_qwen35_looped : public llama_model_qwen35 {
     llama_model_qwen35_looped(const struct llama_model_params & params)

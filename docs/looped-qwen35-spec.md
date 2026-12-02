@@ -362,6 +362,11 @@ is reused across passes.
 
 ## Notes and Discovered Issues
 
+- Offload sizing: loop expansion makes `n_layer_all` larger than the base block
+  count (113 cache slots for the 27B ckpt family). Pass `-ngl` at or above that
+  count (a large value such as 999 works); a smaller `-ngl` silently leaves the
+  top loop slots on CPU and runs roughly 11x slower. The loader now warns with
+  both numbers when `-ngl` is short.
 - Python plugin vs Zig plugin: no mathematical disagreements found. The Zig
   plugin folds `(1 + delta_kappa_eff)` at load (`plugin.zig:1535`) instead of
   computing `x + dk*x` per step (`layers.py:392`); identical algebra. Zig

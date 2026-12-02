@@ -42,6 +42,7 @@ void     looped_rms_match(float * out, const float * m, const float * ref, int n
 void     looped_extrapolate(float * out, const float * m_last, const float * ref, float omega, int n);
 void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
 float    looped_inv_rms(const float * v, int n);
+bool     looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all);
 
 static int fails = 0;
 static int checks = 0;
@@ -319,6 +320,15 @@ static void test_inv_rms(void) {
     }
 }
 
+static void test_ngl_short(void) {
+    // the -ngl trap: loop expansion makes 113 slots; -ngl 99 leaves 14 on CPU
+    CHECK_BOOL("ngl_short(99,113)",  looped_ngl_short(99, 113),  true);
+    CHECK_BOOL("ngl_short(113,113)", looped_ngl_short(113, 113), false);
+    CHECK_BOOL("ngl_short(150,113)", looped_ngl_short(150, 113), false);
+    CHECK_BOOL("ngl_short(0,113)",   looped_ngl_short(0, 113),   false);
+    CHECK_BOOL("ngl_short(-1,113)",  looped_ngl_short(-1, 113),  false);
+}
+
 int main(int argc, char ** argv) {
     // silence unused warnings; the binary takes no arguments
     (void) argc;
@@ -333,6 +343,7 @@ int main(int argc, char ** argv) {
     test_extrapolate();
     test_cross_pass_mixer();
     test_inv_rms();
+    test_ngl_short();
 
     printf("%d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;

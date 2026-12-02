@@ -99,6 +99,11 @@ float looped_inv_rms(const float * v, int n) {
     return 1.0f / sqrtf(ss / n + 1e-6f);
 }
 
+// -ngl below the expanded loop slot count leaves part of the stack on CPU.
+bool looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all) {
+    return n_gpu_layers > 0 && (uint32_t) n_gpu_layers < n_layer_all;
+}
+
 // ---------------------------------------------------------------------------
 // placeholder arch/tensor enum ids (orchestrator integration point)
 // ---------------------------------------------------------------------------
@@ -181,6 +186,14 @@ void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
 
     LLAMA_LOG_INFO("%s: loop core [%u, %u) T_max %u max_passes %u, %u physical -> %u cache slots\n",
             __func__, cfg.start, cfg.end, cfg.count, cfg.max_passes, n_phys, n_slots);
+
+    // loop expansion lifts n_layer_all above the base block count; a smaller
+    // -ngl silently leaves the top loop slots on CPU and runs far slower.
+    const int ngl = (int) n_gpu_layers();
+    if (looped_ngl_short(ngl, hparams.n_layer_all)) {
+        LLAMA_LOG_WARN("%s: -ngl %d is below the %u looped cache slots; %u slot(s) stay on CPU (use -ngl %u)\n",
+                __func__, ngl, hparams.n_layer_all, hparams.n_layer_all - (uint32_t) ngl, hparams.n_layer_all);
+    }
 }
 
 // ---------------------------------------------------------------------------
