@@ -7,8 +7,13 @@ to run); its output lines are the commands in the tables below.
 
 Sources of truth: `loopedqwen-next-steps.md` (repo root), `/Users/caimlas/loopedqwen-amd-build.md`,
 `/Users/caimlas/loopedqwen-amd-feasibility.md`, `docs/looped-qwen35-spec.md`.
-Status of the ship config itself is provisional pending WS32 (CUDA T>=2 numerics wall);
-T=1 + MTP remains the fallback. This doc is the operational layer, not the quality verdict.
+Status (updated 2026-12-03, post-WS32/WS37): the CUDA T>=2 wall is root-caused to the
+flash-attention kernel path and fixed by launch-flag policy (`--flash-attn off`, section 0.3);
+CUDA quality parity with Metal is measured (15/20 every depth, FA off, no MTP). Ship state
+pre-WS40: **V100 = T=2, `--flash-attn off`, NO MTP** (15/20 at 47.0 t/s, zero-risk). T=2 + MTP
+(63.1 t/s) is conditional on the WS40 cross-request cascade fix; T=3 + MTP is dead until then.
+T=1 + MTP remains the fallback on the old flags. This doc is the operational layer, not the
+quality verdict.
 
 ---
 
@@ -33,15 +38,40 @@ Depth is selected with `LLAMA_LOOPED_PASSES=<T>` at process start. The binary lo
 process is not running the config you think. Ternary weights are hard-capped at T=3
 (`src/models/qwen35-looped.cpp`, `looped_clamp_passes` with the ternary clamp).
 
-### 0.3 Flash-attn: interim policy on V100
+### 0.3 Flash-attn: CONFIRMED policy on V100 (WS32 root cause closed)
 
-**INTERIM (until WS32 lands): test with `--flash-attn off` on V100 for T>=2.** WS32 is
-root-causing the CUDA-only T>=2 token-repetition wall and the first suspects are the
-FA-off path and the cache type; `--flash-attn on` is the stock-unit default and may be
-part of the interaction. Revisit this line the moment WS32 reports - this whole
-subsection is expected to be replaced by a verified per-platform FA recommendation.
-Strix/9700 ran the gate2 matrix with `-fa 1` and were coherent at T=1/2/3 (zero NaN),
-so `--flash-attn on` stands there.
+**`--flash-attn off` is REQUIRED on V100 for T>=2.** WS32 root-caused the CUDA-only T>=2
+token-repetition wall: it is the CUDA fused flash-attention kernel path, not the model. The
+same FA kernels dispatch at T=1/2/3 (VEC/TILE/MMA_F16), so loop depth itself amplifies their
+rounding through the pass-to-pass feedback; a walling request additionally poisons server
+state for subsequent requests (pos-0 '3'-streams through the looped per-pass slots). With
+`-fa off`, quality is 15/20 at T=2 and T=3 with 0 (and 2 residual model-level) walls -
+parity with Metal - at **zero measurable throughput cost** (46.45 vs 46.67 tg t/s in the
+LCB matrix). T=1 is unaffected and keeps `--flash-attn on` (64/64 token-identity gate PASS
+vs stock, 1/20 wall). Metal (M2 Ultra) FA path does not exhibit this; `--flash-attn on`
+stands on Metal.
+
+> **WARNING - do NOT combine `--flash-attn off` with `--spec-type draft-mtp` at T=3 until
+> the WS40 fix lands.** Measured (WS32 ship matrix): T=3 -fa off + MTP gives a catastrophic
+> **cross-request wall-contamination cascade - 2/20 pass**: after one request walls mid-gen,
+> every following request walls from position 0 with identical '3'-streams. This is a
+> second, non-NaN contamination vector that survives the earlier pending_h fixes
+> (cad1d84e6, 6f7c80c2c); fix in progress (WS40). T=2 + MTP under -fa off is *tolerable*
+> but degraded: 12/20 with 6 late-onset walls (char pos ~4400-7100). **`-fa off` + MTP OFF
+> is clean everywhere (15/20 at T=2, 0 walls)** - that is the zero-risk ship cell today.
+> Candidate alternate combo under validation: `GGML_CUDA_BATCH_INVARIANT=1` + `-fa on`
+> (routes decode/verify through the batch-invariant VEC kernel, keeps prefill on MMA);
+> wall-free on the 8-prompt repro set, n=20+MTP matrix pending.
+
+### 0.3b MTP + FA-off interaction (added with WS32)
+
+| cell (CUDA, greedy, n=20 LCB) | pass | walls | verdict |
+|---|---|---|---|
+| T=2 -fa off, no MTP | 15/20 | 0 | SHIP NOW: 47.0 t/s, zero risk |
+| T=2 -fa off + MTP | 12/20 | 6 late-onset | CONDITIONAL on WS40: 63.1 t/s |
+| T=3 -fa off, no MTP | 15/20 | 2 residual | clean 38.2 t/s cell |
+| T=3 -fa off + MTP | 2/20 | pos-0 cascade | DO NOT SHIP (WS40) |
+| T=1 -fa on + MTP | 15/20 | ~0 | safe on old flags, 81.0 t/s |
 
 ### 0.4 Prefill workloads: turn MTP off
 
@@ -102,30 +132,48 @@ engine is not built on that host yet. Point `LLAMA_SERVER` at a `looped-qwen35` 
 build before using any command below. Never touch the RTX 3060 (GPU 1) per standing
 GPU-window etiquette; pin `CUDA_VISIBLE_DEVICES=0`.
 
-Command lines (MTP on; drop `--spec-type draft-mtp` per section 0.4/0.6 rules; add
-`-ctk q8_0 -ctv q8_0` when KV-bound):
+Command lines (final FA policy per section 0.3; MTP on only where the table says so -
+T>=2 + MTP is conditional on WS40, and T=3 + MTP must not be run; drop `--spec-type
+draft-mtp` per section 0.4 rules; add `-ctk q8_0 -ctv q8_0` when KV-bound):
 
 ```
-# T=1 (MTP pays here: 105.2 t/s vs 62.9 MTP-off)
+# T=1 (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
 env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
-# T=2 (interim: FA off, section 0.3)
+# T=2 SHIP NOW (-fa off, NO MTP): 47.0 t/s, 15/20, zero walls
 env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
-  -ngl 999 --flash-attn off --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
+  -ngl 999 --flash-attn off -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
-# T=3 (interim: FA off, section 0.3)
+# T=2 + MTP -- CONDITIONAL, only after the WS40 cascade fix lands (63.1 t/s, 12/20 today)
+env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 \
+  llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
+  -ngl 999 --flash-attn off --spec-type draft-mtp --spec-draft-n-max 3 \
+  --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
+
+# T=3 (-fa off, MTP OFF only -- never combine -fa off + MTP at T=3 until WS40): 38.2 t/s, 15/20
 env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=3 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
-  -ngl 999 --flash-attn off --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
+  -ngl 999 --flash-attn off -c 4096 --host 0.0.0.0 --port 8080 --jinja
+
+# EXPERIMENTAL alternate combo (restores FA prefill throughput without the wall):
+# GGML_CUDA_BATCH_INVARIANT=1 + -fa on. Wall-free on the 8-prompt repro set; the
+# n=20 + MTP validation is pending -- treat as experimental, not a ship default.
+env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
+  llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
+  -ngl 999 --flash-attn on -c 4096 --host 0.0.0.0 --port 8080 --jinja
 ```
 
-Reference decode speeds (256-token greedy, MTP on/off paired, from
-`loopedqwen-next-steps.md`): T=1 105.2/62.9, T=2 77.2/47.4, T=3 67.6/38.5 t/s. Per extra
-pass costs ~6-7 ms/token. Acceptance: transplanted vendor head 0.548, our converted head
-0.434, vendor reference 0.678-0.731.
+Reference decode speeds (256-token greedy, fixed prompt, median of 3, clean GPU, FINAL
+CUDA ladder under the FA policy - `ws32-speed-ladder.jsonl`): T=1 (-fa on) 61.8 off /
+81.0 on t/s (1.31x), T=2 (-fa off) 47.0 / 63.1 (1.34x), T=3 (-fa off) 38.2 / 52.7 (1.38x).
+The previous 105.2/77.2/67.6 headline was FA-on at all depths in a different session and is
+superseded for T>=2. Quality under the policy (n=20 LCB, no MTP): 15/20, 15/20, 15/20 (Metal
+reference 15/14/17). Per extra pass costs ~3.3-3.4 ms GPU kernel time of required fused
+ternary matvec work (section 1.3). Acceptance: transplanted vendor head 0.548, our converted
+head 0.434, vendor reference 0.678-0.731.
 
 ### 1.1 The old stock systemd unit and its -ngl 99 trap
 
@@ -136,7 +184,7 @@ inspected 2026-12-02) launches the stock `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` wi
 into a looped service it is the 11x CPU-fallback trap of section 0.1.**
 
 Corrected looped unit - TEXT ONLY in this doc. **Do not install or edit anything on
-socrates from this runbook**; land it deliberately with the WS32 post-fix matrix.
+socrates from this runbook**; land it deliberately with the WS40 fix / post-WS32 matrix.
 
 ```ini
 # /etc/systemd/system/bonsai25-looped-v100.service  (proposal - NOT installed)
@@ -172,7 +220,8 @@ WantedBy=multi-user.target
 Unit notes: `--gpu-layers 999` (section 0.1); `-v` kept ON so the 75a5beae6 short-`-ngl`
 warning is actually visible in the journal (drop it only once you are sure); T comes from
 the env var, so changing depth never means touching ExecStart; for T>=2 flip
-`--flash-attn` to `off` per section 0.3 until WS32 lands; add `-ctk q8_0 -ctv q8_0` for
+`--flash-attn` to `off` (confirmed policy, section 0.3) and keep MTP OFF until WS40 lands;
+add `-ctk q8_0 -ctv q8_0` for
 KV pressure once CUDA verification of q8_0 KV completes (section 0.5); the stock unit's
 q4_0 KV + 1M ctx + parallel-4 choices were sized for stock serving, not looped - re-size
 before shipping.
@@ -205,6 +254,34 @@ env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 llama-cli \
    median of 5, and measure paired configs in ONE session - two sessions nine minutes
    apart produced a phantom 18 pct gap. Do not steer greedy decoding by "varying" the
    prompt with trailing digits (suffix "1" gave 0.56 acceptance, "2"-"5" gave 0.84).
+
+### 1.3 Decode-path facts (WS33 + WS37 - closed with evidence, no code change)
+
+The per-pass speed cost on V100 is FINAL and not a fixable routing inefficiency:
+
+- **Decode never pays a dequant round trip.** Exact per-token kernel windows (nsys, windows
+  segmented by the per-token logits DtoH memcpy) show ZERO `dequantize_block_ptq1_0` or
+  cutlass `Kernel2` calls in decode at stock T=1 or looped T=2/T=3. Every decode matmul -
+  including MTP verify at 2-8 columns - runs the fused PTQ1_0 vec kernels
+  (`mul_mat_vec_q` via `vec_dot_ptq1_0_q8_1` + the PT planar switch). The old "82% of kernel
+  time is the dequant->f16->GEMM round trip" figure was a **prefill-window misattribution**:
+  the PTQ1_0 MMQ tile path is Turing-gated (`turing_mma_available`, cc>=750), so on sm_70 only
+  **prefill** (batch > 8) falls to dequant + cuBLAS. That costs pp (55-82 t/s), not decode tg.
+- **Per extra pass = required matvec work:** +84 fused ternary `mul_mat_vec_q` launches
+  (16 loop-core layers x 5 trunk projections), +3.3-3.4 ms GPU busy/token, near the bandwidth
+  floor (~0.55-0.8 GB PTQ1_0 reads/pass at ~200 GB/s for the 1-col vec geometry), plus
+  ~0.6 ms activation-quant/fwht/rms and ~1-1.5 ms chunk-launch/sync overhead. The f32
+  overlay (mixer/gate/LoRA) ops contribute only ~0.3 ms/pass.
+- **Graphs are banked:** looped decode runs as captured CUDA graph replays (zero instantiates
+  in decode); graphs ON vs OFF differs by +0.8-2.5%, and the earlier "43% launch gaps" premise
+  was host starvation under a co-tenant + nsys attribution artifact.
+- Remaining CUDA speed levers are out of scope for ops: a Volta PTQ1_0 MMQ tile kernel
+  (prefill only) and 1-col vec bandwidth tuning (~1.5-2 ms/pass theoretical headroom).
+  The MTP multiplier (1.31-1.38x at the shipped settings) IS the speed story.
+- Levers measured and rejected: forcing PT-planar at 1 col (`GGML_CUDA_BATCH_INVARIANT=1`
+  routing) is speed-neutral/slightly negative (T2 21.7 vs 22.1 t/s paired) - its interest is
+  the FA-wall workaround (section 0.3), not speed; f32->f16 overlays save <=0.3 ms/pass and
+  risk the T=1 byte-identity gate.
 
 ---
 
@@ -310,21 +387,31 @@ scripts/looped-run.sh --platform 9700  --T 3 --exec    # maintenance window only
 
 Default is dry-run (prints the command). `--exec` runs it. Env overrides:
 `LLAMA_SERVER`, `PORT` (8080), `CTX_SIZE` (4096). The script bakes in: `-ngl 999`
-always; `--flash-attn off` on v100 T>=2 (interim, section 0.3); the `HIP_VISIBLE_DEVICES`
+always; `--flash-attn off` on v100 T>=2 (confirmed policy, section 0.3); the `HIP_VISIBLE_DEVICES`
 pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing MTP off.
 
 ---
 
 ## 5. Open items this runbook must absorb from in-flight agents
 
-- **FA flag (WS32):** section 0.3 interim `--flash-attn off` on V100 T>=2 becomes either
-  permanent guidance or is deleted once WS32 root-causes the CUDA wall (FA-off path and
-  cache type are its first suspects).
+- **MTP + FA-off cascade (WS40):** the cross-request wall-contamination vector at
+  `-fa off` + `draft-mtp` (T=3: 2/20 pos-0 cascade; T=2: 6/20 late walls) is the top open
+  quality bug. When the fix lands: re-run the T=2/T=3 + MTP n=20 cells, flip the section
+  0.3/0.3b WARNING to resolved, and make T=2 + MTP (63.1 t/s) the headline CUDA config.
+  Trace hint from WS32: what MTP step state crosses the request boundary at T>=2 (mixer/gate
+  workspace slot state; rs_rollback snapshot depth `n_rs_seq=3` vs T*span KV planes).
+- **FA-on revival (BATCH_INVARIANT):** `GGML_CUDA_BATCH_INVARIANT=1` + `-fa on` was wall-free
+  on the 8-prompt repro set; the n=20 + MTP matrix (~35 min) decides whether FA can stay on
+  for T>=2, restoring prefill throughput (T2-noFA pp was 390 vs 412 t/s). If clean, section 0.3
+  becomes "FA on + BATCH_INVARIANT" and the -fa off requirement can be relaxed.
+- **Residual cells:** T=3 -fa off no-MTP has 2 residual walls (model-level repeats) and one
+  borderline acceptance window (0.396 vs the 0.40 gate, long_2, content jitter) - characterize
+  vs Metal same prompt before shipping T=3 at all.
 - **PT-planar ratios:** the MTP-net-loss claim on HIP (-20 pct) and the prefill 35 pct-of-
   V100 figure are pre-port numbers; if the PT planar/SOA HIP port (2-5 day item) lands,
   sections 2-3 need fresh paired MTP on/off and pp tables.
 - **q8_0 KV CUDA number:** section 0.5 is Metal-measured only; the CUDA verification is
-  folded into the WS32 post-fix matrix (lever P2) - replace "pending" with the measured
+  folded into the post-fix matrix (lever P2, WS38) - replace "pending" with the measured
   V100 delta and decide the unit default.
 - **R9700 window policy:** section 3's "maintenance window required" should become a
   standing scheduling rule (or be retired if Strata moves); first real R9700 native bench
