@@ -354,7 +354,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         const int ti = warp + j * WARPS, r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
 #pragma unroll
         for (int i = 0; i < acc::ne; ++i) {
-            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = isfinite(state[j].x[i]) ? state[j].x[i] : 0.0f;
         }
     }
 #else

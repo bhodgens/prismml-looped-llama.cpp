@@ -49,6 +49,16 @@ static __global__ void gdn_activate_raw_gates(const float * g, const float * bet
 // RAW: beta and g arrive pre-activation (ggml_gated_delta_net_set_raw_gates); the kernel applies
 // sigmoid(beta) and raw_a[h] * softplus(g + raw_dt_bias[h]) with the unary kernels' formulas.
 // G_PRECOMPUTED: g already holds exp(g) (GB10 long-prompt path); only used with RAW == false.
+// WS40: non-finite state guard. Once a GDN state entry overflows (|S| -> inf), the delta-net
+// update evaluates g*S + k*delta = inf - inf = NaN, and NaN is permanent: it defeats the
+// multiplicative rs zeroing (0*NaN = NaN), survives snapshot planes across requests, and
+// poisons every later generation that restores a checkpoint containing it (cross-request
+// wall contamination). Store 0 for any non-finite new state: finite trajectories are
+// bit-identical, a blown state restarts cold instead of infecting other requests.
+static __forceinline__ __device__ float gdn_guard_state(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
 template <int S_v, bool KDA, bool keep_rs_t, bool RAW, bool G_PRECOMPUTED>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
@@ -125,6 +135,8 @@ gated_delta_net_cuda(const float * q,
         }
     }
 
+
+
     for (int t = 0; t < n_tokens; t++) {
         const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
@@ -173,7 +185,7 @@ gated_delta_net_cuda(const float * q,
                 float attn_partial = 0.0f;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
-                    s_shard[c][r]  = g_val * s_shard[c][r] + k_reg[r] * delta_col;
+                    s_shard[c][r]  = gdn_guard_state(g_val * s_shard[c][r] + k_reg[r] * delta_col);
                     attn_partial += s_shard[c][r] * q_reg[r];
                 }
 
@@ -203,7 +215,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                s_shard[0][r]  = expf(g_t[i]) * s_shard[0][r] + k_reg[r] * delta_col;
+                s_shard[0][r]  = gdn_guard_state(expf(g_t[i]) * s_shard[0][r] + k_reg[r] * delta_col);
                 attn_partial += s_shard[0][r] * q_reg[r];
             }
 

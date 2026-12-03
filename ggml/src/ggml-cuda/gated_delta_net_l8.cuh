@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(128, 6) gated_delta_net_l8v_cuda(const float *
             float attn_partial = 0.0f;
 #        pragma unroll
             for (int r = 0; r < 4; ++r) {
-                s[m * 4 + r] = g_val * s[m * 4 + r] + kr[m * 4 + r] * delta_col;
+                s[m * 4 + r] = isfinite(g_val * s[m * 4 + r] + kr[m * 4 + r] * delta_col) ? g_val * s[m * 4 + r] + kr[m * 4 + r] * delta_col : 0.0f; // WS40 guard
                 attn_partial += s[m * 4 + r] * qr[m * 4 + r];
             }
             p[m] = attn_partial;
@@ -200,7 +200,7 @@ __global__ void __launch_bounds__(128, 6) gated_delta_net_l8v_cuda(const float *
                 for (int m = 0; m < 4; ++m) {
 #        pragma unroll
                     for (int r = 0; r < 4; ++r) {
-                        snap[my_col * S_v + r * 32 + n + 8 * m] = s[m * 4 + r];
+                        snap[my_col * S_v + r * 32 + n + 8 * m] = isfinite(s[m * 4 + r]) ? s[m * 4 + r] : 0.0f; // WS40 guard
                     }
                 }
             }

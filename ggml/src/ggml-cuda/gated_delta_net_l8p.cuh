@@ -287,7 +287,7 @@ __global__ void __launch_bounds__(32 * NW, 1) gated_delta_net_l8p_cuda(
             for (int m = 0; m < 4; ++m) {
 #    pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    state[lcol[j] * S_v + r * 32 + n + 8 * m] = s[j][m * 4 + r];
+                    state[lcol[j] * S_v + r * 32 + n + 8 * m] = isfinite(s[j][m * 4 + r]) ? s[j][m * 4 + r] : 0.0f;
                 }
             }
         }

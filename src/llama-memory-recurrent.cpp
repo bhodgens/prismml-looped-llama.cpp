@@ -234,6 +234,55 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     if (rm_all) {
         set_rs_idx(seq_id, 0);
         rpl_reset(seq_id);
+
+        // WS40 cross-request contamination: a metadata-only wipe leaves the row DATA intact, so
+        // NaN/inf produced late in a removed request's generation survives into whatever sequence
+        // reuses the row next - find_slot() points the fresh cell's src0 at the freed row, and the
+        // build_rs() zeroing is multiplicative (ggml_scale_inplace), which cannot clear non-finite
+        // values (0*NaN = NaN). Memset the removed sequence's rows across all snapshot planes at
+        // the request-erase boundary. Without this, a walled generation (blown GDN state) poisons
+        // every later request with a byte-identical degenerate stream, independent of its prompt.
+        if (!hparams.no_alloc && !is_empty()) {
+            const uint32_t n_planes = 1 + n_rs_seq;
+
+            auto zero_cell_rows = [&](uint32_t cell) {
+                for (size_t il = 0; il < r_l.size(); ++il) {
+                    if (r_l[il] != nullptr) {
+                        const size_t rb = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+                        for (uint32_t p = 0; p < n_planes; ++p) {
+                            ggml_backend_tensor_memset(r_l[il], 0, (size_t)(p*size + cell)*rb, rb);
+                        }
+                    }
+                    if (s_l[il] != nullptr) {
+                        const size_t sb    = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                        const uint32_t np_s = rpl ? 2 : n_planes; // replay mode: plane 0 + record bank
+                        for (uint32_t p = 0; p < np_s; ++p) {
+                            ggml_backend_tensor_memset(s_l[il], 0, (size_t)(p*size + cell)*sb, sb);
+                        }
+                    }
+                    if (p_l[il] != nullptr) {
+                        const size_t pb = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+                        for (uint32_t p = 0; p < n_planes; ++p) {
+                            ggml_backend_tensor_memset(p_l[il], 0, (size_t)(p*size + cell)*pb, pb);
+                        }
+                    }
+                }
+            };
+
+            if (seq_id >= 0) {
+                const int32_t cell = cells[seq_id].tail;
+                // only erase a cell that the sequence owns exclusively (shared cells stay)
+                if (cell >= 0 && cells[cell].seq_id.size() == 1) {
+                    zero_cell_rows((uint32_t) cell);
+                }
+            } else {
+                for (uint32_t i = 0; i < size; ++i) {
+                    if (!cells[i].is_empty()) {
+                        zero_cell_rows(i);
+                    }
+                }
+            }
+        }
     }
 
     // models like Mamba or RWKV can't have a state partially erased at the end
@@ -1001,6 +1050,32 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     if (n_rs_seq != 0) {
         set_rs_idx(seq_id, 0);
+
+        // WS40 cross-request contamination: a restore defines the sequence state as plane 0 (rs_idx is
+        // forced to 0 and only the logical row travels in the blob). Snapshot planes 1..n_rs_seq are
+        // NOT part of the blob - whatever the previous occupant of these rows left there (a walled
+        // generation's NaN speculation state) is live garbage that the next rollback read (set_rs_idx(k)
+        // on a speculative reject) would pull into the graph, poisoning logits to NaN for the whole new
+        // request. Zero the un-restored planes after every successful read.
+        if (!hparams.no_alloc) {
+            for (size_t il = 0; il < r_l.size(); ++il) {
+                if (r_l[il] != nullptr) {
+                    const size_t rb = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+                    ggml_backend_tensor_memset(r_l[il], 0, (size_t) size * rb, (size_t) n_rs_seq * size * rb);
+                }
+                if (s_l[il] != nullptr) {
+                    const size_t sb = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                    const uint32_t planes_s = rpl ? 2 : 1 + n_rs_seq; // replay: plane 1 is the record bank (restored)
+                    if (planes_s > 1) {
+                        ggml_backend_tensor_memset(s_l[il], 0, (size_t) size * sb, (size_t) (planes_s - 1) * size * sb);
+                    }
+                }
+                if (p_l[il] != nullptr) {
+                    const size_t pb = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+                    ggml_backend_tensor_memset(p_l[il], 0, (size_t) size * pb, (size_t) n_rs_seq * size * pb);
+                }
+            }
+        }
     }
 }
 
@@ -1235,6 +1310,39 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
     return true;
 }
 
+// WS40 cross-request contamination: restore-boundary sanitizer. A walled generation under FA-off +
+// looped depth can leave NaN in the recurrent state (GDN snapshot planes, and the conv/R rows fed by
+// non-finite activations). Context checkpoints and slot files then carry the NaN verbatim, and any
+// later request that restores one starts with a NaN state: all logits NaN -> constant argmax -> the
+// byte-identical degenerate stream, independent of the prompt. The graph's rs zeroing is
+// multiplicative (0*NaN = NaN) and cannot clean it. Sanitize the restored region in place: non-finite
+// f32 lanes become 0; finite data is untouched, so healthy restores are bit-identical.
+static void state_sanitize_nonfinite(ggml_tensor * t, size_t offset, size_t nbytes) {
+    if (t == nullptr || t->type != GGML_TYPE_F32 || nbytes == 0) {
+        return;
+    }
+
+    std::vector<uint8_t> buf(nbytes);
+    ggml_backend_tensor_get(t, buf.data(), offset, nbytes);
+
+    float * data = (float *) buf.data();
+    const size_t n = nbytes / sizeof(float);
+
+    size_t n_fixed = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i])) {
+            data[i] = 0.0f;
+            ++n_fixed;
+        }
+    }
+
+    if (n_fixed > 0) {
+        ggml_backend_tensor_set(t, buf.data(), offset, nbytes);
+        LLAMA_LOG_WARN("%s: sanitized %zu non-finite recurrent state lanes (layer tensor %s)\n",
+                __func__, n_fixed, t->name);
+    }
+}
+
 bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
     uint32_t s_trans;
     uint32_t n_layer;
@@ -1281,6 +1389,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         if (cell_count) {
             // Read and set the keys for the whole cell range
             io.read_tensor(r_l[il], head * r_size_row, cell_count * r_size_row);
+            state_sanitize_nonfinite(r_l[il], head * r_size_row, cell_count * r_size_row); // WS40
         }
 
         if (p_l[il] != nullptr) {
@@ -1294,6 +1403,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
 
             if (cell_count) {
                 io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
+                state_sanitize_nonfinite(p_l[il], head * p_size_row, cell_count * p_size_row); // WS40
             }
         }
     }
@@ -1325,6 +1435,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             if (cell_count) {
                 // Read and set the values for the whole cell range
                 io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
+                state_sanitize_nonfinite(s_l[il], head * s_size_row, cell_count * s_size_row); // WS40
             }
         }
     } else {
