@@ -786,6 +786,10 @@ static __device__ __forceinline__ int ggml_cuda_dp4a_us(const unsigned int a, co
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(c) : "r"(a), "r"(b), "r"(c));
     return c;
+#elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA) || defined(RDNA1) || defined(RDNA2) || defined(RDNA3) || defined(RDNA4))
+    // The unsigned operand is always a {0,1,2}-byte word here (base-3 trits), so the signed dp4a
+    // hardware instruction (sdot4/sudot4) computes the identical sum: every byte product < 2*127.
+    return ggml_cuda_dp4a((int) a, b, c);
 #else
     const uint8_t * a8 = (const uint8_t *) &a;
     const int8_t  * b8 = (const int8_t *)  &b;
@@ -1107,7 +1111,13 @@ enum ggml_cuda_q8_1_layout : int {
 // switch both call. This helper does not consult the compute capability.
 static constexpr __host__ __device__ ggml_cuda_q8_1_layout ggml_cuda_q8_1_layout_for(ggml_type type_src0, int ncols_dst, bool has_ids) {
 #if defined(GGML_USE_HIP)
-    GGML_UNUSED(type_src0); GGML_UNUSED(ncols_dst); GGML_UNUSED(has_ids);
+    // WS38: RDNA runs the planar-transposed (PT) PTQ1_0 mat-vec for 2-8 columns (MTP verify/draft).
+    // One column and MoE-ids calls keep the stock block_q8_1 AoS vec_dot: the SoA_ISUM kernel needs
+    // NVIDIA-only idioms and T=1 decode is already at the stock-bandwidth rate, and the MoE ids
+    // kernel instantiations were never compiled on HIP (mul_mat_vec_q stays HIP-guarded).
+    if (type_src0 == GGML_TYPE_PTQ1_0 && ncols_dst > 1 && !has_ids) {
+        return GGML_CUDA_Q8_1_PT;
+    }
     return GGML_CUDA_Q8_1_AOS;
 #else
     if (type_src0 == GGML_TYPE_Q1_0) {

@@ -46,13 +46,10 @@
 #define PTQ1_0_L2_PREFETCH_PCT       50
 #define PTQ1_0_L2_PREFETCH_BYTES_ADA (8u << 20)
 
-// the PT path is CUDA only; HIP keeps the block_q8_1 layout and the old vec_dot
+// the PT path now runs on HIP/RDNA3+ too (WS38 port): the digit walk is portable integer math,
+// __byte_perm uses the hardware v_perm_b32 mapping, and dp4a_us maps to sdot4/sudot4.
 static constexpr __host__ __device__ bool ptq1_0_pt_enabled() {
-#if defined(GGML_USE_HIP)
-    return false;
-#else
     return true;
-#endif
 }
 
 // rows of the weight matrix one thread handles per K block: more rows reuse
@@ -60,6 +57,38 @@ static constexpr __host__ __device__ bool ptq1_0_pt_enabled() {
 static constexpr __host__ __device__ int ptq1_0_pt_rows_per_block(const int ncols_dst) {
     return ncols_dst == 1 ? 1 : 2;
 }
+
+// CUDA __byte_perm(x, y, s) and the AMD hardware v_perm_b32 (__builtin_amdgcn_perm(a, b, s))
+// differ two ways: the arg order (hardware: selector 0-3 index b, 4-7 index a) and the selector
+// packing (hardware: one FULL byte of s per output byte, not one nibble). The encodings below are
+// the three selector constants of this file's digit walk; they match the shipped, host-verified
+// HIP PTQ1_0 vec_dot (vecdotq.cuh, same perm forms) and were checked on gfx1151 against a
+// CUDA-semantics transcription of __byte_perm. Named helpers, no macro override, so the rest of
+// the translation unit keeps HIP's software __byte_perm.
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+// CUDA: __byte_perm(wlo, whi, 0x7531) = { wlo[1], wlo[3], whi[1], whi[3] }
+static __device__ __forceinline__ uint32_t ptq1_perm_trit_pack(const uint32_t wlo, const uint32_t whi) {
+    return __builtin_amdgcn_perm(whi, wlo, 0x07050301u);
+}
+// CUDA: __byte_perm(packed, 0, 0x4140) = { packed[0], 0, packed[1], 0 }
+static __device__ __forceinline__ uint32_t ptq1_perm_widen_lo(const uint32_t packed) {
+    return __builtin_amdgcn_perm(0u, packed, 0x0C010C00u);
+}
+// CUDA: __byte_perm(packed, 0, 0x4342) = { packed[2], 0, packed[3], 0 }
+static __device__ __forceinline__ uint32_t ptq1_perm_widen_hi(const uint32_t packed) {
+    return __builtin_amdgcn_perm(0u, packed, 0x0C030C02u);
+}
+#else
+static __device__ __forceinline__ uint32_t ptq1_perm_trit_pack(const uint32_t wlo, const uint32_t whi) {
+    return __byte_perm(wlo, whi, 0x7531);
+}
+static __device__ __forceinline__ uint32_t ptq1_perm_widen_lo(const uint32_t packed) {
+    return __byte_perm(packed, 0, 0x4140);
+}
+static __device__ __forceinline__ uint32_t ptq1_perm_widen_hi(const uint32_t packed) {
+    return __byte_perm(packed, 0, 0x4342);
+}
+#endif
 
 // number of 128-element blocks in a row padded to MATRIX_ROW_PADDING
 static __host__ __device__ __forceinline__ int ptq1_0_pt_nblk(const int ncols_x) {
@@ -85,7 +114,7 @@ static __device__ __forceinline__ uint32_t ptq1_0_trit_step(uint32_t & vlo, uint
     const uint32_t whi = vhi * 3;
     vlo = wlo & 0x00FF00FF;
     vhi = whi & 0x00FF00FF;
-    return __byte_perm(wlo, whi, 0x7531);
+    return ptq1_perm_trit_pack(wlo, whi);
 }
 
 // Dot products of nrows PTQ1_0 blocks with the same block index of ncols
@@ -144,8 +173,8 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint32_t packed = get_int_b4(bq[i]->qs, g);
-            vlo[i][g] = __byte_perm(packed, 0, 0x4140);
-            vhi[i][g] = __byte_perm(packed, 0, 0x4342);
+            vlo[i][g] = ptq1_perm_widen_lo(packed);
+            vhi[i][g] = ptq1_perm_widen_hi(packed);
         }
     }
 #pragma unroll
@@ -224,7 +253,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
             v                 = w0 & 0x00FF00FF;
             const uint32_t w1 = v * 3;
             v                 = w1 & 0x00FF00FF;
-            const uint32_t q = __byte_perm(w0, w1, 0x7531);
+            const uint32_t q = ptq1_perm_trit_pack(w0, w1);
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 sumi[j][i] = ggml_cuda_dp4a_us(q, int4_at(u2[j], 2 + t/2), sumi[j][i]);
@@ -579,7 +608,13 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
     if (!ptq1_0_pt_enabled() || nchannels_dst != 1 || nsamples_dst != 1 || ncols_x % QK_PTQ1_0 != 0 ||
-        ncols_dst < 1 || ncols_dst > PTQ1_0_PT_MAX_COLS) {
+        ncols_dst < 1 || ncols_dst > PTQ1_0_PT_MAX_COLS
+#if defined(GGML_USE_HIP)
+        // WS38 HIP: one-column decode stays on the stock AoS vec_dot (bit-identical with the
+        // unpatched binaries for the T=1 gate); the dedicated kernel takes 2-8 columns.
+        || ncols_dst < 2
+#endif
+        ) {
         return false;
     }
     const int device = ggml_cuda_get_device();
