@@ -601,6 +601,18 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    // WS40 diagnostic: log recurrent-state wiring per ubatch
+    {
+        int nan_cells = 0;
+        for (uint32_t i = 0; i < size; ++i) {
+            if (!cells[i].is_empty()) {
+                ++nan_cells;
+            }
+        }
+        LLAMA_LOG_WARN("%s: WS40PROBE size=%u used=%d nonempty=%d head=%u rs_z=%d n_rs_seq=%u rpl=%d rs_idx0=%u\n",
+            __func__, size, (int) used, nan_cells, head, rs_z, n_rs_seq, (int) rpl,
+            rs_idx.empty() ? 0u : rs_idx[0]);
+    }
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 
