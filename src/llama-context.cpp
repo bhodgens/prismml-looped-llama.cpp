@@ -3508,9 +3508,39 @@ class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
 
+    // WS44: when set, f32 lanes in flushed tensor data are scrubbed of non-finite values
+    // (NaN/Inf -> 0). Needed because WS40's state_sanitize_nonfinite in state_read_data
+    // runs BEFORE this destructor flushes queued writes for host-io restores (the RAM
+    // prompt-cache path): the sanitizer saw stale rows, then the raw NaN blob landed.
+    void set_scrub_nonfinite() {
+        scrub_nonfinite = true;
+    }
+
     ~llama_io_read_host() {
         // flush the reads
         for (const auto & rinfo : rinfos) {
+            if (scrub_nonfinite && rinfo.tensor->type == GGML_TYPE_F32) {
+                const size_t n = rinfo.size / sizeof(float);
+                if (n * sizeof(float) != rinfo.size) {
+                    ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+                    continue;
+                }
+                // copy, sanitize, write (the source blob is const/host-side)
+                tmp.assign((const float *) rinfo.ptr, (const float *) rinfo.ptr + n);
+                size_t n_fixed = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!std::isfinite(tmp[i])) {
+                        tmp[i] = 0.0f;
+                        ++n_fixed;
+                    }
+                }
+                if (n_fixed > 0) {
+                    LLAMA_LOG_WARN("%s: scrubbed %zu non-finite f32 lanes from restored host state (ws44)\n",
+                            __func__, n_fixed);
+                }
+                ggml_backend_tensor_set(rinfo.tensor, tmp.data(), rinfo.offset, rinfo.size);
+                continue;
+            }
             ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
         }
     }
@@ -3558,6 +3588,8 @@ private:
         size_t offset;
     };
     std::vector<read_info> rinfos;
+    bool scrub_nonfinite = false;               // ws44
+    std::vector<float> tmp;                     // ws44
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -3939,6 +3971,9 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     llama_io_read_host io(src, size);
+    if (model.arch == LLM_ARCH_QWEN35_LOOPED) {
+        io.set_scrub_nonfinite(); // ws44
+    }
     try {
         return state_read_data(io);
     } catch (const std::exception & err) {
@@ -4001,7 +4036,16 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
     } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
+        auto io_host = std::make_unique<llama_io_read_host>(src, size);
+        // WS44: qwen35_looped - scrub non-finite recurrent-state lanes at flush time.
+        // The RAM prompt-cache (server_slot::prompt_save/load, FLAGS_NONE) snapshots the
+        // full rs planes; a walled generation's NaN planes restored via this host-io path
+        // re-seed pos-0 state and poison the next request (29067356 degenerate stream).
+        // WS40's state_read_data sanitizer is defeated by this class' deferred flush.
+        if (model.arch == LLM_ARCH_QWEN35_LOOPED) {
+            io_host->set_scrub_nonfinite();
+        }
+        io = std::move(io_host);
     }
 
     try {
