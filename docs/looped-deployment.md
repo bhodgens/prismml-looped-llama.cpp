@@ -127,9 +127,11 @@ exits non-zero on a 14-tensor or decorrelated head.
 
 Build: compile the `looped-qwen35` branch with `-DGGML_CUDA=ON`. NOTE (observed
 2026-12-02, read-only ssh): the existing `~/git/llama.cpp-prismml` build on socrates is
-branch `prism` and its `llama-server` binary contains **no looped strings** - the looped
-engine is not built on that host yet. Point `LLAMA_SERVER` at a `looped-qwen35` CUDA
-build before using any command below. Never touch the RTX 3060 (GPU 1) per standing
+branch `prism` and its `llama-server` binary contains **no looped strings**. That does
+NOT apply to the looped repo: `~/git/bhodgens-llama.cpp/build-cuda/bin/llama-cli` is a
+current `looped-qwen35`/`ws1-mtp-map` CUDA build (verified 2026-12-02: contains
+`llama_model_qwen35_looped` symbols and runs `looped graph passes = N`). Use that path
+for all commands below. Never touch the RTX 3060 (GPU 1) per standing
 GPU-window etiquette; pin `CUDA_VISIBLE_DEVICES=0`.
 
 Command lines (final FA policy per section 0.3; MTP on only where the table says so -
