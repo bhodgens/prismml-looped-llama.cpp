@@ -87,7 +87,21 @@ the CUDA-only PT planar fast path - keep it off on AMD by default.
 ### 0.5 KV quantization when memory-constrained
 
 `-ctk q8_0 -ctv q8_0` measured **-47 pct KV with ~0 speed cost on Metal**. **CUDA
-verification pending** (WS32 post-fix matrix will fold it in, lever P2). On Strix the
+verified on the V100 (WS41, 2026-12-02, T=2 -c 8192 1745-tok greedy): KV buffer
+928.00 -> 493.00 MiB (-46.9 pct), same as Metal. But two CUDA-specific costs:
+(a) quantized V requires `-fa on` (hard error with `-fa off`: "quantized V cache
+requires flash_attn to be enabled"), so q8_0 KV cannot ride the current
+`-fa off` ship cell - it inherits the FA-on wall caveat; K-only
+(`-ctk q8_0 -ctv f16`) keeps `-fa off` and saves ~half the KV. (b) speed is
+not free here: decode 46.34 -> 44.84 t/s (-3.2 pct) without MTP, and with MTP
+acceptance drops 0.503 -> 0.459 (-0.044, inside the 0.05 gate but real), net
+63.84 -> 59.00 t/s (-7.6 pct) - MTP still wins (1.32x). Quality: all 3 greedy
+spot prompts diverged vs f16 at paraphrase level, but CUDA greedy is not even
+rerun-deterministic in this build, so text equality is not a usable gate.
+Headroom: T=3 -c 32768 KV = 3712 MiB f16 vs 1972 MiB q8_0 (both load; q8_0
+matters at -c 65536+ or co-tenant pressure - pass `--fit off`, auto-fit refuses
+the allocation). Also note `--fit off` is required whenever the resident GPU
+daemons leave <16 GB free. On Strix the
 118 GB GTT window makes the loop-expansion KV budget trivial, so q8_0 KV matters mainly
 on the V100's 16/32 GB card and the R9700's 32 GB.
 
@@ -412,9 +426,12 @@ pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing 
 - **PT-planar ratios:** the MTP-net-loss claim on HIP (-20 pct) and the prefill 35 pct-of-
   V100 figure are pre-port numbers; if the PT planar/SOA HIP port (2-5 day item) lands,
   sections 2-3 need fresh paired MTP on/off and pp tables.
-- **q8_0 KV CUDA number:** section 0.5 is Metal-measured only; the CUDA verification is
-  folded into the post-fix matrix (lever P2, WS38) - replace "pending" with the measured
-  V100 delta and decide the unit default.
+- **q8_0 KV CUDA number:** DONE (WS41, 2026-12-02): measured -46.9 pct KV
+  (928 -> 493 MiB at T=2 -c 8192), decode -3.2 pct, MTP acceptance -0.044 (gate
+  pass) / -7.6 pct t/s, and the hard constraint that quantized V requires `-fa on`
+  on CUDA. Section 0.5 updated. Open follow-up: K-only (`-ctk q8_0 -ctv f16`) cell
+  for the `-fa off` ship row, and the unit-default decision (recommend: not default
+  until the FA wall fix lands, since q8_0 KV forces FA-on).
 - **R9700 window policy:** section 3's "maintenance window required" should become a
   standing scheduling rule (or be retired if Strata moves); first real R9700 native bench
   replaces the Strix proxy numbers.
