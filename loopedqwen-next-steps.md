@@ -81,8 +81,10 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
     there; PTQ1_0 MMQ is Turing-gated, pp 55-82 t/s on V100).
   - Bandwidth-tuned 1-col PT-planar vec kernel: ~1.5-2 ms/pass theoretical
     headroom at sm_70.
-- q8_0 KV (lever P2): -47% KV on Metal, near-zero cost; CUDA verification
-  pending, folded into post-WS40 runs (ws39-report).
+- q8_0 KV (lever P2): -47% KV on Metal, near-zero cost; CUDA verified (WS41): -46.9%
+  but -3.2% tg, and quantized V REQUIRES -fa on -> conflicts with the T>=2 ship cell.
+  Ship-cell fallback verified (WS42): -ctk q8_0 (V f16) under -fa off: KV -23.4%,
+  tg -2.5%, acceptance unchanged, greedy text identical. Use K-only at deep ctx.
 
 ## 3. AMD Strix gfx1151: healthy, NO wall inheritance (borg-strix.md)
 
