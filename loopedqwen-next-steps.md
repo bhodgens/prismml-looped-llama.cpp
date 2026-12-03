@@ -111,8 +111,10 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
 - Memory: the iGPU maps via GTT into system RAM; the whole 124 GB is
   effective VRAM. Every gate cell ran with only ~6 GB "available". The 20 GB
   MemAvailable gate is NOT needed on Strix (borg-strix.md).
-- n=20 LCB quality matrix: pending, to run after WS38 (deferred on window
-  cost, ~2.5-4 h at observed speeds).
+- AMD quality CLOSED (WS43, patched build, MTP on, n=20 real-test grading
+  validated 20/20 vs LCB ground truth): T=1 16/20, T=2 17/20, T=3 16/20 -
+  best depth-quality row on any backend; decode 46.9/37.9/32.4 t/s;
+  acceptance flat ~0.54. loopedqwen-ws43-report.md.
 
 ## 4. AMD R9700 gfx1201: build proven, all gates window-blocked (borg-9700.md, r9700-window.md)
 
