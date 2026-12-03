@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(128, 6) gated_delta_net_l8v_cuda(const float *
         for (int m = 0; m < 4; ++m) {
 #        pragma unroll
             for (int r = 0; r < 4; ++r) {
-                s[m * 4 + r] = curr_state[my_col * S_v + r * 32 + n + 8 * m];
+                s[m * 4 + r] = isfinite(curr_state[my_col * S_v + r * 32 + n + 8 * m]) ? curr_state[my_col * S_v + r * 32 + n + 8 * m] : 0.0f; // WS45 load guard
             }
         }
     }
@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(128, 6) gated_delta_net_l8v_cuda(const float *
             const float x = g0 + raw_dt_bias[h_idx];
             g0            = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
         }
-        g_lane = G_PRECOMPUTED ? g0 : expf(g0);
+        { const float gr_ = G_PRECOMPUTED ? g0 : expf(g0); g_lane = isfinite(gr_) ? (gr_ > 1.0e30f ? 1.0e30f : gr_) : 1.0e30f; } // WS45 exp-overflow clamp
     }
     const int tid = threadIdx.y * 32 + lane;
 

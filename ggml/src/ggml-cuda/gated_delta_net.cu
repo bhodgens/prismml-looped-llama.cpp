@@ -131,7 +131,9 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * warp_size + lane;
-            s_shard[c][r] = curr_state[(col + c) * S_v + i];
+            // WS45: clamp non-finite on load. A dirty row would otherwise make NaN self-sustaining
+            // (0*NaN = NaN defeats the multiplicative rs zeroing); finite loads are bit-identical.
+            s_shard[c][r] = gdn_guard_state(curr_state[(col + c) * S_v + i]);
         }
     }
 
@@ -168,7 +170,12 @@ gated_delta_net_cuda(const float * q,
                 const float x = g0 + raw_dt_bias[h_idx];
                 g0 = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
             }
-            const float g_val = G_PRECOMPUTED ? g0 : expf(g0);
+            // WS45: expf overflows to +inf for g0 > ~88 once the loop-pass mixer pushes
+            // gates up; inf * kv = inf and (v - inf*kv)*beta -> NaN even with a zeroed
+            // state (0*inf = NaN), poisoning delta and the whole trunk in one step.
+            // Finite gates (|g0| < 80) are bit-identical.
+            const float g_raw = G_PRECOMPUTED ? g0 : expf(g0);
+            const float g_val = isfinite(g_raw) ? (g_raw > 1.0e30f ? 1.0e30f : g_raw) : 1.0e30f;
 
             // Each warp owns one or more columns and reuses the common q/k registers.
 #pragma unroll
@@ -239,7 +246,8 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
                         const int i = r * warp_size + lane;
-                        curr_state[(col + c) * S_v + i] = s_shard[c][r];
+                        // WS45: snapshot slots were the last unguarded r-row writes in this kernel
+                        curr_state[(col + c) * S_v + i] = gdn_guard_state(s_shard[c][r]);
                     }
                 }
             }
@@ -253,7 +261,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                state[(col + c) * S_v + i] = s_shard[c][r];
+                state[(col + c) * S_v + i] = gdn_guard_state(s_shard[c][r]); // WS45 guard
             }
         }
     }
