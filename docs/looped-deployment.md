@@ -91,8 +91,12 @@ verified on the V100 (WS41, 2026-12-02, T=2 -c 8192 1745-tok greedy): KV buffer
 928.00 -> 493.00 MiB (-46.9 pct), same as Metal. But two CUDA-specific costs:
 (a) quantized V requires `-fa on` (hard error with `-fa off`: "quantized V cache
 requires flash_attn to be enabled"), so q8_0 KV cannot ride the current
-`-fa off` ship cell - it inherits the FA-on wall caveat; K-only
-(`-ctk q8_0 -ctv f16`) keeps `-fa off` and saves ~half the KV. (b) speed is
+`-fa off` ship cell - it inherits the FA-on wall caveat. **K-only fallback
+VERIFIED (WS42, same session as f16 controls): `-ctk q8_0` with V f16 runs fine
+under `-fa off` (no FA requirement - the constraint is on V only). KV 928.00 ->
+710.50 MiB (-23.4 pct), decode 46.15 -> 44.88 t/s (-2.7 pct), with MTP 66.90 ->
+65.23 t/s and acceptance 0.543 -> 0.548 (no drop), 512-token greedy outputs
+identical to f16. Usable memory fallback that keeps the ship cell.** (b) speed is
 not free here: decode 46.34 -> 44.84 t/s (-3.2 pct) without MTP, and with MTP
 acceptance drops 0.503 -> 0.459 (-0.044, inside the 0.05 gate but real), net
 63.84 -> 59.00 t/s (-7.6 pct) - MTP still wins (1.32x). Quality: all 3 greedy
