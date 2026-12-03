@@ -98,11 +98,15 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
   than Metal (~0.6 vs ~0.34).
 - T=1 on-device byte-identity vs stock: 5/5 PASS. Stock PTQ1_0 greedy shares
   the exact 91-char prefix with the CUDA reference (borg-strix.md).
-- MTP on/off ratios (256-tok, paired, median of 3): T=1 0.93, T=2 0.92,
-  T=3 0.90 - near break-even, small net loss today: the bandwidth-bound iGPU
-  does not reward draft work at ~18-28 t/s target speed. WS38 is porting the
-  multi-row PT-planar kernel to HIP to cross >1.0 - IN PROGRESS, report WS38
-  when done.
+- MTP on/off ratios (256-tok, paired, median of 3) - UNRESOLVED DISCREPANCY:
+  Strix gates session: T=1 0.93 / T=2 0.92 / T=3 0.90 (borg-strix.md);
+  WS38 baseline session (unpatched binary): T=1 0.69 / T=2 0.79 / T=3 0.70.
+  Both ran -fa on, same host/device/build line - so the gap is some other
+  session condition (ctx size, prompt, or GTT/page-cache warmth: the WS38
+  runs had a colder memory profile per its runs.log). MTP-on Strix is a net
+  loss in both readings; WS38's patched-binary rerun of the identical baseline
+  protocol is the comparison that decides the port's effect, and the
+  0.93-vs-0.69 gap must be reconciled before any AMD ratio is quoted.
 - Memory: the iGPU maps via GTT into system RAM; the whole 124 GB is
   effective VRAM. Every gate cell ran with only ~6 GB "available". The 20 GB
   MemAvailable gate is NOT needed on Strix (borg-strix.md).
