@@ -1,178 +1,260 @@
-# LoopedQwen on Bonsai 2.5 - final state (2026-12-01)
+# LoopedQwen on Bonsai 2.5 - FINAL STATE (consolidated 2026-12-03)
 
-Status: engine correct and verified on Metal and CUDA. All defects found today are fixed.
-FINAL VERDICT (replanned 2026-12-02): objective is the BEST DEPTH (T=2/T=3) + MTP + no draft-acceptance decay, max tok/s, CUDA first then AMD.
-Current blockers: WS32 root-causing the CUDA-only T>=2 token-wall numerics bug (Metal reference: T=2 14/20, T=3 17/20, zero walls, MTP lossless bit-identical); WS33 attacking launch gaps (43% of looped decode time).
-Superseded prior verdict: T=1 + MTP as the ship config (still valid as fallback while WS32 runs). MTP itself: works - NaN gate (cad1d84e6) + pending_h (6f7c80c2c) fixed and validated; acceptance healthy through long gens on non-walled output.
+Single source of truth for the next engineer. This revision absorbs the
+WS32-WS39 reports and deletes every superseded layer (the T=1-only ship
+verdict, the FA-on CUDA quality tables, the "pending WS32" markers, the
+82%-dequant and 43%-launch-gap claims). Report files cited inline live at
+/Users/caimlas/loopedqwen-*.md and /Users/caimlas/{r9700-window,amd-build}.md.
 
-## Quality (n=20, 4096 cap, greedy, one session) - SUPERSEDED: CUDA numbers were backend-numerics artifacts
+## Objective
 
-| depth | pass (CUDA) | pass (Metal, authoritative) | paired sign test vs T=1 (Metal) |
+Ship the best depth (T=2/T=3) + MTP spec decode, with NO draft-acceptance
+decay, at maximum tok/s. CUDA (V100, socrates) first, then AMD (borg: Strix
+gfx1151, R9700 gfx1201, ROCm 7.2.1). Metal is the reference/debug lens only,
+never a ship target. T=1 + MTP remains the universal fallback.
+
+## 1. CUDA V100: wall bug root-caused, FA policy (ws32-report)
+
+Root cause of the CUDA-only T>=2 token-repetition wall: the CUDA
+flash-attention kernel path, amplified through the looped per-pass feedback.
+NOT the model, NOT KV dtype (-ctk/-ctv f32 still walls), NOT shape-dependent
+dispatch (identical kernels at every depth). Metal's FA path does not exhibit
+it. Policy (shipped in docs/looped-deployment.md): `-fa off` at T>=2 on V100,
+`-fa on` at T=1. Zero measurable decode cost (46.45 vs 46.67 tg t/s; pp 390
+vs 412).
+
+Quality post-fix (n=20 LCB, greedy, 4096 cap; ws32-report ship matrix):
+
+| config | pass | walls | vs Metal |
 |---|---|---|---|
-| T=1 | 15/20 | 15/20 | - |
-| T=2 |  4/20 | 14/20 | pending after WS32 fix |
-| T=3 |  7/20 | 17/20 (beats T=1) | pending after WS32 fix |
+| T=2 -fa off no-MTP | 15/20 | 0 | 14/20 |
+| T=3 -fa off no-MTP | 15/20 | 2 (model-level repeats) | 17/20 |
+| T=2 -fa off +MTP | 12/20 | 6, all late-onset | - |
+| T=3 -fa off +MTP | 2/20 | 17, pos-0 cascade | - |
 
-Zero wrong-code; CUDA failures are a numerics wall attractor (WS32), not model behavior. MTP on/off decisions bit-identical on Metal (no losslessness loss, no hiding). Mixer-recal (wk/ws27/recal300 -> looped-mixer-recal-f32.gguf) demoted to amplifier-role A/B only.
+Speed ladder (256-tok greedy, fixed prompt, median of 3;
+ws32-report ws32-speed-ladder.jsonl):
 
-## Performance (short-prompt regime, 256 tokens) - superseded by WS25 for real workloads
+| depth | fa | MTP off t/s | MTP on t/s | MTP speedup |
+|---|---|---|---|---|
+| T=1 | on | 61.8 | 81.0 | 1.31x |
+| T=2 | off | 47.0 | 63.1 | 1.34x |
+| T=3 | off | 38.2 | 52.7 | 1.38x |
 
-Fixed prompt, 256-token greedy decode, median of 5, warm-up discarded.
-Every MTP ratio is against its own paired MTP-off baseline from the same session.
+No-decay certification (ws32-report, via ws35_curve.py): T=2/T=3 FA-off
+acceptance curves FLAT, no WS29-style cliff. One flagged window: T=2+MTP
+prompt long_2 at 0.396 vs the 0.40 gate (content jitter, not a cliff).
+T=1 byte-identity vs stock re-gated: 64/64 token ids identical (PASS).
 
-| config | decode t/s | MTP ratio |
-|---|---|---|
-| vanilla stock trunk, MTP off | 62.4 | - |
-| stock trunk + vendor head, MTP on | 105.80 | ~1.70 |
-| looped T=1 + transplanted head, MTP on | 105.20 | 1.674 |
-| looped T=2 + transplanted head, MTP on | 77.20 | 1.629 |
-| looped T=3 + transplanted head, MTP on | 67.60 | 1.756 |
+OPEN (issue #6, WS40 fixing): FA-off + MTP still leaks wall state across
+requests - late-onset walls accumulate at T=2 (6/20) and T=3 cascades
+pos-0 from the first wall (16 requests poisoned). Interim: T=2+MTP 12/20 is
+tolerable; T=3+MTP is BLOCKED. T=2 -fa off WITHOUT MTP is the zero-risk ship.
+WS40 is also probing whether --cache-type nocache poisons without MTP: in
+progress. Secondary option: GGML_CUDA_BATCH_INVARIANT=1 with -fa on was
+wall-free on the 8-prompt repro set; full n=20 + MTP validation pending
+(ws32-report open item 2).
 
-Looped T=1 ties the stock trunk (ratio 0.995 across three prompts). That is expected, not
-lucky: at T=1 the adapters are inert, so looped T=1 IS the stock configuration, and the
-acceptance came out byte-identical per prompt. T=2 and T=3 sit below T=1 but both beat
-vanilla. The cost of an extra pass is unchanged: about 6-7 ms per token.
+Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
+--spec-type draft-mtp for long-prompt short-answer workloads
+(docs/looped-deployment.md, ws39-report).
 
-## Prefill caveat
+## 2. Decode speed: CLOSED at kernel level (ws33/ws37-reports)
 
-MTP costs prefill throughput. On a 2587-token prompt: 9.6 percent on stock + vendor head,
-10.2 percent on looped T=1 + transplanted, and looping itself costs 4.7 percent against
-vanilla. For long-prompt, short-answer workloads MTP is a net loss, so measure your own
-prompt-to-answer ratio before enabling it.
+- CUDA graphs are ALREADY fully active on the looped decode path: 93% GPU
+  duty inside the decode window, zero eager kernels. Graphs on/off paired A/B
+  is only +0.8-2.5% tok/s at every depth. The old "43% launch gaps" figure
+  was an nsys attribution artifact. No code change warranted; branch
+  ws33-graphs, zero commits (ws33-report).
+- The "82% of kernel time is the dequant->f16->GEMM round trip" claim is
+  REFUTED for decode: exact per-token windows show ZERO
+  dequantize_block_ptq1_0 / cutlass Kernel2 calls in decode at any depth.
+  Decode is already all-fused PTQ1_0 vec kernels. The 82% was prefill
+  kernels misattributed into the decode window. Branch ws37-ternary-path,
+  zero commits (ws37-report).
+- Per-extra-pass cost = +84 fused ternary matvecs (16 loop-core layers x 5
+  projections) = required weight-read bandwidth, ~3.3-3.4 ms at ~200 GB/s
+  effective for the 1-col vec geometry. There is no fixable decode
+  inefficiency; MTP remains the only big multiplier (1.31-1.38x).
+- Optional new-kernel projects (not ship blockers):
+  - sm_70 PTQ1_0 MMQ tile for PREFILL (the real dequant round trip lives
+    there; PTQ1_0 MMQ is Turing-gated, pp 55-82 t/s on V100).
+  - Bandwidth-tuned 1-col PT-planar vec kernel: ~1.5-2 ms/pass theoretical
+    headroom at sm_70.
+- q8_0 KV (lever P2): -47% KV on Metal, near-zero cost; CUDA verification
+  pending, folded into post-WS40 runs (ws39-report).
 
-## Acceptance, T=1, natural EOS, fixed prompts
+## 3. AMD Strix gfx1151: healthy, NO wall inheritance (borg-strix.md)
 
-| head | acceptance |
-|---|---|
-| our converted head | 0.4339 |
-| transplanted vendor head | 0.5484 |
-| vendor reference (5 prompts) | 0.678 to 0.731 |
+- Build: zero CUDA-only blockers. HIP fat build (gfx1151;gfx1201) compiles
+  clean from looped-qwen35 with NO code changes (amd-build.md).
+- NO wall inheritance from CUDA: T=2/T=3 runs through 2048-token windows stop
+  clean or ramble without degenerating (tail trigram uniqueness >=0.92);
+  acceptance stays FLAT in the 0.53-0.69 band across all four 512-token
+  windows, no monotone decay, never 0.000. The wall is CUDA-backend-specific,
+  not intrinsic to depth (borg-strix.md). HIP acceptance is actually higher
+  than Metal (~0.6 vs ~0.34).
+- T=1 on-device byte-identity vs stock: 5/5 PASS. Stock PTQ1_0 greedy shares
+  the exact 91-char prefix with the CUDA reference (borg-strix.md).
+- MTP on/off ratios (256-tok, paired, median of 3): T=1 0.93, T=2 0.92,
+  T=3 0.90 - near break-even, small net loss today: the bandwidth-bound iGPU
+  does not reward draft work at ~18-28 t/s target speed. WS38 is porting the
+  multi-row PT-planar kernel to HIP to cross >1.0 - IN PROGRESS, report WS38
+  when done.
+- Memory: the iGPU maps via GTT into system RAM; the whole 124 GB is
+  effective VRAM. Every gate cell ran with only ~6 GB "available". The 20 GB
+  MemAvailable gate is NOT needed on Strix (borg-strix.md).
+- n=20 LCB quality matrix: pending, to run after WS38 (deferred on window
+  cost, ~2.5-4 h at observed speeds).
 
-The transplant gains about 11 points and matches or exceeds the 68.4 percent vendor
-reference. Our head is not broken - it is an earlier calibration of the same head. Our
-conversion is bit-faithful to model-mtp.safetensors at corr 1.00000, and the vendor's
-shipped matrices differ by 9.6 to 18.6 percent while all norms agree to 0.1 percent.
+## 4. AMD R9700 gfx1201: build proven, all gates window-blocked (borg-9700.md, r9700-window.md)
 
-Q4_0 head storage costs 0.36 points against F32 (0.4303 versus 0.4339) and saves
-1,459,814,400 bytes. Usable, not free.
+- Build + model load + dispatch PROVEN (HIP, ROCm 7.2.1; prior managed-memory
+  run at 1.2 t/s).
+- ALL perf/depth gates blocked by tenant state, root cause: Strata (root PID
+  1850194; 76 GB RSS; --vram-reserve-mib 700) + root's prism-llama server
+  (PID 1824011, port 8453) hold 33.4/34.2 GiB VRAM statically - no ebb over
+  13 min of sampling, 2-6 GB RAM available. Partial offload, CPU fallback,
+  and native -ngl 999 are simultaneously impossible today.
+- Automation in place: watcher PID 2558381 (~/amd-driver-long.sh) polls every
+  15 min for 72 h and auto-fires ~/amd-gates.sh (stages stock/t1/t23/mtp,
+  HIP_VISIBLE_DEVICES=0) the instant a >=20 GB RAM / >=10 GiB VRAM window
+  opens (r9700-window.md).
+- USER ACTION: a ~30 min Strata/prism-llama pause (stop, or re-launch with
+  --max-context 262144 -> ~32768, --kv-resident 32768 -> ~4096, port 8453
+  paused). Nothing is deleted.
+- Wall inheritance: presumed NO (same HIP path as Strix); confirmation fires
+  with the window. Keep HIP_VISIBLE_DEVICES=0 (R9700) vs 1 (Strix) separated.
 
-## The defects fixed today, all in code or artifacts, none needing training
+## Ship table (now)
 
-1. T>1 quality collapse. Cross-pass mixer built its residual identity term with
-   `ggml_scale(dk_eff, 0.0f)` (zeros, not ones), so extra passes computed
-   `out = cur*dk_eff + g*delta` instead of `out = xf + dk*xf + g*delta`, multiplying the
-   residual stream by about 0.03. Commits 47ceb2a21, 3cece4dd2.
-2. MTP 0 percent acceptance. Four converter defects: wrong norm mapping, double-transposed
-   head matrices, missing shared_head_norm tensor, and three norms stored as w-1 without the
-   +1.0 offset. Commits ebd792afd, 54d94ade0, f06f96561.
-3. MTP 3-5x slower on the looped trunk. `llm_arch_supports_rs_rollback()` lacked
-   LLM_ARCH_QWEN35_LOOPED, so n_rs_seq clamped to 0 and a 261.846 MiB state checkpoint was
-   serialized on every MTP step (177.7 ms and 235 checkpoints against 42.5 ms and 0).
-   One line. Commits 54730f947, 97bf6c8d8. Proven causal by A/B/A.
-4. Shipping branch could not load any 15-tensor-head model: qwen35-looped.cpp created
-   eh_proj, enorm and hnorm but not shared_head_norm. Commit 3bd5725b7.
-5. f16 overlays aborted at T>=2 on Metal: mixed f32/f16 binary ops with no kernel, not a
-   div as first reported. Fixed by upcasting overlay operands to f32 inside the looped graph
-   only. Commit 91fc109a1.
-6. m_prev zero-channel NaN: replaced the reciprocal form with a reciprocal-free
-   build_rms_match using a sum-of-squares and a 1e-6 floor. Commit 1792ece6f.
-7. -ngl trap now warns when -ngl is below the expanded slot count. Commit 75a5beae6.
-8. Config gate grew from 46 to 58 checks and now catches the mixer bug class; each new
-   check was shown failing before its fix and passing after. Commit 5b3ce17a1.
-9. Exporter dropped the MTP head, so exported GGUFs could not spec-decode. Commit 0fe143764.
-10. Exporter then lacked the +1.0 norm offset, costing 4.4 points. Commit 397c8316b.
-11. Tiny-fixture generator emitted loop_core LoRA names without the module segment, so the
-    cheap T=1 byte-identity gate could not load. Commit 6dceee999.
+| target | config | quality | speed | status |
+|---|---|---|---|---|
+| V100 | T=2 -fa off, no MTP | 15/20, 0 walls | 47.0 t/s | ZERO-RISK SHIP |
+| V100 | T=2 -fa off + MTP | 12/20, 6 late walls | 63.1 t/s | conditional on WS40 (issue #6) |
+| V100 | T=3 -fa off + MTP | 2/20, pos-0 cascade | 52.7 t/s | BLOCKED |
+| Strix | T=2/T=3, -fa on | healthy, no decay | ~45% of V100 | usable now; MTP ~break-even pending WS38 |
+| R9700 | any depth | - | - | window-gated (see section 4) |
+| fallback | T=1 + MTP everywhere (V100 -fa on) | - | 81.0 t/s V100 | universal fallback |
 
-## Artifacts, canonical and superseded
+## Artifacts (ws39-report canonical table)
 
-Use these:
-- `looped-omega0-socrates.gguf` (7,938,482,208 B) - canonical base, 15-tensor head.
-- `looped-omega0-mtphead-fix-f32.gguf` - 1548/1548 tensors identical to canonical, 66/66 KVs.
-- `looped-omega0-mtphead-fix-q4.gguf` (6,478,667,808 B) - Q4_0 head, costs 0.36 points.
-- `looped-omega0-vendorhead.gguf` (6,478,667,808 B) - vendor head transplanted.
+Use:
+- `looped-omega0-vendorhead.gguf` (6,478,667,808 B) - the vendor-head file
+  every perf/quality table in this doc was measured on; best serving head
+  (acceptance 0.5484 vs 0.4339 on the self-converted head).
+- `looped-omega0-socrates.gguf` (7,938,482,208 B) - canonical base,
+  15-tensor head.
+- `looped-omega0-mtphead-fix-f32.gguf` / `looped-omega0-mtphead-fix-q4.gguf`
+  - the "fix" variants only; q4 costs 0.36 acceptance points.
 
-Do not use:
+Do NOT use:
 - `looped-omega0.gguf` on the Mac - stale, 14 head tensors, decorrelated head.
-- `looped-omega0-mtphead-f32.gguf` and `-q4.gguf` - broken norms, 4.4 points low.
+- `looped-omega0-mtphead-f32.gguf` / `-q4.gguf` (no "fix") - broken norms,
+  4.4 points low.
 
-`tools/loopedqwen-convert/check_head.py` reports head tensor count and correlation against
-model-mtp.safetensors, and exits non-zero on a broken head. Run it before trusting any GGUF.
+`tools/loopedqwen-convert/check_head.py` gates EVERY file: head tensor count
++ correlation vs model-mtp.safetensors, non-zero exit on a broken head.
+Run it before trusting any GGUF. The head only ships inside looped GGUFs.
 
-## Quality, and its weakness
+Mixer-recal (wk/ws27/recal300 -> looped-mixer-recal-f32.gguf): DEMOTED to
+amplifier-role A/B only. The "ternary wall attractor at T>=2" was an FA
+artifact (ws32); the CUDA recal depressions were the same artifact, so
+"mixer zeroed improves CUDA" was an FA-interaction effect, not mixer
+evidence. Metal depth numbers stand unchanged. Artifacts kept, not shipped.
 
-SUPERSEDED by the n=20 matrix above. The old five-problem result (T=1 3/5, T=2 3/5, T=3
-3/5 at 4096, LoopCD off) was measured on 3 effective problems and produced the flat-quality
-and token-saving claims that the n=20 run then reversed. Do not quote it.
+LoopCD stays off by default at both depths (every nonzero omega tried was
+harmful or degenerate on ternary weights).
 
-LoopCD stays off by default at both depths. Every nonzero omega tried was harmful or
-degenerate on ternary weights; the vendor's 0.25 and 0.15 were tuned on the 1.76-bit trunk.
+## Commits and issues
+
+Branch `ws1-mtp-map` (socrates ~/git/bhodgens-llama.cpp; pushed to 6f7c80c2c):
+- cad1d84e6 MTP NaN draft gate; 6f7c80c2c pending_h carry reset.
+
+Branch `looped-qwen35` (this repo; pushed to aeb11d0b7):
+- 47ceb2a21, 3cece4dd2 cross-pass mixer residual identity (the zeroing bug).
+- 54730f947, 97bf6c8d8 rs_rollback arch support (261 MiB checkpoint-per-step
+  MTP slowdown, proven causal by A/B/A).
+- 3bd5725b7 qwen35-looped: create nextn shared_head_norm.
+- 1792ece6f m_prev zero-channel NaN reciprocal-free rms_match.
+- 91fc109a1 f16 overlay f32 upcast (Metal T>=2 aborts).
+- 75a5beae6 warn when -ngl is below the expanded slot count (-v only).
+- 5b3ce17a1 config gate expansion (46 checks pass at 6f7c80c2c; the "58" in
+  older docs predates ws30-era trims - ws33-report).
+- de9c97b6d converter MTP map / head layout / +1.0 norm offsets (parity
+  CLOSED); 397c8316b exporter +1.0 norms; 0fe143764 exporter keeps MTP head;
+  6dceee999 tiny-fixture LoRA module segment.
+- aeb11d0b7 speculative: port of cad1d84e6 + 6f7c80c2c (pushed tip).
+- 98ba297e7 docs: per-platform deployment runbook + scripts/looped-run.sh.
+- 6184d8b01 docs: final CUDA numbers - FA wall policy, cascade warning,
+  decode-path closed (docs/looped-deployment.md).
+
+Push state: ws1-mtp-map pushed to 6f7c80c2c; looped-qwen35 pushed to
+aeb11d0b7. Commits AFTER those (98ba297e7 runbook, 6184d8b01 deck-docs, and
+this consolidation) are LOCAL, NOT pushed - awaiting user push decision.
+Do not push without it.
+
+Issues #1-#6 on bhodgens/prismml-looped-llama.cpp, all OPEN:
+1. MTP acceptance collapse at T>=2 long gens - CUDA channel CLOSED by the
+   -fa off policy (flat curves); kept open as regression tracker.
+2. Ternary adapter recalibration on the n=20 harness - mixer-recal demoted
+   (FA artifact, ws32); low priority.
+3. llama-bench: -t 0 asserts on ROCm builds - tooling, open.
+4. ggml-hip: flaky pq2_0 MUL_MAT on RDNA (test-backend-ops) - tooling,
+  open, not a looped ship blocker.
+5. CUDA sm_70: FA rounding amplified by T>=2 feedback into repeat walls -
+   ROOT-CAUSED (WS32); interim fix is the -fa off launch policy; real kernel
+   fix / BATCH_INVARIANT validation pending.
+6. FA-off + MTP cross-request wall leak (T=3 cascade 16/20 dead-from-pos-0)
+   - TOP open bug; WS40 fixing; gates the T>1+MTP ship cells.
 
 ## Facts that must not be lost
 
-- Acceptance from `slot print_timing`, cross-checked against the JSON draft counts. The spec
-  `statistics` line overcounts on this arch (same run prints 25/61 and 42/61).
-- Varying the prompt by a trailing digit steers greedy decoding: suffix "1" gave 0.56
-  acceptance, "2" to "5" gave 0.84. Use genuinely different prompts or one fixed prompt.
-- A cold first request drafts the prompt region, adding about 70 draft tokens at roughly
-  1 point lower acceptance. Discard a warm-up and use a median of 5.
-- Measure paired in one session. Two sessions nine minutes apart produced a phantom 18
-  percent gap between configurations that actually tie.
-- `-ngl 999` always. Loop expansion makes 113 slots; `-ngl 99` puts 14 on CPU at 11x slowdown.
-- T=1 is adapter-invariant (logit delta 0.00000), so T=1 quality can only change via the
-  base model, never via adapter training.
-- The 200-step ternary recalibration produced a neutral adapter. Do not ship it.
-- Nothing is pushed. Branches `looped-qwen35` and `ws1-mtp-map` are local.
+- Read acceptance from `slot print_timing`, cross-checked against JSON draft
+  counts. The spec `statistics` line OVERCOUNTS on this arch (same run
+  prints 25/61 and 42/61).
+- Varying the prompt by a trailing digit steers greedy decoding: suffix "1"
+  gave 0.56 acceptance, "2"-"5" gave 0.84. Use genuinely different prompts
+  or one fixed prompt.
+- A cold first request drafts the prompt region: ~+70 draft tokens at ~1
+  point lower acceptance. Discard a warm-up, use a median of 5 (of 3 for
+  speed ladders).
+- Measure paired IN ONE SESSION. Two sessions nine minutes apart produced a
+  phantom 18% gap between configurations that actually tie.
+- Co-tenant load halves absolute t/s (WS37 saw 29.8 vs 63.0 paired); only
+  same-session paired ratios/ratios-of-medians are trustworthy.
+- `-ngl 999` always. Loop expansion makes 113 slots; `-ngl 99` puts 14 on
+  CPU at 11x slowdown. The 75a5beae6 warning is `-v`-only: never trust its
+  absence.
+- A walling request POISONS the server for subsequent requests on this arch
+  (FA-on T>=2; and MTP-on T>=2 even with FA-off): later prompts emit
+  byte-identical '3'-streams from pos 0. Use a fresh server per cell for any
+  wall reproduction (ws32-report).
+- Segment decode windows by the per-token logits DtoH memcpy, NOT by
+  inter-kernel gaps; gap-based windows leak prefill kernels into decode
+  totals - this is how both the "43% launch gaps" and "82% dequant" figures
+  were born (ws33/ws37-reports).
+- T=1 is adapter-invariant (logit delta 0.00000), so T=1 quality can only
+  change via the base model, never via adapter training.
+- The 200-step ternary recalibration produced a neutral adapter. Do not
+  ship it.
+- Conftest fixture fidelity gap (conftest.py:191-211) is a known gap, not a
+  bug. Converter parity itself is closed (de9c97b6d).
 
-## Replanned for T>1 + MTP objective
+## Open items, in order
 
-GOAL (2026-12-02): ship the best depth - T=2 or T=3 - with MTP spec decode and NO
-draft-acceptance decay, at maximum tok/s. CUDA (V100, socrates) first, then AMD
-(borg: R9700/Strix, gfx1151/gfx1201, ROCm 7.2.1). Metal is the reference/debug lens
-only, never the ship target. The prior T=1-only ship framing is SUPERSEDED; T=1 + MTP
-remains the fallback while the critical path below runs.
+1. WS40: fix issue #6 (FA-off + MTP cross-request wall contamination);
+   also probing whether nocache poisons without MTP - IN PROGRESS.
+2. WS38: multi-row PT-planar HIP port; re-measure Strix MTP ratios to
+   cross 1.0 - IN PROGRESS, report WS38 when done.
+3. Strix n=20 LCB quality matrix - after WS38.
+4. R9700 window: user grants ~30 min Strata/prism-llama pause; watcher
+   2558381 auto-fires ~/amd-gates.sh; wall-inheritance confirmation fires
+   with it.
+5. Optional: BATCH_INVARIANT n=20 + MTP cell to restore FA at T>=2
+   (ws32-report open item 2).
+6. Refresh deck/final numbers in docs/looped-deployment.md after WS40
+   (absorb its four in-flight items, section 5).
+7. Push decision: looped-qwen35 has unpushed doc commits - user call.
 
-Critical path, in order:
-
-1. WS32: root-cause and fix the CUDA-only T>=2 token-repetition wall (4-5/20 on CUDA
-   vs 14/17 on Metal). First suspects: FA-off path and cache type. This gates everything.
-2. Post-fix CUDA matrix on WS32: n>=20 quality re-run at T=1/T=2/T=3, MTP acceptance
-   curves through long generations (decay must be gone), and the T=2-vs-T=3 decision
-   table. This answers the one open quality question (below).
-3. WS33: kill the per-pass decode cost - ~6-7 ms/token with 43% launch gaps - via CUDA
-   graph capture / launch fusion (lever P3 in the merged ranked port list). Runs on
-   socrates with GPU-window etiquette (never touch the RTX 3060).
-4. `--cache-type q8_0` KV test (lever P2, near-zero-cost perf win; fold into the
-   post-fix matrix runs).
-5. Drafter recalibration on looped hidden states (Mac CPU/MLX pipeline prep done):
-   close the acceptance gap vs the 0.678-0.731 vendor reference without reintroducing
-   decay.
-6. AMD port to borg AFTER CUDA is clean. HIP gets PTQ1_0 via globbed CUDA sources;
-   the hand-written RDNA decode kernel is vecdotq.cuh:1012; PT-planar/MMQ are
-   CUDA-only; no Q2_0 fallback for looped. See
-   /Users/caimlas/loopedqwen-amd-feasibility.md. Smoke agent runs in a separate dir.
-7. LoopVQ codebook fit (48-step, lever P5) and LoopKV profile (lever P0, post-recal)
-   - ranked BEHIND items 1-6; only pursue once the depth+MTP+no-decay config ships.
-8. Deck/summary refresh last, once numbers above are final.
-
-Explicit demotions from the prior plan:
-
-- Mixer recalibration (wk/ws27/recal300, exported looped-mixer-recal-f32.gguf) is
-  optional, amplifier-role A/B only, pending WS32. Not a ship prerequisite.
-- "T=1 + MTP is the shipping configuration" framing is superseded by this replan.
-- The n=20 T>=2 quality NO-GO is reclassified: the CUDA collapses are a backend
-  numerics wall, not model behavior. Metal reference says quality IMPROVES with
-  depth (T=2 14/20, T=3 17/20, zero walls, MTP bit-identical lossless).
-
-Carried from the old open-items list, still true:
-
-- Converter parity is closed (de9c97b6d); the conftest.py:191-211 fixture fidelity gap
-  is a known gap, not a bug.
-- Nothing is pushed. Branches `looped-qwen35` and `ws1-mtp-map` are local. Follow-up
-  issues #1/#2 exist on bhodgens/prismml-looped-llama.cpp; revisit conditions now
-  include WS32 results.
-- Push decision remains open.
-
-ONE OPEN QUALITY QUESTION: does the CUDA wall fix (item 1) restore Metal-level T>=2
-quality on CUDA - 14/20 at T=2 and 17/20 at T=3 with healthy, non-decaying MTP
-acceptance? Until item 2 answers it, every depth decision is provisional.
+Then DONE.
