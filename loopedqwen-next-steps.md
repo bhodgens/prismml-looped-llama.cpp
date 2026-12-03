@@ -46,14 +46,21 @@ acceptance curves FLAT, no WS29-style cliff. One flagged window: T=2+MTP
 prompt long_2 at 0.396 vs the 0.40 gate (content jitter, not a cliff).
 T=1 byte-identity vs stock re-gated: 64/64 token ids identical (PASS).
 
-OPEN (issue #6, WS40 fixing): FA-off + MTP still leaks wall state across
-requests - late-onset walls accumulate at T=2 (6/20) and T=3 cascades
-pos-0 from the first wall (16 requests poisoned). Interim: T=2+MTP 12/20 is
-tolerable; T=3+MTP is BLOCKED. T=2 -fa off WITHOUT MTP is the zero-risk ship.
-WS40 is also probing whether --cache-type nocache poisons without MTP: in
-progress. Secondary option: GGML_CUDA_BATCH_INVARIANT=1 with -fa on was
-wall-free on the 8-prompt repro set; full n=20 + MTP validation pending
-(ws32-report open item 2).
+CLOSED (WS40/WS44, ws40/ws44-reports): the FA-off + MTP cross-request poison
+split into two mechanisms. T=3: carrier = context-checkpoint restore of NaN
+snapshot planes - fixed by 3589f9924 (checkpoints disabled for qwen35_looped).
+Gates on final build: T=3+MTP 0/20 poison, 12/20, flat acceptance -> SHIPS.
+T=2: WS44 DISPROVED the second prompt-cache theory (cache-off and graph-off
+still poison; cache restore fires 0x in this workload) - the NaN is generated
+IN-PREFILL by the poisoned request itself (GDN gather/conv shift-in r-row
+writes; byte-identical poison across different prompts implies a
+content-independent seed). No flag workaround exists; T=2+MTP DO NOT SHIP
+until WS45 closes the in-prefill source. WS44 also fixed a real defect found
+en route: ec4c88b7a (sanitize ran before the deferred io-flush -> all
+host-blob restores landed unscrubbed; now scrubbed at flush, arch-gated).
+T=2 -fa off WITHOUT MTP remains the zero-risk ship (14-15/20, 47 t/s).
+Secondary option: GGML_CUDA_BATCH_INVARIANT=1 with -fa on was wall-free on
+the 8-prompt repro set; full n=20 + MTP validation pending (ws32 item 2).
 
 Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
 --spec-type draft-mtp for long-prompt short-answer workloads
@@ -140,9 +147,9 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
 | target | config | quality | speed | status |
 |---|---|---|---|---|
 | V100 | T=2 -fa off, no MTP | 15/20, 0 walls | 47.0 t/s | ZERO-RISK SHIP |
-| V100 | T=2 -fa off + MTP | 12/20, 6 late walls | 63.1 t/s | conditional on WS40 (issue #6) |
-| V100 | T=3 -fa off + MTP | 2/20, pos-0 cascade | 52.7 t/s | BLOCKED |
-| Strix | T=2/T=3, -fa on | healthy, no decay | ~45% of V100 | usable now; MTP ~break-even pending WS38 |
+| V100 | T=3 -fa off + MTP | 12/20, 0 contamination | 52.7 t/s | **SHIP (WS40)** |
+| V100 | T=2 -fa off + MTP | 6/20 in-prefill poison | 63.1 t/s | DO NOT SHIP (WS45) |
+| Strix | T=2/T=3 -fa on + MTP | 17/20 / 16/20 | 37.9 / 32.4 t/s | SHIPS (WS38+WS43) |
 | R9700 | any depth | - | - | window-gated (see section 4) |
 | fallback | T=1 + MTP everywhere (V100 -fa on) | - | 81.0 t/s V100 | universal fallback |
 
@@ -252,18 +259,17 @@ Issues #1-#6 on bhodgens/prismml-looped-llama.cpp, all OPEN:
 
 ## Open items, in order
 
-1. WS40: fix issue #6 (FA-off + MTP cross-request wall contamination);
-   also probing whether nocache poisons without MTP - IN PROGRESS.
-2. WS38: multi-row PT-planar HIP port; re-measure Strix MTP ratios to
-   cross 1.0 - IN PROGRESS, report WS38 when done.
-3. Strix n=20 LCB quality matrix - after WS38.
-4. R9700 window: user grants ~30 min Strata/prism-llama pause; watcher
+1. WS45: fix the T=2+MTP in-prefill NaN source (issue #6 T=2 branch) -
+   GDN gather/conv shift-in r-row writes; content-independent seed puzzle
+   unresolved. LAST functional bug. IN PROGRESS.
+2. R9700 window: user grants ~30 min Strata/prism-llama pause; watcher
    2558381 auto-fires ~/amd-gates.sh; wall-inheritance confirmation fires
    with it.
-5. Optional: BATCH_INVARIANT n=20 + MTP cell to restore FA at T>=2
+3. Optional: BATCH_INVARIANT n=20 + MTP cell to restore FA at T>=2
    (ws32-report open item 2).
-6. Refresh deck/final numbers in docs/looped-deployment.md after WS40
-   (absorb its four in-flight items, section 5).
-7. Push decision: looped-qwen35 has unpushed doc commits - user call.
+4. Push decision for looped-qwen35 (ws1-mtp-map pushed through ec4c88b7a).
+CLOSED since last revision: WS40 (T=3 ships, 0/20), WS44 (prompt-cache
+theory disproven; ec4c88b7a flush-scrub fix merged 5f9bcb3df), WS38 (Strix
+MTP 1.43-2.0x, merged 32c7bd2d3), WS43 (Strix 16/17/16 quality).
 
 Then DONE.
