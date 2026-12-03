@@ -146,10 +146,20 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
   depth** (off: 57.9/44.3/35.7). UNPATCHED build REGRESSES with MTP (~0.83x)
   - PT-planar is a hard requirement to ship MTP on gfx1201.
 - Native prefill (llama-bench pp512): stock ~955 t/s, looped ~725 t/s.
-- Caveat open: n=20 LCB quality matrix not yet run on R9700 (speed/quality
-  proxy is Strix 17/20 / 16/20, same HIP path, no reason to differ);
-  T=2 patched-vs-unpatched 256-tok outputs diverge at char 289 (sampling-
-  neutral decode reordering, not a correctness fail - CPU/GPU parity holds).
+- VANILLA baseline CLOSED (second window 20:24-20:55Z, 30m45s downtime):
+  stock PTQ1_0 decode on build1201, no spec flags, 256 tok median of 3 =
+  **57.3 tg t/s** (with pp512 ~955 the full vanilla row is 955/57.3).
+- QUALITY CLOSED (second window): n=20 LCB matrix, MTP on, 4096 cap, same
+  prompts + validated grader as WS43: **T=2 17/20, T=3 17/20** (3 cap-wall
+  fails each, same known-hard 1883_B/1883_C family as Strix; Strix ref
+  17/20 / 16/20 - R9700 matches/inherits exactly). Pooled acceptance 0.544
+  (T2) / 0.543 (T3); gen-class mean tg 81.1 / 66.9 t/s. Matrix walls:
+  657 s / 692 s total for 20 runs each.
+- MTP ratio re-check (second window): 2.15/2.12/2.12 (T=1/2/3), acceptance
+  0.768/0.705/0.681 - identical to window 1, no drift from merged fixes.
+- Caveat closed; remaining note: T=2 patched-vs-unpatched 256-tok outputs
+  diverge at char 289 (sampling-neutral decode reordering, not a
+  correctness fail - CPU/GPU parity holds).
 
 ## Ship table (now)
 
@@ -159,7 +169,7 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
 | V100 | T=3 -fa off + MTP | 12/20, 0 contamination | 52.7 t/s | **SHIP (WS40)** |
 | V100 | T=2 -fa off + MTP | 6/20 in-prefill poison | 63.1 t/s | DO NOT SHIP (WS45) |
 | Strix | T=2/T=3 -fa on + MTP | 17/20 / 16/20 | 37.9 / 32.4 t/s | SHIPS (WS38+WS43) |
-| R9700 | T=2 -fa on + MTP (PT-planar build1201 ONLY) | wall-free, accept 0.62 FLAT | 92.3 t/s (2.08x) | SHIPS patched (2026-12-03 window); unpatched MTP regresses 0.83x |
+| R9700 | T=2 -fa on + MTP (PT-planar build1201 ONLY) | **17/20** n=20 LCB (2nd window), accept 0.544 | 92.3 t/s (2.08-2.12x); vanilla base 955 pp / 57.3 tg | SHIPS patched (2026-12-03 windows 1+2); unpatched MTP regresses 0.83x |
 | fallback | T=1 + MTP everywhere (V100 -fa on) | - | 81.0 t/s V100 | universal fallback |
 
 ## Artifacts (ws39-report canonical table)
