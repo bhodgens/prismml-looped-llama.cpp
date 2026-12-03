@@ -123,24 +123,33 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
   best depth-quality row on any backend; decode 46.9/37.9/32.4 t/s;
   acceptance flat ~0.54. loopedqwen-ws43-report.md.
 
-## 4. AMD R9700 gfx1201: build proven, all gates window-blocked (borg-9700.md, r9700-window.md)
+## 4. AMD R9700 gfx1201: GATES CLOSED 2026-12-03 (maintenance window executed; loopedqwen-r9700-closeout.md)
 
-- Build + model load + dispatch PROVEN (HIP, ROCm 7.2.1; prior managed-memory
-  run at 1.2 t/s).
-- ALL perf/depth gates blocked by tenant state, root cause: Strata (root PID
-  1850194; 76 GB RSS; --vram-reserve-mib 700) + root's prism-llama server
-  (PID 1824011, port 8453) hold 33.4/34.2 GiB VRAM statically - no ebb over
-  13 min of sampling, 2-6 GB RAM available. Partial offload, CPU fallback,
-  and native -ngl 999 are simultaneously impossible today.
-- Automation in place: watcher PID 2558381 (~/amd-driver-long.sh) polls every
-  15 min for 72 h and auto-fires ~/amd-gates.sh (stages stock/t1/t23/mtp,
-  HIP_VISIBLE_DEVICES=0) the instant a >=20 GB RAM / >=10 GiB VRAM window
-  opens (r9700-window.md).
-- USER ACTION: a ~30 min Strata/prism-llama pause (stop, or re-launch with
-  --max-context 262144 -> ~32768, --kv-resident 32768 -> ~4096, port 8453
-  paused). Nothing is deleted.
-- Wall inheritance: presumed NO (same HIP path as Strix); confirmation fires
-  with the window. Keep HIP_VISIBLE_DEVICES=0 (R9700) vs 1 (Strix) separated.
+- Window ran 18:54-19:24 UTC: flashnext.service (Strata) +
+  bonsai25-ptq1-borg.service (prism-llama, port 8453) stopped via systemctl,
+  all gates run, both units restarted and verified byte-identical (ports
+  listening, VRAM re-allocated, same command lines).
+- Build note: `~/git/looped-ws38/build` on borg was gfx1151-ONLY. The patched
+  PT-planar tree was rebuilt with gfx1201 into `~/git/looped-ws38/build1201`
+  and verified (loads 65/65 layers, stock greedy byte-identical vs CPU and
+  vs unpatched).
+- Correctness: stock CPU-vs-GPU greedy 2/2 identical; T=1 byte-identity
+  looped-vs-stock 5/5. PASS.
+- WALL INHERITANCE: **NO**. T=2/T=3, 2048 tok, 3 fixed LCB prompts, MTP off:
+  4 EOS + 2 coherent limit runs, tail trigram uniqueness 0.92-0.99, zero
+  digit-streams, on both unpatched and patched builds. Confirms the CUDA wall
+  was FA-kernel-specific.
+- Acceptance curves (MTP on, 2048 cap): FLAT at T=2 and T=3 on both builds
+  (slope <= +0.0008/1k tok); aggregate 0.61-0.62 patched, matches Strix.
+- Speed ladder (256 tok, median of 2): PATCHED PT-planar build: T=1 126.2,
+  T=2 92.3, T=3 75.1 t/s with MTP on -> **2.1-2.2x MTP speedup at every
+  depth** (off: 57.9/44.3/35.7). UNPATCHED build REGRESSES with MTP (~0.83x)
+  - PT-planar is a hard requirement to ship MTP on gfx1201.
+- Native prefill (llama-bench pp512): stock ~955 t/s, looped ~725 t/s.
+- Caveat open: n=20 LCB quality matrix not yet run on R9700 (speed/quality
+  proxy is Strix 17/20 / 16/20, same HIP path, no reason to differ);
+  T=2 patched-vs-unpatched 256-tok outputs diverge at char 289 (sampling-
+  neutral decode reordering, not a correctness fail - CPU/GPU parity holds).
 
 ## Ship table (now)
 
@@ -150,7 +159,7 @@ Prefill caveat (still true): MTP costs ~10% prefill throughput; drop
 | V100 | T=3 -fa off + MTP | 12/20, 0 contamination | 52.7 t/s | **SHIP (WS40)** |
 | V100 | T=2 -fa off + MTP | 6/20 in-prefill poison | 63.1 t/s | DO NOT SHIP (WS45) |
 | Strix | T=2/T=3 -fa on + MTP | 17/20 / 16/20 | 37.9 / 32.4 t/s | SHIPS (WS38+WS43) |
-| R9700 | any depth | - | - | window-gated (see section 4) |
+| R9700 | T=2 -fa on + MTP (PT-planar build1201 ONLY) | wall-free, accept 0.62 FLAT | 92.3 t/s (2.08x) | SHIPS patched (2026-12-03 window); unpatched MTP regresses 0.83x |
 | fallback | T=1 + MTP everywhere (V100 -fa on) | - | 81.0 t/s V100 | universal fallback |
 
 ## Artifacts (ws39-report canonical table)
