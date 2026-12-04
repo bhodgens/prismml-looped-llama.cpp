@@ -1,0 +1,417 @@
+# KVQ (two-tier KV cache, --kvq) - Implementation Orchestrator
+
+## Meta
+- Tree: plans/kvq/
+- Repo: /Users/caimlas/git/prismml-looped-llama.cpp (llama.cpp fork, branch looped-qwen35, HEAD adf0a2c86+)
+- Execution worktree: /Users/caimlas/git/prismml-looped-llama.cpp/.hermes/worktrees/kvq (branch plan/kvq)
+- Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
+- Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
+  The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
+- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
+  inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
+  (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
+
+## Goal
+Port the JetBrains two-tier KV cache to our fork as an OPT-IN deep-context mode (`--kvq`, default OFF):
+a metric-weighted K2V1 compressed KV (~2-bit keys, ~1-bit values) resident in VRAM for the 16 full-attention
+layers, plus an exact Q8_0 mirror in pinned host RAM, N-2 layer lookahead prefetch, a 4096-slot Q8_0 VRAM LRU,
+and fused code-domain attention so quantized-KV decode can BEAT the Q8 reference at long context. Success bar
+from #9 (do not inflate): >= 1.15x decode at >= 128K ctx on borg R9700 vs our q8-KV baseline; at <= 32K expect
+~0 or negative (fit/scratch overhead) and record that honestly. GDN note: 48 of 64 layers are Gated DeltaNet
+with no per-token KV (src/models/qwen35.cpp:19-23); kvq touches the attention minority only, so the VRAM win
+is ~20x on those 16 layers, not on the whole cache.
+
+This tree does NOT accept the vendor's lossy tail silently: #9's acceptance is rewritten here as a QUALITY BAND
+gate (teacher-forced KLD + top-1 agreement vs f16-KV reference, thresholds FROZEN by leaf 00T before any
+kernel leaf dispatches). If the band fails on our model on vendor stock, the tree stops with evidence - a valid
+outcome per #9's revisit-conditions rule.
+
+## Architecture
+Four layers, contract-pinned:
+1. ggml op layer: new GGML_OP_KVQ_ATTN (10-source op, C1) + packed-code tensor layout (C2) + CPU reference
+   forward (correctness oracle). No new ggml tensor TYPE: K2V1 codes are i32 payload tensors with the C2
+   bit-field layout, per (chunk, kv head) i8 table blobs - NOT the PQ2_0M type (that is the posmask-era fixed
+   codec; different math, see findings s7).
+2. CUDA kernel layer: vendor kvq-attn.cu ported as-is on the sm_80+ path (cp.async + mma.sync m16n8k16 -
+   forbidden on sm_70), plus a NEW Volta SIMT coarse-scan kernel for V100 (02b) since the vendor hard-gates
+   `ampere_mma_available` (kvq-attn.cu:2272) and our ship V100 is sm_70.
+3. llama layer: llama_kvq_store (per-sequence two-tier state: chunk page pool, pinned Q8_0 host mirror, LRU
+   resident slots, N-2 prefetch state machine with KIND_* copy callbacks) integrated as a kvq mode inside the
+   existing llama_kv_cache/llama_memory_hybrid path for the 16 attention layers; pinned host RAM reuses
+   cudaHostAlloc/hipHostMalloc (ggml/src/ggml-cuda/ggml-cuda.cu:7681 region).
+4. Looped-engine adaptation (the only genuinely novel design): vendor prefetch assumes ONE cache visit per
+   attention layer per token. Our T=2/T=3 replay hits the same 16 layers 2-3x per token
+   (src/models/qwen35-looped.cpp:25-31 - replayed core layers are full-attention layer 3's clone); lookahead
+   windows, LRU eviction ordering, and host->VRAM pipelining must be redesigned or the feature ships T=1-only.
+   Decision baked in: gate everything on T=1 first; leaf 05 carries the replay-safe prefetch redesign and may
+   rule "not now" with a trigger.
+
+HIP port (06) rides the existing hipify-glob of ggml-cuda sources (posmask precedent); gfx1201 has
+async-copy + WMMA analogs; gfx1151 (Strix) is the same ISA family.
+
+## Interface Contracts
+
+### C1: ggml kvq op (pinned, exact)
+```c
+// ggml/include/ggml.h
+// enum ggml_op: GGML_KVQ_ATTN entry APPENDED immediately before GGML_OP_COUNT
+//   (same append-last convention as GGML_OP_GATED_DELTA_NET_REPLAY, ggml.h:614-616)
+//   so existing op numbers do not move.
+// GGML_MAX_SRC = 10 (ggml.h:224): the op uses all 10 srcs, see slot map below.
+enum ggml_kvq_mode {
+    GGML_KVQ_ATTN       = 1,   // res [D, n_head, L, S] f32
+    GGML_KVQ_SCORE      = 2,   // res [n_coarse_max, G, L, S] f32 (prefetch scoring)
+    GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
+    GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
+    GGML_KVQ_NO_VGAIN   = 0x100 // flag: vc carries no per-row f16 gain word
+};
+#define GGML_KVQ_MAX_STREAM 8
+GGML_API struct ggml_tensor * ggml_kvq_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor * q,     // [D, n_head, L, S]       f32
+        struct ggml_tensor * kc,    // [nwk, C, G, n_pages]    i32 (packed K codes)
+        struct ggml_tensor * vc,    // [nwv(+1), C, G, n_pages] i32 (packed V codes)
+        struct ggml_tensor * tab,   // [D*D + 3*D*4, 2*G, n_pages] i8 (codec tables)
+        struct ggml_tensor * pt,    // [n_chunk_max, S]        i32 (page table)
+        struct ggml_tensor * k,     // [D, n_tail, G, S]       q8_0 tail K
+        struct ggml_tensor * v,     // [D, n_tail, G, S]       q8_0 tail V
+        struct ggml_tensor * rkv,   // [D, cap, G, 2*S]        q8_0 resident K/V
+        struct ggml_tensor * ridx,  // [cap, G, S]             i32
+        struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
+        float scale, int n_coarse, int n_chunk_rows, int mode);
+// src slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask.
+// op_params: [0]=scale(f32) [1]=n_coarse [2]=mode [3]=n_coarse_max [4]=n_chunk_rows
+//   (+ per-stream n_coarse appended for the streams variant) - 01 AUDITS and freezes
+//   the exact list as C1b before publishing headers (mirrors posmask C1b).
+// Constraints (vendor-pinned, findings s2): CUDA sm_80+: D in {128,256}, L <= 8,
+//   (n_head/G)*L <= 48, nwk <= 32, nwv <= 32; q8_0 rows 16B-aligned.
+// // Owner: 01-ggml-kvq-codec-core.md
+// // Consumers: 02a, 02b, 06, 00T (oracle), 03/04 (graph build), 07
+```
+
+### C2: packed-code and table layout (normative for every backend + CPU ref)
+```
+chunk = n_chunk_rows rows (default 8192, frozen by 01 into llama_kvq_params::chunk_rows).
+page: one chunk's worth of { q8_0 rows [G][C][K,V], kc [G][C][kc_row], vc [G][C][vc_row],
+      tab slot [2*G][tab_slot] } in ONE pinned host buffer (vendor llama-kvq-pool.h layout struct).
+packed row (C2-pack): component c occupies bits [o_c, o_c+bits[c]) of the row,
+      o_c = sum bits[c' < c]; bit b = bit (b%32) of word (b/32); code u -> value
+      (u - 2^(bits-1) + 0.5) * step[c] * inv[c][i] (+ mu[i]); 0-bit components read
+      as (0 + 0.5)*step. nwk = ceil(bits_k*D/32), nwv = ceil(bits_v*D/32) words.
+tab slot (C2-tab): i8 bytes [0, D*D) = inverse transform (K: [c][i], V: [i][c]);
+      then f32 aux[D][3]: step[c], mu[i], bits[c]. V gain word = low 16 bits (f16) of
+      vc word nwv unless GGML_KVQ_NO_VGAIN.
+// Owner: 01 (CPU codec/pack) - all others consume byte-for-byte.
+```
+
+### C3: CPU codec API (ported from vendor src/llama-kvq-codec.{h,cpp})
+```c
+// src/llama-kvq-codec.h
+void     llama_kvq_gram(const float * x, int64_t n_rows, int32_t n, int64_t stride, double * out, int n_threads);
+bool     llama_kvq_eigh(int32_t n, std::vector<double> & a, std::vector<double> & w); // Cholesky+eig whitening
+std::vector<uint8_t> llama_kvq_alloc_bits(const std::vector<double> & var, float avg_bits, int max_bits = 8);
+bool     llama_kvq_fit_cov(llama_kvq_table & t, const float * mu, const double * cov, int64_t n_tok,
+                           int32_t n, const double * metric, bool is_v);
+void     llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits);
+// struct llama_kvq_table { F, Finv, step[], mu[], bits[], avg_bits, is_v }; // exact fields frozen by 01
+// Default bit budgets: avg_bits_k = 2, avg_bits_v = 1 (K2V1). Metric: M_K = sum q q^T (query Gram),
+// M_V = Wo^T diag(gbar^2) Wo (o_proj Gram). Hadamard note: our keys are ALREADY Hadamard-rotated in
+// the same basis the vendor metric expects (prism.hadamard folded into weights,
+// src/models/qwen35.cpp:832-835, src/llama-model.h:1008-1011) - 00T measures whether the K whitening
+// still buys anything on rotated keys before 03 spends fit cost on it.
+// // Owner: 01-ggml-kvq-codec-core.md
+// // Consumers: 00T (reference oracle), 03 (fitter), 07 (fidelity cross-check)
+```
+
+### C4: llama integration, mode enum, flags, kill switch
+```c
+// src/llama-kvq-params.h
+enum llama_kvq_tier { LLAMA_KVQ_TIER_NONE = 0, LLAMA_KVQ_TIER_VRAM = 1, LLAMA_KVQ_TIER_HOST = 2 };
+struct llama_kvq_params {
+    bool     enabled = false;               // --kvq (default OFF; opt-in only)
+    int32_t  tier = LLAMA_KVQ_TIER_HOST;    // VRAM-only mode is the stage-1 bring-up (03)
+    int32_t  bits_k = 2, bits_v = 1;
+    int32_t  chunk_rows = 8192;             // frozen by 01 from C2
+    int32_t  resident_cap = 4096;           // --kvq-resident-cap
+    int32_t  n_sink = 4;                    // pinned attention sinks
+    int32_t  lead = 2;                      // N-2 lookahead (T=1 assumption; see 05)
+    int32_t  prefetch_n = 1024;
+    int32_t  max_batch = 8;                 // spec-verify ubatch width
+};
+// CLI (common/arg.cpp, follow the -ctk block at :2464): --kvq, --kvq-tier, --kvq-resident-cap,
+//   --kvq-bits-k/--kvq-bits-v, --kvq-lead. --kvq implies -ctk q8_0 -ctv q8_0 and -fa on.
+// Env kill switch (precedent LLAMA_ATTN_POS_MASK_DISABLE, src/llama-graph.cpp:57-58):
+//   LLAMA_KVQ_DISABLE set to ANY value -> full dense/f16 path, zero kvq nodes built.
+// Eligibility (default-OFF doctrine): mode engages only when: flag on, env unset, FA on,
+//   causal, n_seq_max==1 (stage gates), NOT context-shift, head_dim in {128,256},
+//   GPU supports op per C6 probe. Every ineligible case -> today's cache, byte-identical.
+// // Owner: 03 (params+VRAM tier), consumed by 04 (host tier), 07 (docs, ruling)
+```
+
+### C5: quality band (THE acceptance bar; numeric thresholds FROZEN by 00T)
+```
+Measured with the teacher-forcing fidelity harness (00T builds it; methodology = link-assessment item 9):
+per (model, ctx) cell, kvq-on vs f16-KV reference on the SAME build + weights + prompts:
+  (a) mean KLD(kvq || f16ref) over teacher-forced next-token distributions <= KLD_MAX
+  (b) top-1 agreement >= TOP1_MIN
+  (c) every greedy argmax flip has pre-flip top2 margin <= MARGIN_MAX (near-tie band, posmask C5 precedent)
+Vendor stock reference (their numbers, NOT a guarantee on our model): KL 0.0082, 97.8% top-1 (~2.2% flips)
+on their model at 32K-384K. Campaign doctrine: no lossy path on the default line - satisfied because
+--kvq is default OFF and the band is a gate, not a license.
+C5b: leaf 00T MUST append to this file's "## Contract Amendments" section:
+  KLD_MAX = <f32>, TOP1_MIN = <f32>, MARGIN_MAX = <f32> measured on our qwen35_looped weights through
+  the vendor CPU-reference codec (kvq-survey/tests/kvq-ref.h ported into tests/kvq-ref.h), BEFORE any
+  kernel leaf (02a/02b/06) dispatches. Blocked until recorded. If the band cannot be authored (our model
+  diverges beyond any acceptable threshold on vendor stock), tree status = STOPPED-WITH-EVIDENCE (valid
+  outcome per #9).
+// Owner: 00T (records), 02a/02b/06/07 (consume frozen values)
+```
+
+### C6: backend capability + op-level probe (posmask C3b lesson applied up-front)
+```c
+// ggml/include/ggml-backend.h (pattern: :200 ggml_backend_dev_supports_flash_attn_posmask)
+GGML_API bool ggml_backend_dev_supports_kvq_attn(ggml_backend_dev_t dev);
+// Device-level marker is NECESSARY BUT NOT SUFFICIENT (posmask finding: a declined node offloads to CPU
+// unmasked = silent wrong answer). Graph build MUST probe the FINAL NODE:
+//   llm_graph_kvq_attn_supported(dev, node) = ggml_backend_dev_supports_op(dev_of_q, node)
+// evaluated after all srcs are attached, in 03's build path, with dense fallback on decline.
+// CUDA true for sm_80+ after 02a, sm_70 after 02b (SIMT); HIP true after 06; CPU true ONLY for the
+// reference forward (correctness tests), never selected by llama scheduling at runtime.
+// // Owner: 01 (declarations + CPU reg), 02a/02b/06 (flip backend markers), 03 (build-time probe)
+```
+
+### C7: store/host-tier boundary (04 exposes; 05 redesigns the lookahead; 07 gates)
+```c
+// src/llama-kvq-store.h
+class llama_kvq_store {
+  // per-sequence two-tier state for the attention layers; owns:
+  //   page pool handle (llama_kvq_pool), pinned Q8_0 mirror, device kc/vc/tab/rkv/ridx tensors,
+  //   fitter scheduling hooks, prefetch state machine.
+  bool enable(const llama_kvq_params & p, const llama_kv_cache & kv);
+  void build_decode_graph(ggml_context * ctx, ggml_cgraph * gf, int il);   // per-layer wiring
+  void poll(const llama_batch & ubatch, llama_kv_cache & kv);              // host-side bookkeeping
+  // copy-callback kinds (vendor store.h:74-80):
+  enum kind { KIND_PREFETCH = 0, KIND_JOIN = 1, KIND_SCR_UP = 2, KIND_SCR_JOIN = 3, KIND_SCR_RB = 4, KIND_COUNT = 5 };
+};
+// API-surface addition (amendment CA-3, 04): ggml_backend_sched_set_copy_callback_early - our fork only
+// has ggml_backend_sched_set_copy_callback (ggml-backend.h:380); the early variant (fire before the copy,
+// so prefetch launches overlap compute) is a small ggml-backend.cpp addition. 04 owns it; 06/07 consume.
+// // Owner: 04; 05 may extend the prefetch state machine in llama_kvq-store.cpp ONLY via its own files
+// //        (llama_kvq-lookahead.{h,cpp}) to stay file-disjoint; wiring line reported for the orchestrator.
+```
+
+## Child Index
+| doc | type | deps | est ctx |
+|---|---|---|---|
+| 00T-kvq-band-gate.md | leaf | none | 80K |
+| 01-ggml-kvq-codec-core.md | leaf | 00T validated + C5b recorded | 90K |
+| 02a-cuda-kvq-attn-ampere.md | leaf | 01, C5b | 110K |
+| 02b-cuda-kvq-attn-sm70.md | leaf | 01, 02a, C5b | 110K |
+| 03-llama-kvq-vram-tier.md | leaf | 01 | 110K |
+| 04-llama-kvq-host-tier.md | leaf | 03, 02a | 120K |
+| 05-llama-kvq-looped-prefetch.md | leaf | 04 (conditional; may rule NOT-NOW) | 90K |
+| 06-hip-kvq-port.md | leaf | 02a, 02b, 04 | 110K |
+| 07-quality-perf-gates-docs.md | leaf | all above | 80K |
+
+Same-wave children are file-disjoint by design (see Dispatch Protocol ownership map). 02b consumes 02a's
+kvq-launch.cuh READ-ONLY; needs-a-change = report, do not edit (serialization rule, posmask precedent).
+
+## Dispatch Protocol
+### Phase 0: Test Gate + Band Gate (before ANY implementation dispatch)
+Dispatch 00T alone. It (1) lands the CPU-reference codec + teacher-forcing fidelity harness (tests fail RED
+against missing C1 symbols - RED-BY-API is fine, record mode), (2) runs the vendor-stock measurement on OUR
+model weights (borg Strix iGPU host build; the vendor CUDA kernel cannot run on any fleet GPU - sm_80+ hard
+gate, findings s3), (3) appends the C5b amendment (KLD_MAX/TOP1_MIN/MARGIN_MAX) to THIS file. Validate
+in-session. Commit gate files. Status TESTS_VALIDATED. If band fails -> STOP tree, file evidence on #9.
+
+### Wave A (after 00T): dispatch 01 alone. On REVIEWED: record C1b (op_params audit) + CA-1 amendments here,
+commit, mark COMPLETE. 01 is the only leaf allowed to edit ggml.h/ggml.c enum + op plumbing.
+
+### Wave B: dispatch 02a and 03 in ONE delegate_task call (file-disjoint: ggml/src/ggml-cuda/kvq-* vs src/).
+02a creates the CUDA kernels + launcher skeleton with a stubbed fallback entry (02b fills it in its own
+file only). Review each, commit per leaf.
+
+### Wave C: dispatch 02b and 04 in ONE call (disjoint: ggml/src/ggml-cuda/kvq-coarse-sm70.cu vs src/).
+02b is V100-critical-path work; 04 blocks on 03 COMPLETE.
+
+### Wave D: dispatch 05 and 06 in ONE call (disjoint: src/llama-kvq-lookahead.* vs ggml hip-compat + remote
+build scripts). 05's default output may legitimately be the NOT-NOW ruling doc with a trigger condition;
+that still closes the leaf. 06 runs long on borg (declared sweep budget).
+
+### Phase R (after each wave): Review in-session (main model - never a delegated reviewer). Check leaf spec,
+contracts, Review Checklist, run tests. Pass: commit + REVIEWED. Gaps: re-dispatch with findings, max 3
+cycles, then escalate. NEVER re-dispatch a running leaf (delegate_task list first).
+
+### Phase I: Integration - run Integration Test Plan; verify default-OFF identity first (no kvq flag ->
+byte-identical outputs to pre-tree HEAD on CPU + one GPU smoke); merge plan/kvq -> looped-qwen35 in primary
+checkout ONLY if 07 gates are green; re-run gate subset; remove worktree.
+
+File-ownership map (disjointness proof for waves): 01 owns ggml/include/ggml.h, ggml/src/ggml.c,
+ggml/src/ggml-cpu/ops.*, ggml-prec hooks; 02a owns ggml/src/ggml-cuda/kvq-attn.cu, kvq-attn-launch.cuh,
+fattn.cu dispatch-hook line, ggml-cuda.cu op-table line; 02b owns ggml/src/ggml-cuda/kvq-coarse-sm70.cu(+.cuh);
+03 owns src/llama-kvq-params.h, src/models/qwen35.cpp hook, common/arg.cpp; 04 owns src/llama-kvq-store.*,
+src/llama-kvq-pool.*, src/llama-kvq-fit.*, ggml-backend copy-callback-early (2 files); 05 owns
+src/llama-kvq-lookahead.*; 06 owns ggml/src/ggml-hip/* + hip compat ifdefs in kvq-attn.cu (post-02a merge,
+serialized); 07 owns scripts/kvq-*, docs/looped-deployment.md, NOTICE attribution.
+
+## Review Checklist
+The orchestrator verifies each child in-session:
+- [ ] All tasks from the leaf implemented; contracts byte-match this file (C1..C7 + amendments)
+- [ ] All specified files created/modified at exact paths; git diff scope == leaf's declared files
+- [ ] Gate tests pass GREEN; `git diff` shows NO gate-test modification (any diff = NEEDS_FIXES)
+- [ ] Default-OFF identity: with --kvq absent, graphs, tensors, outputs identical to pre-tree HEAD
+- [ ] C6 build-time node probe present at every kvq node site; no kvq node can offload to CPU at runtime
+- [ ] C5 band enforced in 07 gates with per-cell ACTIVATION PROOF (posmask lesson: a kvq cell that never
+      activated is vacuous - require the store's log line + packed-code buffer size in -lv 4 output)
+- [ ] No host-tier code path touches pageable RAM for Q8 mirror (cudaHostAlloc/hipHostRegister only)
+- [ ] Looped engine: with T>=2, kvq host tier either refuses enable (stage-gate) or 05's redesign is active
+- [ ] Pinned-RAM budget printed at init; OOM path degrades to VRAM tier then to dense with a log, never crash
+- [ ] ASCII only; MIT attribution preserved in ported file headers; no debug leftovers; no line-number
+      corruption (`     N|` prefixes) in source files
+Output: APPROVED or a list of specific gaps.
+
+## Coding Conventions
+C++17 fork style; no exceptions in ggml; GGML_ASSERT at contract boundaries, GGML_ABORT on impossible states;
+kernel code within existing launch helpers; ported vendor code keeps a provenance header comment
+("kvq design/impl excerpts (c) JetBrains s.r.o. / llama.cpp contributors, MIT") per findings s8; comments
+ASCII-only, 1-2 lines (repo AGENTS.md); no em-dashes in code/comments/commits; new ggml files are
+globs-discovered (no CMake edits needed for ggml-cuda - verify before assuming).
+
+## Requirement Traceability
+| Req | Source (verbatim-ish from #9 / context) | Plan element | Verified by |
+|---|---|---|---|
+| R1 | "Reproduce their published config on our hardware (R9700 first; V100 SIMT rewrite deferred)" | 01,02a,02b,04,06 | 07 paired bench on borg R9700 + socrates V100 SIMT cells |
+| R2 | "Losslessness gate: ~2.2% top-1 flips violate greedy-losslessness; define acceptable band (KLD < our drift floor)" | C5/C5b, 00T, 07 | tests/test-kvq-quality-band + scripts/kvq-parity-gpu.sh |
+| R3 | "Value test on qwen35_looped: 16/64 attn layers; success bar >=1.15x decode @>=128K on R9700; <=32K ~0, record honestly" | Goal + 07 gates | scripts/kvq-perf.sh matrix (chat harness labeled vs completion harness, WS51 lesson) |
+| R4 | "Rebase risk: prototype on throwaway merge, do NOT integrate to looped-qwen35 without a rebase plan" | worktree plan/kvq + Integration Test Plan step 9 (rebase plan doc in 07) | 07 T4 rebase-plan section in docs |
+| R5 | "N-2 lookahead prefetch, 4096-slot Q8 LRU, fused code-domain attention" | C7, 04, 02a/02b | test-kvq-attn port + 04 LRU unit tests |
+| R6 | "pinned Q8_0 host mirror + write-through" | 04 | kvq-pool unit tests + pinned-byte counters in init log |
+| R7 | Looped T>=2 multi-pass invalidates once-per-layer prefetch assumption (fleet constraint) | 05 (gate on T=1 first; replay-safe = separate leaf) | 05 decision doc + test-looped-config 58/58 with kvq off/on |
+| R8 | Default OFF, never silently changes existing outputs (campaign doctrine) | C4 | 07 default-off identity gate (Integration Test Plan step 1) |
+| R9 | Revisit condition / stop-with-evidence path (#9) | C5b failure branch | 00T evidence bundle filed on #9 |
+
+## Completion Tracking Table
+| doc | status | commit |
+|---|---|---|
+| 00T | PENDING | |
+| 01 | PENDING (blocked by C5b) | |
+| 02a | PENDING (blocked by 01 + C5b) | |
+| 02b | PENDING (blocked by 02a + C5b) | |
+| 03 | PENDING (blocked by 01) | |
+| 04 | PENDING (blocked by 03, 02a) | |
+| 05 | PENDING (conditional - may close as NOT-NOW ruling) | |
+| 06 | PENDING (blocked by 02a, 02b, 04) | |
+| 07 | PENDING | |
+Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
+Gate rule: implementation children stay PENDING until 00T reaches TESTS_VALIDATED AND the C5b amendment
+line exists in Contract Amendments.
+
+## Execution Budgets
+| leaf | wall p50 | tool calls | tier | notes |
+|---|---|---|---|---|
+| 00T | 70m | 140 | full | harness build + real measurements on borg; band authoring judgment |
+| 01 | 50m | 110 | full | op enum + pack format + CPU forward; defines C1b |
+| 02a | 90m | 150 | full | 2300-line vendor kernel port, 2x retry tax expected |
+| 02b | 80m | 140 | full | new SIMT kernel - hardest novel CUDA on V100 |
+| 03 | 60m | 120 | full | cache mode + flags + fit hook across 5-8 src/ files |
+| 04 | 100m | 160 | full | store/pool/LRU/prefetch, threads + events |
+| 05 | 40m | 80 | full | decision-heavy; NOT-NOW closes it fast |
+| 06 | 120m | 160 | low-medium | port is ifdef-level; remote build/iterate on borg dominates wall |
+| 07 | 140m | 170 | low | scripted gate sweep; declared long V100+borg windows (below) |
+Gate exceptions (stall-watchdog exempt while driver alive + logging): 00T Strix measurement sweep (~20 min);
+02a/02b socrates compile+bench loops; 06 borg HIP build (~25 min/config); 07 the full ship matrix
+(2 hosts x {32K,128K,256K} x {off,f16-q8,vram,host} paired medians of 3; idle-window waits included;
+expect 60-90 min wall). Retry tax: kernel-debug leaves carry 30-50% expected overrun - budget p50 is not a
+promise. Agent wall totals: stage-1 ~0.5 day (00T), codec/core ~2-3 days (01,02a,02b), host tier + T=1
+prefetch ~3-4 days (03,04), HIP + calibration + gates ~2-3 days (05,06,07): 6-10 calendar days total.
+Dispatch policy: one delegate_task call per wave, tasks[] sized to the concurrency cap (3) over file-disjoint
+leaves; never dispatch two leaves that own the same file; remote leaves carry the ssh/eval-dir brief
+(~/git/kvq-eval only, per-host unique ports, kill-discipline, load-avg<1 before timing).
+
+## Integration Test Plan
+1. Default-off identity (FIRST, before anything else): CPU build, greedy llama-cli vs pre-tree HEAD binary -
+   identical token streams; one socrates GPU smoke cell same.
+2. tests/test-kvq-codec (00T/01): CPU pack->unpack->reconstruct vs direct fit on synthetic anisotropic data;
+   roundtrip error < 2^-bits + step/12.
+3. tests/test-kvq-attn (01,02a,02b,06): vendor ported test vs CPU reference forward on small graphs,
+   allclose, run on CPU (always), CUDA (02a sm80 cells + 02b V100), HIP (06 both gfx targets).
+4. ctest -R kvq in worktree build green.
+5. scripts/kvq-parity.sh: quality-band cells per C5 on tiny fixture (fast) + ship GGUF (in 07).
+6. scripts/kvq-perf.sh (07): borg R9700 + socrates V100; llama-bench -c 131072/262144 pp/tg decode, paired
+   same-session, medians of 3, load-avg<1; q8-KV baseline vs kvq VRAM-only vs kvq host tier. Bar: tg decode
+   ratio >= 1.15 at >=128K (R9700 first-class per #9; V100 informative).
+7. WS47 ship combo: -fa on + GGML_CUDA_BATCH_INVARIANT=1 + MTP T=3 with --kvq ABSENT -> 13/20 +-1, 0 pos-0
+   poisons (regression guard that kvq code never touches default path).
+8. test-looped-config 58/58 with kvq off; 05's matrix (or gate) with kvq on.
+9. LCB n=20 executed-test grading (no LLM judges) at 128K: kvq host-tier vs q8 baseline, band C5 applied to
+   pass-rate deltas (expect parity-or-better per #9 fidelity intent).
+10. Rebase plan doc: 07 appends "kvq upstream/rebase surface" section to docs/looped-deployment.md (R4).
+
+## Test Gate
+Test leaves: 00T (band harness + stubs; RED-BY-API acceptable, record mode per assertion).
+| # | Feature (from plan) | Source | Unit tests | E2E tests | Status |
+|---|---|---|---|---|---|
+| F1 | C1 op + C1b params + enum append-last | 01 | test-kvq-codec case1-3 (API present, set/get, build validation) | - | PENDING |
+| F2 | C2 pack/tab roundtrip exact | 01 | test-kvq-codec case4-7 (bits 0..8, nwk/nwv edges, NO_VGAIN) | - | PENDING |
+| F3 | C3 CPU codec vs fit math | 00T/01 | test-kvq-codec case8-10 (gram/eigh/alloc_bits on synthetic) | - | PENDING |
+| F4 | CUDA sm_80+ fused attention == CPU ref | 02a | test-kvq-attn (D 128/256, L 1..8, resident+tail mix) | - | PENDING |
+| F5 | CUDA sm_70 SIMT == CPU ref | 02b | test-kvq-attn sm70 cells | - | PENDING |
+| F6 | C4 flags/eligibility/kill switch | 03 | test-llama-kvq-eligibility table (12 rows incl. env, T>=2 refusal) | kvq-parity.sh | PENDING |
+| F7 | Host tier: write-through, LRU, prefetch | 04 | test-kvq-store (eviction order, sink pinning, dedup) | parity.sh repeated requests | PENDING |
+| F8 | Looped T>=2 policy (gate or redesign) | 05 | test-looped-config kvq rows | 05 matrix | PENDING |
+| F9 | HIP parity | 06 | test-kvq-attn hip cells | 07 perf cells | PENDING |
+| F10 | Quality band + default-off identity | 00T/07 | test-kvq-quality-band | kvq-perf.sh + WS47 combo | PENDING |
+Statuses: PENDING | DELTA (mismatch, resolution in progress) | VALIDATED
+Delta log: (append dated rows: feature ID, direction, one-line reason)
+
+## Contract Amendments
+(record C1b after leaf 01; C5b after leaf 00T; CA-* rows as leaves discover them)
+- C5b: KLD_MAX = TBD (00T), TOP1_MIN = TBD (00T), MARGIN_MAX = TBD (00T). Kernel leaves BLOCKED until this
+  line reads real numbers. Proposal to test first (from #9 + posmask C5): KLD_MAX = our WS50 MTP drift floor
+  (measure it on the same harness as a control cell), TOP1_MIN = 0.97, MARGIN_MAX = 2x dense fa-on/fa-off
+  noise floor.
+- CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
+- CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
+  input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
+  documents the exclusion into C4 eligibility).
+- CA-3 (04): ggml_backend_sched_set_copy_callback_early added to ggml-backend (our fork lacks the vendor's
+  early-copy API; minimal diff, default-off behavior unchanged).
+
+## Frozen Documents
+- ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
+- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
+- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+  fidelity methodology) - context
+- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
+Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
+
+## Open Questions
+- OQ1: K whitening on Hadamard-rotated keys - does the per-chunk eigendecomposition collapse to near-identity
+  (big fitter simplification) or still carry real off-diagonal energy? 00T measures on our K tensors; 01/03
+  branch on the answer. If near-identity, C3 fit path may skip eigh for K (keep API).
+- OQ2: does qwen35_looped V need the per-token gain word (RMSNorm-V)? V IS Hadamard-rotated per
+  qwen35.cpp:835 - check norm structure; 00T decides GGML_KVQ_NO_VGAIN (VRAM + 4B/row free if true).
+- OQ3: T>=2 ship decision (enable-gate vs 05 redesign) - defaults to gate; flips only if 04 data shows
+  prefetch overlap headroom at our layer cadence.
+- OQ4: n_seq_max>1 (server -np) with kvq - #9 single-slot; 03 hard-refuses multi-seq; revisit row only in docs.
+- OQ5: does the vendor CPU reference (kvq-ref.h) bit-match their CUDA kernel exactly, or only statistically?
+  00T runs their tests/test-kvq-attn.cpp logic; if only statistical, C5 harness compares distributions, not
+  tensors, and 01 documents which.
+
+## Notes
+- Leaves MUST NOT commit; orchestrator commits per phase. Report "Discovered issues" sections; orchestrator
+  files GitHub issues at discovery.
+- Shared hosts: socrates (2x V100, sm_70, CUDA 12/13, no Triton-Volta, no cp.async) and borg (R9700 gfx1201
+  + Strix gfx1151; device order hip:0=R9700, hip:1=Strix; no github access -> bundles). Other agent
+  sessions run there: per-tree eval dir ~/git/kvq-eval ONLY (never touch ~/git/bhodgens-llama.cpp or other
+  trees' dirs), unique ports per run, kill-discipline, load-avg<1 before any timing cell.
+- The vendor kernels assume Ampere (cp.async + specific MMA layout): there is NO way to run vendor stock kvq
+  on our fleet GPUs; Phase-0 vendor-stock measurement therefore means their CPU-reference codec on their
+  branch logic, exercised against OUR model weights (findings s3). This is the single biggest framing delta
+  vs #9's "reproduce their config first".
+- Lossy doctrine: this tree's ship mode is a labeled deep-context mode; kvq-on results NEVER mix into paired
+  same-session A/B baselines of other trees' artifact verification.
+- The genuinely novel design work is exactly one thing: lookahead/LRU under multi-pass (looped) visits.
+  Everything else is port + adaptation. Keep stage-1 (VRAM-only tier, T=1) shippable on its own - it already
+  answers #9's memory question for the 16 attention layers.
