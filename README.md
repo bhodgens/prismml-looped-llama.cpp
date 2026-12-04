@@ -14,10 +14,20 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-01):** engine verified. T=1 is byte-identical to stock Bonsai PTQ1_0
-> on Metal and CUDA. Looped T=1 + MTP drafts at 84.7 tok/s vs 62.4 vanilla on a 32 GB
-> V100 (+36%), 15/20 LiveCodeBench easy. T>=2 looping is research-only - see
-> [`loopedqwen-next-steps.md`](loopedqwen-next-steps.md) for the full verdict.
+> **Status (2026-12-04): T>=2 looping ships.** Measured decode (tok/s, MTP on,
+> paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
+> Radeon R9700 (gfx1201) 57.3 -> **126 / 92 / 75** (MTP 2.1x, needs the PT-planar
+> kernels in this branch); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench easy
+> n=20 (executed-test grading): V100 15/20 per depth (-fa off), R9700 17/20 at T=2
+> and T=3, Strix 16/17/16. T=1 output is byte-identical to stock Bonsai PTQ1_0.
+> Key flags per platform: see
+> [`docs/looped-deployment.md`](docs/looped-deployment.md) (`scripts/looped-run.sh`
+> prints the right command line). Caveat: MTP is verified bit-identical vs no-spec
+> on Metal; on CUDA rare near-tie argmax flips appear at long generations (open
+> issue; accepted tokens remain identical). [`loopedqwen-next-steps.md`](loopedqwen-next-steps.md)
+> carries the full record: 15 defects fixed (all in code, none needed retraining),
+> converter + overlay exporter tooling (`tools/loopedqwen-convert/`, run
+> `check_head.py` before trusting a GGUF), and the AMD port notes.
 >
 > New to the underlying model? See [Ternary Bonsai 2.5](https://docs.prismml.com/models/bonsai-2-5-27b).
 
