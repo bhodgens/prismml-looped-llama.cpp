@@ -23,6 +23,7 @@ struct llama_cparams;
 struct llama_layer;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_model;
 
 class llama_moe_cache;
 
@@ -379,6 +380,52 @@ public:
     const llama_cross * cross;
 };
 
+// posmask (plans/posmask C3/C4): kpos/qpos pair replacing the dense kq_mask on
+// eligible graphs. kpos is refilled and re-uploaded on every set_input (C4 epoch
+// hazard). The mask tensor stays allocated (unused by the FA node) so topology
+// and shape consumers (can_reuse, qsa sel asserts) are unaffected.
+class llm_graph_input_posmask : public llm_graph_input_i {
+public:
+    llm_graph_input_posmask(
+            const llama_cparams & cparams,
+            const llama_kv_cache_context * mctx,
+            int32_t n_window) :
+        cparams(cparams),
+        mctx(mctx),
+        n_window(n_window) {
+    }
+    ~llm_graph_input_posmask() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * get_kpos() const { return self_kpos; }
+    ggml_tensor * get_qpos() const { return self_qpos; }
+
+    ggml_tensor * self_kpos = nullptr; // I32 [n_kv]  (per KV cell, INT32_MAX = invisible)
+    ggml_tensor * self_qpos = nullptr; // I32 [n_tps] (per query row, logical positions)
+
+    int32_t n_window; // INT32_MAX = unbounded (full layers); n_swa for SWA caches (C3)
+
+    const llama_cparams cparams;
+    const llama_kv_cache_context * mctx;
+};
+
+// C3: graph builders additionally require causal_attn and 1D ubatch positions
+inline bool llm_graph_posmask_usable(
+        const llm_graph_input_posmask * inp, bool causal_attn, const llama_ubatch & ubatch) {
+    return inp != nullptr && causal_attn && !ubatch.is_pos_2d();
+}
+
+// posmask (plans/posmask C3): eligibility predicate, exported for tests (leaf 00T).
+// normative form in plans/posmask/master.md; the graph builders additionally
+// require causal_attn and 1D positions from the ubatch before using it.
+#define LLAMA_GRAPH_POSMASK_ELIGIBLE_DECLARED 1
+bool llama_graph_posmask_eligible(const llama_cparams & cparams,
+                                  const llama_model & model,
+                                  ggml_backend_dev_t dev);
+
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 public:
     llm_graph_input_attn_no_cache(const llama_hparams & hparams, const llama_cparams & cparams) :
@@ -423,11 +470,16 @@ public:
 
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
 
+    // posmask: non-null when this graph uses kpos/qpos instead of self_kq_mask in FA
+    llm_graph_input_posmask * get_posmask() const { return inp_posmask; }
+
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+    llm_graph_input_posmask * inp_posmask = nullptr; // owned by the graph inputs
 
     // note: assumes v_rot^2 == I
     ggml_tensor * self_k_rot = nullptr;
@@ -467,10 +519,14 @@ public:
 
     ggml_tensor * get_kq_mask() const { return self_kq_mask_cnv; }
 
+    llm_graph_input_posmask * get_posmask() const { return inp_posmask; }
+
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+    llm_graph_input_posmask * inp_posmask = nullptr; // owned by the graph inputs
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -589,6 +645,9 @@ public:
     ggml_tensor * get_kq_mask()     const { return self_kq_mask_cnv; }
     ggml_tensor * get_kq_mask_swa() const { return self_kq_mask_swa_cnv; }
 
+    llm_graph_input_posmask * get_posmask()     const { return inp_posmask; }
+    llm_graph_input_posmask * get_posmask_swa() const { return inp_posmask_swa; }
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
@@ -598,6 +657,9 @@ public:
     ggml_tensor * self_kq_mask_cnv     = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+    llm_graph_input_posmask * inp_posmask     = nullptr; // owned by the graph inputs (base cache)
+    llm_graph_input_posmask * inp_posmask_swa = nullptr; // owned by the graph inputs (swa cache)
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
@@ -633,6 +695,9 @@ public:
     ggml_tensor * get_kq_mask()     const { return self_kq_mask_cnv; }
     ggml_tensor * get_kq_mask_swa() const { return self_kq_mask_swa_cnv; }
 
+    llm_graph_input_posmask * get_posmask()     const { return inp_posmask; }
+    llm_graph_input_posmask * get_posmask_swa() const { return inp_posmask_swa; }
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
 
@@ -640,6 +705,9 @@ public:
     ggml_tensor * self_kq_mask_cnv     = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+    llm_graph_input_posmask * inp_posmask     = nullptr; // owned by the graph inputs (base cache)
+    llm_graph_input_posmask * inp_posmask_swa = nullptr; // owned by the graph inputs (swa cache)
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_k_rot_swa = nullptr;
@@ -1043,6 +1111,9 @@ public:
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
+    // posmask: once-per-graph-build debug line (leaf 03); reset() clears it
+    bool posmask_logged = false;
+
     void add_fused_node(llm_graph_fused_node result);
 
     // Hadamard-transformed activations, keyed by (input, rotation): folded weights that read the same activation share one transform
@@ -1379,9 +1450,15 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kpos = nullptr,  // posmask: I32 [n_kv] (nullptr = dense mask path)
+            ggml_tensor * qpos = nullptr,  // posmask: I32 [n_tps]
+                int32_t   n_window = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+
+    // posmask (C3/C4): kpos/qpos input pair for one cache; nullptr when ineligible
+    llm_graph_input_posmask * build_attn_inp_posmask(const llama_kv_cache_context * mctx) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_no_cache * inp,

@@ -1118,10 +1118,16 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         mask_all = on_dev(mask_all, "mtp_chain_kq_mask_dev");
     }
 
+    // posmask: with an eligible graph, each chain step replaces its mask row-slice with
+    // a qpos row-offset view (step i attends as token at ubatch pos base+i, decision: MTP
+    // draft steps use logical position pos0+i, identical to what the mask slices encoded)
+    const auto * pm = inp_attn->get_posmask();
+    const bool   pm_chain = pm != nullptr && n_pos == 1;
+
     // each step's slices: positions, output row, KV indices and mask rows, sized as a decode of rows [0, r0 + nr)
     // would be (created here; added to the graph here with bit 1, else where the step first reads them)
     struct step_inputs {
-        ggml_tensor * pos, * out, * k_idxs, * v_idxs, * kq_mask;
+        ggml_tensor * pos, * out, * k_idxs, * v_idxs, * kq_mask, * kpos, * qpos;
     };
     if (out_in_pos) {
         out_all = ggml_view_1d(ctx0, pos_all, n_gather, n_tokens * n_pos * ggml_element_size(pos_all));
@@ -1138,6 +1144,13 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         si.kq_mask = ggml_view_2d(ctx0, mask_all, st.n_kv, nr, mask_all->nb[1], st.r0 * mask_all->nb[1]);
         if (!(tight & 2) || !ggml_is_contiguous(si.kq_mask)) {
             si.kq_mask = ggml_cont(ctx0, si.kq_mask);
+        }
+        if (pm_chain) {
+            // step s attends cells [0, n_kv): same row set as the mask slice it replaces
+            si.kpos = ggml_view_1d(ctx0, pm->get_kpos(), st.n_kv, 0);
+            si.qpos = ggml_view_1d(ctx0, pm->get_qpos(), nr, st.r0 * ggml_element_size(pm->get_qpos()));
+            ggml_build_forward_expand(gf, si.kpos);
+            ggml_build_forward_expand(gf, si.qpos);
         }
         if (tight & 1) {
             for (ggml_tensor * t : { si.pos, si.out, si.k_idxs, si.v_idxs, si.kq_mask }) {
@@ -1230,7 +1243,8 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 
         cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), nullptr, kq_mask,
-                nullptr, nullptr, 0, kq_scale, il);
+                nullptr, nullptr, 0, kq_scale, il,
+                pm_chain ? sin[s].kpos : nullptr, pm_chain ? sin[s].qpos : nullptr, pm ? pm->n_window : 0);
         cb(cur, "kqv_out", il);
         if (inp_attn->self_v_rot) {
             cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot);

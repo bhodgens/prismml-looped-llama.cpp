@@ -28,6 +28,118 @@
 
 // dedup helpers
 
+// posmask (plans/posmask C3): normative eligibility predicate (master.md). The
+// graph builders additionally require causal_attn and 1D ubatch positions.
+bool llama_graph_posmask_eligible(const llama_cparams & cparams,
+                                  const llama_model & model,
+                                  ggml_backend_dev_t dev) {
+    if (!cparams.flash_attn) {
+        return false;
+    }
+
+    if (!dev || !ggml_backend_dev_supports_flash_attn_posmask(dev)) {
+        return false;
+    }
+
+    if (model.hparams.use_alibi) {
+        return false;
+    }
+
+    if (model.hparams.use_mrope()) {
+        return false;
+    }
+
+    if (cparams.n_seq_max != 1) {
+        return false;
+    }
+
+    // env: LLAMA_ATTN_POS_MASK_DISABLE
+    if (getenv("LLAMA_ATTN_POS_MASK_DISABLE") != nullptr) {
+        return false;
+    }
+
+    return true;
+}
+
+void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    if (self_kpos && self_kpos->buffer) {
+        // full refresh on every call - graph reuse must never see stale positions (C4)
+        mctx->set_input_kpos(self_kpos);
+    }
+
+    if (self_qpos && self_qpos->buffer) {
+        GGML_ASSERT(ubatch->pos && "posmask requires 1D ubatch positions");
+        GGML_ASSERT(!ubatch->is_pos_2d());
+        GGML_ASSERT(self_qpos->ne[0] == n_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(self_qpos->buffer));
+
+        memcpy(self_qpos->data, ubatch->pos, n_tokens*sizeof(int32_t));
+    }
+}
+
+bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
+    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+
+    this->mctx = mctx;
+
+    bool res = true;
+
+    res &= self_kpos && self_kpos->ne[0] == mctx->get_n_kv();
+    res &= self_qpos && self_qpos->ne[0] == params.ubatch.n_tokens;
+    res &= !params.ubatch.is_pos_2d();
+
+    return res;
+}
+
+// posmask: build the kpos/qpos input pair for one cache, or nullptr when the
+// graph must stay on the dense mask (C2/C3/C4 gates + causal + 1D positions)
+static std::unique_ptr<llm_graph_input_posmask> build_attn_inp_posmask_impl(
+           ggml_context * ctx,
+     const llama_ubatch & ubatch,
+    const llama_cparams & cparams,
+    const llama_kv_cache_context * mctx,
+    llm_graph_result * res) {
+    const bool gate_ok = mctx->get_supports_flash_attn_posmask()
+        && cparams.causal_attn
+        && !cparams.training // training bypasses the cache view; shapes would mismatch kpos anyway
+        && !ubatch.is_pos_2d()
+        && llama_graph_posmask_eligible(cparams, mctx->get_kv()->get_model(), mctx->get_kv()->get_dev());
+
+    // one line per graph build, not per forward
+    if (res && !res->posmask_logged) {
+        res->posmask_logged = true;
+        LLAMA_LOG_DEBUG("%s: posmask %s\n", __func__, gate_ok ? "on" : "off");
+    }
+
+    if (!gate_ok) {
+        return nullptr;
+    }
+
+    const llama_swa_type swa_type = mctx->get_kv()->get_swa_type();
+
+    GGML_ASSERT(swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
+
+    const int32_t n_window = swa_type == LLAMA_SWA_TYPE_STANDARD
+        ? (int32_t) mctx->get_kv()->get_n_swa()
+        : INT32_MAX;
+
+    auto inp = std::make_unique<llm_graph_input_posmask>(cparams, mctx, n_window);
+
+    const int64_t n_kv = mctx->get_n_kv();
+
+    inp->self_kpos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
+    ggml_set_input(inp->self_kpos);
+    ggml_set_name(inp->self_kpos, "attn_inp_kpos");
+
+    inp->self_qpos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ubatch.n_tokens);
+    ggml_set_input(inp->self_qpos);
+    ggml_set_name(inp->self_qpos, "attn_inp_qpos");
+
+    return inp;
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
@@ -1449,6 +1561,8 @@ int64_t llm_graph_result::get_max_nodes() const {
 }
 
 void llm_graph_result::reset() {
+    posmask_logged = false;
+
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -3065,7 +3179,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * kpos,        // posmask: I32 [n_kv] or nullptr
+         ggml_tensor * qpos,        // posmask: I32 [n_tps] or nullptr
+             int32_t   n_window) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3083,6 +3200,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     ggml_tensor * cur;
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+
+    // posmask (C3/C4): FA node without a mask input; visibility derived in-kernel
+    // from kpos/qpos. single-stream only; shapes are post-permute: k rows at ne[1], q rows at ne[1]
+    const bool use_posmask = use_flash_attn && kpos != nullptr && qpos != nullptr && n_stream == 1 &&
+        k->ne[1] == kpos->ne[0] && q->ne[1] == qpos->ne[0];
+
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -3099,9 +3222,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+        cur = ggml_flash_attn_ext(ctx0, q, k, v, use_posmask ? nullptr : kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
+
+        if (use_posmask) {
+            ggml_flash_attn_ext_set_posmask(cur, kpos, qpos, n_window);
+            ggml_set_name(cur, "attn_mha_posmask");
+        }
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
@@ -3286,12 +3414,23 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+llm_graph_input_posmask * llm_graph_context::build_attn_inp_posmask(const llama_kv_cache_context * mctx) const {
+    auto inp = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx, res);
+
+    if (!inp) {
+        return nullptr;
+    }
+
+    return (llm_graph_input_posmask *) res->add_input(std::move(inp));
+}
+
 static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    llm_graph_result * res) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -3308,13 +3447,21 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
     inp->self_v_rot = mctx_cur->build_input_v_rot(ctx0);
 
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res);
+
+        if (pm) {
+            inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
     return inp;
 }
 
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur, res);
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -3381,7 +3528,11 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    const auto * pm = inp->get_posmask();
+    const bool pm_ok = pm && kq_b == nullptr;
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {
@@ -3413,7 +3564,8 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    llm_graph_result * res) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
 
@@ -3426,13 +3578,21 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
         inp->self_kq_mask_cnv = inp->self_kq_mask;
     }
 
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res);
+
+        if (pm) {
+            inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
     return inp;
 }
 
 llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
-    auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur, res);
 
     return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
 }
@@ -3468,11 +3628,15 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto & kq_mask = inp->get_kq_mask();
 
+    const auto * pm = inp->get_posmask();
+    const bool pm_ok = pm && kq_b == nullptr;
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3667,11 +3831,15 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto & kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
 
+    const auto * pm = is_swa ? inp->get_posmask_swa() : inp->get_posmask();
+    const bool pm_ok = pm && kq_b == nullptr && !use_kv_cur;
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3737,12 +3905,16 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto & kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
 
+    const auto * pm = is_swa ? inp->get_posmask_swa() : inp->get_posmask();
+    const bool pm_ok = pm && kq_b == nullptr;
+
     // MLA-style attention: the cached K is used as V
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
     cb(cur, "kqv_out", il);
 
     if (k_rot) {
@@ -3937,6 +4109,20 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     inp->self_k_rot_swa = mctx_cur->get_swa()->build_input_k_rot(ctx0);
     inp->self_v_rot_swa = mctx_cur->get_swa()->build_input_v_rot(ctx0);
 
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res);
+        if (pm) {
+            inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res);
+        if (pm) {
+            inp->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
 
@@ -3964,6 +4150,20 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
     inp->self_k_rot = mctx_cur->get_base()->build_input_k_rot(ctx0);
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->build_input_k_rot(ctx0);
+
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res);
+        if (pm) {
+            inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res);
+        if (pm) {
+            inp->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
 
     return (llm_graph_input_attn_k_iswa *) res->add_input(std::move(inp));
 }
@@ -4209,7 +4409,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4220,7 +4420,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4251,6 +4451,20 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
 
         inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
+    }
+
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_base(), res);
+        if (pm) {
+            inp_attn->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
+    }
+
+    {
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_swa(), res);
+        if (pm) {
+            inp_attn->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
+        }
     }
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
