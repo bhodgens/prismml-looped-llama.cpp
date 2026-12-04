@@ -17,6 +17,30 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// posmask (C6): sticky vision state for one cache instance. Text-mode mrope
+// ubatches (dims 0/1/2 all-equal) leave the cache posmask-eligible; the first
+// vision ubatch/cell degrades it for the rest of the instance lifetime, since
+// stored cell exts are never rewritten.
+struct llama_posmask_state {
+    bool vision_seen = false;
+
+    void observe(const llama_ubatch & ubatch) {
+        if (!ubatch.is_pos_text_only()) {
+            vision_seen = true;
+        }
+    }
+
+    // whole-cell restore path: a stored ext that disagrees with the logical
+    // position can only come from a vision span
+    void observe_ext(llama_pos pos, llama_pos x, llama_pos y) {
+        if (x != pos || y != pos) {
+            vision_seen = true;
+        }
+    }
+
+    bool allows_mrope() const { return !vision_seen; }
+};
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -262,6 +286,18 @@ public:
     // mirrored from v_cells at every cell mutation site
     bool get_supports_flash_attn_posmask() const;
 
+    // posmask (C6): decline reason for the log (nullptr = supported)
+    const char * posmask_decline_reason() const;
+
+    // posmask (C6): sticky degrade - true once a vision (non-text-only mrope)
+    // ubatch/cell has been seen; the flag lives for the cache instance
+    bool posmask_vision_seen() const { return posmask_state.vision_seen; }
+
+    // posmask (C6): cheap host-side gate - observe the ubatch dims once, then
+    // answer whether the 2D ext term in the dense mask can still fire. only
+    // consulted when the cache keeps ext cells (mrope / ple).
+    void posmask_observe(const llama_ubatch & ubatch) const { posmask_state.observe(ubatch); }
+
     // fill dst (host-backed I32 [n_kv] input) with the kpos of cells [0, n_kv)
     void set_input_kpos(ggml_tensor * dst) const;
 
@@ -354,6 +390,9 @@ private:
     // posmask (C4): per-stream logical positions mirroring v_cells (INT32_MAX = empty)
     // not part of state save/load - rebuilt from cells at every cell mutation site
     std::vector<std::vector<int32_t>> kpos;
+
+    // posmask (C6): sticky vision state, observed from const set_input paths
+    mutable llama_posmask_state posmask_state;
 
     void kpos_reset();    // all cells -> INT32_MAX
     void kpos_refresh();  // rebuild kpos from v_cells (v_cells is the source of truth)
@@ -501,6 +540,7 @@ public:
     const llama_kv_cache * get_kv() const { return kv; }
     const llama_model &    get_model() const { return kv->get_model(); }
     bool get_supports_flash_attn_posmask() const { return kv->get_supports_flash_attn_posmask(); }
+    const char * posmask_decline_reason() const { return kv->posmask_decline_reason(); }
     void set_input_kpos(ggml_tensor * dst) const { kv->set_input_kpos(dst); }
 
     void set_input_k_rot(ggml_tensor * dst) const;

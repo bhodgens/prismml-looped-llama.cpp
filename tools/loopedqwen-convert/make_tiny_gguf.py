@@ -56,7 +56,7 @@ def seeded(seed):
     return rng, w
 
 
-def build(flavor, out_path, seed):
+def build(flavor, out_path, seed, mrope=False):
     rng, w = seeded(seed)
     arch = "qwen35" if flavor == "stock" else "qwen35_looped"
     ww = GGUFWriter(str(out_path), arch=arch)
@@ -74,7 +74,15 @@ def build(flavor, out_path, seed):
     rec = [1 if (i + 1) % FULL_ATTN_INTERVAL != 0 else 0 for i in range(N_PHYS)]
     # this gguf-py rejects numpy arrays in add_array; plain lists work
     ww.add_array(f"{K}.attention.recurrent_layers", rec)
-    ww.add_array(f"{K}.rope.dimension_sections", [2, 2, 2, 2])
+    # posmask C6 fixture: sections[0]/[1] > 0 -> use_mrope() true. qwen35's
+    # rope_type is IMROPE -> n_pos_per_embd 4; text-only runs expand token
+    # positions to [p, p, p, 0], the dims-all-equal case the relax accepts.
+    # scaled from the ship [11, 11, 10, 0]: the rope kernel needs
+    # sum(sections) <= head dim (8 here), so same-shape smaller values.
+    if mrope:
+        ww.add_array(f"{K}.rope.dimension_sections", [3, 3, 2, 0])
+    else:
+        ww.add_array(f"{K}.rope.dimension_sections", [2, 2, 2, 2])
     ww.add_uint32(f"{K}.ssm.conv_kernel", SSM_D_CONV)
     ww.add_uint32(f"{K}.ssm.inner_size", SSM_D_STATE * SSM_DT_RANK)
     ww.add_uint32(f"{K}.ssm.state_size", SSM_D_STATE)
@@ -214,13 +222,15 @@ def main():
     ap.add_argument("--out", required=True, help="output GGUF path")
     ap.add_argument("--flavor", choices=["stock", "looped", "both"], default="both")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mrope", action="store_true",
+                    help="posmask C6 fixture: ship rope_sections [11, 11, 10, 0]")
     args = ap.parse_args()
 
     out = Path(args.out)
     if args.flavor in ("stock", "both"):
-        build("stock", out.with_name(out.stem + "-stock.gguf"), args.seed)
+        build("stock", out.with_name(out.stem + "-stock.gguf"), args.seed, args.mrope)
     if args.flavor in ("looped", "both"):
-        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed)
+        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed, args.mrope)
 
 
 if __name__ == "__main__":

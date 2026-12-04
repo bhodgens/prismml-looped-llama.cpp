@@ -1122,7 +1122,10 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     // a qpos row-offset view (step i attends as token at ubatch pos base+i, decision: MTP
     // draft steps use logical position pos0+i, identical to what the mask slices encoded)
     const auto * pm = inp_attn->get_posmask();
-    const bool   pm_chain = pm != nullptr && n_pos == 1;
+    // C6: pm is non-null only after the gate passed, i.e. the ubatch is 1D or text-only
+    // mrope; pm->get_qpos() is the flat [n_tokens] dim-0 (logical) row either way, so the
+    // row-offset views below are valid for n_pos >= 3 too (2 = unsupported hybrid, stay dense)
+    const bool pm_chain = pm != nullptr && (n_pos == 1 || n_pos >= 3);
 
     // each step's slices: positions, output row, KV indices and mask rows, sized as a decode of rows [0, r0 + nr)
     // would be (created here; added to the graph here with bit 1, else where the step first reads them)

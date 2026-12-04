@@ -34,6 +34,23 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    // posmask (C6): true when the M-RoPE dims carry a text-only layout - dims
+    // 0/1/2 all-equal per token (t=h=w advance together). 1D ubatches are always
+    // text-only. dim 3 is not checked (0 for tokens, unused by the mask rule).
+    // cheap: 2 compares per token, host-side, runs once per ubatch.
+    bool is_pos_text_only() const {
+        if (!is_pos_2d()) {
+            return true;
+        }
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (pos[i] != pos[i + n_tokens] || pos[i] != pos[i + n_tokens*2]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?

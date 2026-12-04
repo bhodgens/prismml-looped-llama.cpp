@@ -199,7 +199,8 @@ delegate_task list first).
 | dense-vs-posmask parity | case7 (CPU-compare dense tensor vs expected) | posmask-parity.sh | PENDING |
 | fully-masked row degenerate | case8 | - | PENDING |
 | capability | case9 | - | PENDING |
-| eligibility predicate | case10 (unit on llama-graph) | - | PENDING |
+| eligibility predicate | case10 (unit on llama-graph; C6: no model-level mrope row-decline) | - | PENDING |
+| mrope text-only guard + sticky degrade (C6) | test-llama-posmask-mrope (22 units) | parity.sh on ship mrope GGUF | PENDING |
 | MTP qpos offset | - | parity.sh looped+MTP | PENDING |
 | graph-reuse kpos refresh | - | parity.sh repeated requests same server | PENDING |
 | BI + posmask | - | gate plan item 3 | PENDING |

@@ -28,8 +28,9 @@
 
 // dedup helpers
 
-// posmask (plans/posmask C3): normative eligibility predicate (master.md). The
-// graph builders additionally require causal_attn and 1D ubatch positions.
+// posmask (plans/posmask C3, as amended by C6): normative eligibility
+// predicate (master.md). The graph builders additionally require causal_attn
+// and text-only positions (llama_ubatch::is_pos_text_only) per build.
 bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev) {
@@ -45,9 +46,9 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
         return false;
     }
 
-    if (model.hparams.use_mrope()) {
-        return false;
-    }
+    // posmask (C6): no model-level use_mrope() decline. mrope caches stay
+    // eligible while every ubatch is text-mode (dims 0/1/2 all-equal) - see
+    // posmask_ubatch_text_only + the sticky vision flag in llama_kv_cache.
 
     if (cparams.n_seq_max != 1) {
         return false;
@@ -61,6 +62,13 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
     return true;
 }
 
+// posmask (C6): the model-level use_mrope() decline is relaxed - an mrope
+// ubatch qualifies while text-only (llama_ubatch::is_pos_text_only); a vision
+// ubatch latches the cache's sticky degrade, here and in apply_ubatch.
+bool posmask_ubatch_text_only(const llama_ubatch & ubatch) {
+    return ubatch.is_pos_text_only();
+}
+
 void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -70,8 +78,10 @@ void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
     }
 
     if (self_qpos && self_qpos->buffer) {
-        GGML_ASSERT(ubatch->pos && "posmask requires 1D ubatch positions");
-        GGML_ASSERT(!ubatch->is_pos_2d());
+        GGML_ASSERT(ubatch->pos && "posmask requires ubatch positions");
+        // C6: 1D, or text-mode mrope where dim 0 == dim 1 == dim 2 so the
+        // section-major row [0, n_tokens) of dim 0 IS the logical position row
+        GGML_ASSERT(!ubatch->is_pos_2d() || posmask_ubatch_text_only(*ubatch));
         GGML_ASSERT(self_qpos->ne[0] == n_tokens);
         GGML_ASSERT(ggml_backend_buffer_is_host(self_qpos->buffer));
 
@@ -88,29 +98,49 @@ bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
 
     res &= self_kpos && self_kpos->ne[0] == mctx->get_n_kv();
     res &= self_qpos && self_qpos->ne[0] == params.ubatch.n_tokens;
-    res &= !params.ubatch.is_pos_2d();
+    res &= !params.ubatch.is_pos_2d() || posmask_ubatch_text_only(params.ubatch);
 
     return res;
 }
 
 // posmask: build the kpos/qpos input pair for one cache, or nullptr when the
-// graph must stay on the dense mask (C2/C3/C4 gates + causal + 1D positions)
+// graph must stay on the dense mask (C2/C3/C4/C6 gates + causal + pos shape)
 static std::unique_ptr<llm_graph_input_posmask> build_attn_inp_posmask_impl(
            ggml_context * ctx,
      const llama_ubatch & ubatch,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx,
     llm_graph_result * res) {
-    const bool gate_ok = mctx->get_supports_flash_attn_posmask()
-        && cparams.causal_attn
-        && !cparams.training // training bypasses the cache view; shapes would mismatch kpos anyway
-        && !ubatch.is_pos_2d()
-        && llama_graph_posmask_eligible(cparams, mctx->get_kv()->get_model(), mctx->get_kv()->get_dev());
+    // C6: 1D positions as before; n_pos>=3 (mrope) only while text-only. one
+    // host-side scan per build; a vision ubatch latches the cache's sticky
+    // degrade before the gate is evaluated, so this build already declines
+    if (ubatch.is_pos_2d()) {
+        mctx->get_kv()->posmask_observe(ubatch);
+    }
+
+    const bool pos_ok = !ubatch.is_pos_2d() || posmask_ubatch_text_only(ubatch);
+
+    const char * reason = nullptr;
+
+    if (!mctx->get_supports_flash_attn_posmask()) {
+        reason = mctx->posmask_decline_reason();
+    } else if (!cparams.causal_attn) {
+        reason = "acausal";
+    } else if (cparams.training) { // training bypasses the cache view; shapes would mismatch kpos anyway
+        reason = "training";
+    } else if (!pos_ok) {
+        reason = "vision";
+    } else if (!llama_graph_posmask_eligible(cparams, mctx->get_kv()->get_model(), mctx->get_kv()->get_dev())) {
+        reason = "predicate";
+    }
+
+    const bool gate_ok = reason == nullptr;
 
     // one line per graph build, not per forward
     if (res && !res->posmask_logged) {
         res->posmask_logged = true;
-        LLAMA_LOG_DEBUG("%s: posmask %s\n", __func__, gate_ok ? "on" : "off");
+        LLAMA_LOG_DEBUG("%s: posmask %s%s%s\n", __func__, gate_ok ? "on" : "off",
+                gate_ok ? "" : ": ", gate_ok ? "" : (reason ? reason : "?"));
     }
 
     if (!gate_ok) {

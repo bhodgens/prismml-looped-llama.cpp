@@ -1186,6 +1186,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
+    // posmask (C6): observe once per stored ubatch - a vision span latches the
+    // sticky degrade before any later graph build consults the gate
+    posmask_state.observe(ubatch);
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
@@ -1291,49 +1295,67 @@ ggml_backend_dev_t llama_kv_cache::get_dev() const {
     return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layers[0].k->buffer));
 }
 
-bool llama_kv_cache::get_supports_flash_attn_posmask() const {
+const char * llama_kv_cache::posmask_decline_reason() const {
     // mirrored caches do not own their cell bookkeeping (TAG_KV_CACHE_SHARE_CELLS)
     if (other) {
-        return false;
+        return "mirror";
     }
 
     // kpos mirrors a single stream; multi-stream masking lives in the mask's stream dim
     if (n_stream != 1) {
-        return false;
+        return "stream";
     }
 
-    // logical positions must be 1D (mrope / PLE keep cell ext state the rule cannot see)
+    // logical positions must be visible to the 1D rule (C6): mrope keeps cell exts,
+    // but while every stored ext is text-mode (x == y == pos) the dense-mask 2D term
+    // cannot fire, so the kpos rule reproduces the dense mask exactly. the first
+    // vision span latches posmask_state and degrades the cache for good. PLE keeps
+    // token-id exts the rule cannot see - those caches stay dense.
     if (has_cell_ext()) {
-        return false;
+        const bool mrope_only_ext = hparams.n_pos_per_embd() > 1 && hparams.ple_n_heads == 0;
+        if (!mrope_only_ext) {
+            return "ext";
+        }
+        if (posmask_state.vision_seen) {
+            return "vision";
+        }
     }
 
     // alibi writes float biases into the mask, not a binary visibility
     if (hparams.use_alibi) {
-        return false;
+        return "alibi";
     }
 
     // indexer / DSV4 top-k overlays read the dense mask tensor - keep those caches dense
     if (hparams.indexer_head_size > 0 || hparams.indexer_top_k > 0) {
-        return false;
+        return "indexer";
     }
 
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
         if (hparams.dsv4_compress_ratios[il] > 0) {
-            return false;
+            return "indexer";
         }
     }
 
     // only standard SWA is a constant n_window; chunked/symmetric are not window-derivable
     if (swa_type != LLAMA_SWA_TYPE_NONE && (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa == 0)) {
-        return false;
+        return "swa";
     }
 
     const ggml_backend_dev_t dev = get_dev();
     if (!dev) {
-        return false;
+        return "nodev";
     }
 
-    return ggml_backend_dev_supports_flash_attn_posmask(dev);
+    if (!ggml_backend_dev_supports_flash_attn_posmask(dev)) {
+        return "dev";
+    }
+
+    return nullptr;
+}
+
+bool llama_kv_cache::get_supports_flash_attn_posmask() const {
+    return posmask_decline_reason() == nullptr;
 }
 
 void llama_kv_cache::set_input_kpos(ggml_tensor * dst) const {
@@ -2877,6 +2899,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
                 cells.ext_set(i, ext);
+
+                // posmask (C6): bypasses apply_ubatch - latch the sticky degrade
+                // if any restored cell carries a vision (non-text-mode) ext.
+                // n_pos 2 caches never store x/y from dims, skip the check there
+                if (hparams.n_pos_per_embd() >= 3) {
+                    posmask_state.observe_ext(pos, ext.x, ext.y);
+                }
             }
 
             for (uint32_t j = 0; j < n_seq_id; ++j) {

@@ -414,15 +414,20 @@ public:
     const llama_kv_cache_context * mctx;
 };
 
-// C3: graph builders additionally require causal_attn and 1D ubatch positions
+// C3: graph builders additionally require causal_attn; C6: 1D positions, or
+// text-only mrope (dims all-equal) positions
 inline bool llm_graph_posmask_usable(
         const llm_graph_input_posmask * inp, bool causal_attn, const llama_ubatch & ubatch) {
-    return inp != nullptr && causal_attn && !ubatch.is_pos_2d();
+    return inp != nullptr && causal_attn && (!ubatch.is_pos_2d() || ubatch.is_pos_text_only());
 }
 
+// posmask (C6): free-function view of llama_ubatch::is_pos_text_only, for the
+// eligibility test TU and future callers. defined in llama-graph.cpp.
+bool posmask_ubatch_text_only(const llama_ubatch & ubatch);
+
 // posmask (plans/posmask C3): eligibility predicate, exported for tests (leaf 00T).
-// normative form in plans/posmask/master.md; the graph builders additionally
-// require causal_attn and 1D positions from the ubatch before using it.
+// normative form in plans/posmask/master.md as amended by C6 (no model-level
+// use_mrope() decline; the ubatch dims check lives in the graph builders).
 #define LLAMA_GRAPH_POSMASK_ELIGIBLE_DECLARED 1
 bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,

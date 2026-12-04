@@ -1,10 +1,11 @@
-// llama_graph_posmask_eligibility table test (leaf 00T, plan C3).
+// llama_graph_posmask_eligibility table test (leaf 00T, plan C3; C6 amendment).
 //
-// C3 normative predicate:
+// C3 normative predicate (as amended by C6 - model-level use_mrope() decline
+// REMOVED; mrope is gated per-ubatch on text-only dims in the graph builders,
+// see tests/test-llama-posmask-mrope.cpp):
 //   eligible = cparams.flash_attn
 //           && dev supports posmask
 //           && !alibi_on_tokens
-//           && !model.hparams.use_mrope
 //           && cparams.n_seq_max == 1
 //           && !getenv("LLAMA_ATTN_POS_MASK_DISABLE")
 //
@@ -102,7 +103,7 @@ int main(void) {
         {"2 flash_attn off",           false, true,  false, false, 1, false, false},
         {"3 dev unsupported",          true,  false, false, false, 1, false, false},
         {"4 alibi on tokens",          true,  true,  true,  false, 1, false, false},
-        {"5 mrope model",              true,  true,  false, true,  1, false, false},
+        {"5 mrope model (C6 relax)",   true,  true,  false, true,  1, false, true }, // C6: no model-level decline
         {"6 n_seq_max > 1",            true,  true,  false, false, 4, false, false},
         {"7 env disable set",          true,  true,  false, false, 1, true,  false},
         {"8 swa model still eligible", true,  true,  false, false, 1, false, true },
