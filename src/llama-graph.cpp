@@ -127,6 +127,8 @@ static std::unique_ptr<llm_graph_input_posmask> build_attn_inp_posmask_impl(
 
     auto inp = std::make_unique<llm_graph_input_posmask>(cparams, mctx, n_window);
 
+    inp->dev = mctx->get_kv()->get_dev();
+
     const int64_t n_kv = mctx->get_n_kv();
 
     inp->self_kpos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
@@ -3169,6 +3171,22 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+// posmask C3b (leaf 04): op-level probe at build. Device C2 can be true while the
+// CUDA kernel dispatch gate declines a specific node shape (head sizes needing the
+// mask-coupled routes, quantized K/V). A declined posmask node fails offload and
+// CPU executes it with mask==NULL, i.e. UNMASKED -> silent wrong answer. So build
+// the node with the maskless form first, ask the target device about this exact
+// node, and rebuild dense only if the device declines.
+static bool llm_graph_flash_attn_posmask_supported(
+        ggml_backend_dev_t dev,
+        ggml_tensor * a) {
+    if (!dev) {
+        return false;
+    }
+
+    return ggml_backend_dev_supports_op(dev, a);
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3182,7 +3200,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * kpos,        // posmask: I32 [n_kv] or nullptr
          ggml_tensor * qpos,        // posmask: I32 [n_tps] or nullptr
-             int32_t   n_window) const {
+             int32_t   n_window,
+     ggml_backend_dev_t pm_dev) const { // posmask C3b: cache device for the op probe
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3228,13 +3247,23 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         if (use_posmask) {
             ggml_flash_attn_ext_set_posmask(cur, kpos, qpos, n_window);
-            ggml_set_name(cur, "attn_mha_posmask");
         }
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        if (use_posmask) {
+            // C3b: probe this exact final node on the cache device; the CUDA dispatch
+            // gate may decline shapes the device-level C2 cannot see. Declined -> dense.
+            if (kq_mask && llm_graph_flash_attn_posmask_supported(pm_dev, cur)) {
+                ggml_set_name(cur, "attn_mha_posmask");
+            } else {
+                ggml_flash_attn_ext_set_posmask(cur, nullptr, nullptr, 0);
+                cur->src[3] = kq_mask;
+            }
+        }
 
         if (v_mla) {
 #if 0
@@ -3532,7 +3561,8 @@ ggml_tensor * llm_graph_context::build_attn(
     const bool pm_ok = pm && kq_b == nullptr;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
-            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0,
+            pm ? pm->dev : nullptr);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {
@@ -3636,7 +3666,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
-            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0,
+            pm ? pm->dev : nullptr);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3839,7 +3870,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
-            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0,
+            pm ? pm->dev : nullptr);
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -3914,7 +3946,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il,
-            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0);
+            pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0,
+            pm ? pm->dev : nullptr);
     cb(cur, "kqv_out", il);
 
     if (k_rot) {

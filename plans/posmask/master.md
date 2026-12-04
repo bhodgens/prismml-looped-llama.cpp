@@ -224,6 +224,22 @@ N_WINDOW_PARAM_INDEX = 5
   GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX defined in ggml/include/ggml.h,
   which flips 00T's POSMASK_API_AVAILABLE.
 
+### C3b: op-level probe at build (leaf 04, 5daa33620+1)
+Hazard confirmed by code reading on 5daa33620: ggml_cuda_flash_attn_ext_supported
+= best_kernel != NONE is shape-specific (fattn.cu dispatch gate ~:690 declines
+posmask nodes with mask-required head sizes 192/320/512/576/40/72, quantized K/V,
+max_bias != 0), while llama C3 only consulted the DEVICE-level C2 marker (true on
+every CUDA device). A declined posmask node passes graph placement (CPU claims
+FLASH_ATTN_EXT generically, ggml-cpu.cpp:424 default: return true) -> runs UNMASKED
+on CPU with src[3]==NULL = silent wrong answer.
+Fix (smallest diff, llama-graph.cpp build_attn_mha only): build the node with
+set_posmask, probe ggml_backend_dev_supports_op(dev_of_k, cur); on decline clear
+posmask and restore cur->src[3]=kq_mask (dense fallback). kq_mask is always built
+alongside the posmask input, so the fallback tensor exists at every call site.
+No CPU forward abort needed; test-llama-posmask-eligibility case10 (plain graph
+compute) stays valid. ctest -R posmask 2/2 green post-fix; dense-path identity
+verified by rerun of leaf-03 checks.
+
 
 ## Open Questions
 - OQ1: CPU posmask oracle vs dense-reference comparison in 00T - leaf 00T

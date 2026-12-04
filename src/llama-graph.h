@@ -408,6 +408,8 @@ public:
 
     int32_t n_window; // INT32_MAX = unbounded (full layers); n_swa for SWA caches (C3)
 
+    ggml_backend_dev_t dev = nullptr; // posmask C3b: cache device for the op-level probe
+
     const llama_cparams cparams;
     const llama_kv_cache_context * mctx;
 };
@@ -1453,7 +1455,8 @@ struct llm_graph_context {
                     int   il,
             ggml_tensor * kpos = nullptr,  // posmask: I32 [n_kv] (nullptr = dense mask path)
             ggml_tensor * qpos = nullptr,  // posmask: I32 [n_tps]
-                int32_t   n_window = 0) const;
+                int32_t   n_window = 0,
+            ggml_backend_dev_t pm_dev = nullptr) const; // posmask C3b: cache device for the op probe
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
