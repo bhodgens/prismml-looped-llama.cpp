@@ -8446,6 +8446,18 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+// posmask capability (plans/posmask C2). CUDA: true once the vec family derives visibility (02a);
+// the dispatch gate declines any node the posmask kernels cannot carry, so no unsupported derivation runs.
+// HIP keeps false until leaf 02b lands mma/tile coverage (fattn sources are shared).
+static bool ggml_backend_cuda_device_supports_flash_attn_posmask(ggml_backend_dev_t dev) {
+    GGML_UNUSED(dev);
+#ifdef GGML_USE_HIP
+    return false;
+#else
+    return true;
+#endif // GGML_USE_HIP
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -8462,6 +8474,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_new               = */ ggml_backend_cuda_device_event_new,
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
+    /* .supports_flash_attn_posmask = */ ggml_backend_cuda_device_supports_flash_attn_posmask,
 };
 
 // backend reg

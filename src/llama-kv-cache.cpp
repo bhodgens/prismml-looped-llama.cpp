@@ -147,6 +147,12 @@ llama_kv_cache::llama_kv_cache(
         v_cells[s].resize(kv_size);
     }
 
+    // posmask (C4): mirror of v_cells logical positions, INT32_MAX = empty cell
+    kpos.resize(n_stream);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        kpos[s].assign(kv_size, INT32_MAX);
+    }
+
     // by default, all sequence ids are mapped to the 0th stream
     seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
 
@@ -424,6 +430,8 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    kpos_reset();
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -498,6 +506,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    kpos_refresh();
+
     return true;
 }
 
@@ -540,6 +550,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 cells.seq_add(i, seq_id_dst);
             }
         }
+
+        kpos_refresh();
 
         return;
     }
@@ -588,6 +600,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     v_heads[s1] = v_heads[s0];
 
+    kpos_refresh();
+
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
     //}
@@ -618,6 +632,8 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+
+    kpos_refresh();
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -668,6 +684,8 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    kpos_refresh();
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -707,6 +725,8 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+
+    kpos_refresh();
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -857,6 +877,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             head = it->v_heads_old[s];
         }
     }
+
+    // posmask (C4): the restore above reverted cells; resync the mirror
+    kpos_refresh();
 
     if (!success) {
         return {};
@@ -1236,6 +1259,99 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         auto & head = v_heads[sinfo.strm[s]];
 
         head = sinfo.idxs[s].back() + 1;
+    }
+
+    // posmask (C4): cells set above + seq_rm purge -> refresh the position mirror
+    kpos_refresh();
+}
+
+void llama_kv_cache::kpos_reset() {
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        std::fill(kpos[s].begin(), kpos[s].end(), INT32_MAX);
+    }
+}
+
+// rebuild kpos from the authoritative cell positions (v_cells is the single source of truth)
+void llama_kv_cache::kpos_refresh() {
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            kpos[s][i] = cells.is_empty(i) ? INT32_MAX : (int32_t) cells.pos_get(i);
+        }
+    }
+}
+
+// posmask (C4): the cache device, from the K/V buffer type
+ggml_backend_dev_t llama_kv_cache::get_dev() const {
+    if (layers.empty() || !layers[0].k || !layers[0].k->buffer) {
+        return nullptr;
+    }
+
+    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layers[0].k->buffer));
+}
+
+bool llama_kv_cache::get_supports_flash_attn_posmask() const {
+    // mirrored caches do not own their cell bookkeeping (TAG_KV_CACHE_SHARE_CELLS)
+    if (other) {
+        return false;
+    }
+
+    // kpos mirrors a single stream; multi-stream masking lives in the mask's stream dim
+    if (n_stream != 1) {
+        return false;
+    }
+
+    // logical positions must be 1D (mrope / PLE keep cell ext state the rule cannot see)
+    if (has_cell_ext()) {
+        return false;
+    }
+
+    // alibi writes float biases into the mask, not a binary visibility
+    if (hparams.use_alibi) {
+        return false;
+    }
+
+    // indexer / DSV4 top-k overlays read the dense mask tensor - keep those caches dense
+    if (hparams.indexer_head_size > 0 || hparams.indexer_top_k > 0) {
+        return false;
+    }
+
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (hparams.dsv4_compress_ratios[il] > 0) {
+            return false;
+        }
+    }
+
+    // only standard SWA is a constant n_window; chunked/symmetric are not window-derivable
+    if (swa_type != LLAMA_SWA_TYPE_NONE && (swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa == 0)) {
+        return false;
+    }
+
+    const ggml_backend_dev_t dev = get_dev();
+    if (!dev) {
+        return false;
+    }
+
+    return ggml_backend_dev_supports_flash_attn_posmask(dev);
+}
+
+void llama_kv_cache::set_input_kpos(ggml_tensor * dst) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(n_stream == 1);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT((uint64_t) dst->ne[0] <= kpos[0].size());
+
+    // fill from the cells on every call: v_cells is the source of truth, and kpos is
+    // re-uploaded each set_input so a reused graph never sees positions frozen at fill
+    // time (C4 epoch hazard). the owned kpos buffer is kept fresh by the mutation-site
+    // hooks and re-synced here to the full cache size.
+    int32_t * data = (int32_t *) dst->data;
+    const auto & cells = v_cells[0];
+
+    for (int64_t j = 0; j < dst->ne[0]; ++j) {
+        data[j] = cells.is_empty(j) ? INT32_MAX : (int32_t) cells.pos_get(j);
     }
 }
 
@@ -2787,6 +2903,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         head = 0;
+
+        // posmask (C4): direct pos_set bypasses apply_ubatch - resync the mirror
+        kpos_refresh();
     }
 
     return true;

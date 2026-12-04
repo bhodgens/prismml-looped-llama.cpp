@@ -3,6 +3,8 @@
 !snapshots/
 !fusion/
 !llama-context/
+!posmask-stubs/
+!posmask-stubs/*.*
 *.o
 ggml-common.h
 **/*.swp

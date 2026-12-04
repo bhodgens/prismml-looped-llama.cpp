@@ -258,6 +258,20 @@ public:
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // posmask (plans/posmask C4): per-cell logical positions, INT32_MAX = empty/invisible
+    // mirrored from v_cells at every cell mutation site
+    bool get_supports_flash_attn_posmask() const;
+
+    // fill dst (host-backed I32 [n_kv] input) with the kpos of cells [0, n_kv)
+    void set_input_kpos(ggml_tensor * dst) const;
+
+    ggml_backend_dev_t get_dev() const;
+
+    const llama_model & get_model() const { return model; }
+
+    uint32_t get_n_swa() const { return n_swa; }
+    llama_swa_type get_swa_type() const { return swa_type; }
+
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
 
@@ -336,6 +350,13 @@ private:
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // posmask (C4): per-stream logical positions mirroring v_cells (INT32_MAX = empty)
+    // not part of state save/load - rebuilt from cells at every cell mutation site
+    std::vector<std::vector<int32_t>> kpos;
+
+    void kpos_reset();    // all cells -> INT32_MAX
+    void kpos_refresh();  // rebuild kpos from v_cells (v_cells is the source of truth)
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
@@ -475,6 +496,12 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // posmask (C4): the underlying cache (device, capability, kpos upload)
+    const llama_kv_cache * get_kv() const { return kv; }
+    const llama_model &    get_model() const { return kv->get_model(); }
+    bool get_supports_flash_attn_posmask() const { return kv->get_supports_flash_attn_posmask(); }
+    void set_input_kpos(ggml_tensor * dst) const { kv->set_input_kpos(dst); }
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;

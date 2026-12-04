@@ -790,6 +790,16 @@ bool ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_te
     return false;
 }
 
+bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t device) {
+    GGML_ASSERT(device);
+    // default false: a device must opt in via the reg iface (CUDA/HIP, 02a/02b)
+    if (device->iface.supports_flash_attn_posmask != NULL) {
+        return device->iface.supports_flash_attn_posmask(device);
+    }
+
+    return false;
+}
+
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {

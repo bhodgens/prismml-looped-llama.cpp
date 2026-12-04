@@ -195,6 +195,10 @@ extern "C" {
     GGML_API bool                          ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
     GGML_API bool                          ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
 
+    // posmask capability (plans/posmask C2): false unless the device kernel
+    // path actually derives visibility from src[6]/src[7] (CUDA/HIP, 02a/02b).
+    GGML_API bool                          ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t device);
+
     //
     // Backend (reg)
     //

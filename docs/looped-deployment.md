@@ -439,3 +439,38 @@ pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing 
 - **R9700 window policy:** section 3's "maintenance window required" should become a
   standing scheduling rule (or be retired if Strata moves); first real R9700 native bench
   replaces the Strix proxy numbers.
+
+---
+
+## 6. posmask: position-derived attention mask (WS52, plan/posmask)
+
+posmask replaces the materialized kq_mask tensor on the flash-attention path with an
+in-kernel visibility predicate derived from KV/query positions (kpos/qpos int32 buffers,
+4 B/cell instead of ~16 KiB/token of mask fill + H2D). It is a representation change, not
+a math change: greedy token streams MUST be identical to the dense-mask path.
+
+Activation (all must hold, per graph build; log line `posmask on/off` at `-v`/debug):
+
+- `--flash-attn on` (the FA path only; `-fa off` is untouched dense math)
+- backend capability C2: CUDA true, HIP gated behind the leaf-04 runtime parity marker,
+  CPU/Metal/Vulkan false
+- causal attention, single sequence (`n_seq_max == 1`), no alibi, no mrope, standard or
+  no SWA (SWA layers get n_window = n_swa; full layers unbounded)
+- op-level probe C3b: a node shape the CUDA kernel dispatch declines (head sizes with
+  mask-coupled routes, quantized K/V) silently falls back to the dense mask per node
+- kill-switch env: `LLAMA_ATTN_POS_MASK_DISABLE=1` forces the dense path. The check is
+  getenv-presence based: setting it to `0` STILL disables. unset = enabled.
+
+Window semantics (contract C1): `visible(q,k) = kpos[k] != INT32_MAX && 0 <= qpos[q]-kpos[k] < n_window`.
+
+Default state after WS52 gates: CUDA builds run posmask ON by default whenever the
+gates below were green for the config; declined shapes and any host can force the dense
+path with the env var. HIP keeps the device capability marker false until the borg
+runtime parity cells (leaf 04 gate 5) pass on the merged tree.
+
+Gate status snapshot (2026-12-04, worktree plan/posmask 5daa33620 + leaf-04 fixes):
+unit 2/2 green, test-backend-ops FLASH_ATTN_EXT green (CPU+Metal), tiny-GGUF E2E parity
+green, dense-path unchanged. V100 real-model parity, WS47 combo, HIP runtime, and paired
+perf cells were NOT run this session (remote sync to socrates/borg was not approved) -
+run `scripts/posmask-parity-gpu.sh` on the host before trusting the CUDA/HIP rows of the
+Test Gate table.
