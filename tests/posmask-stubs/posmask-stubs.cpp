@@ -20,16 +20,21 @@
 
 #include <cstdio>
 
-#ifndef POSMASK_API_AVAILABLE
-
+// note helper stays available after leaf 01 flips the guard: the C3 stub
+// (llama-side, leaf 03) is compiled unconditionally.
 static bool posmask_stub_warned = false;
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static void posmask_stub_note(void) {
     if (!posmask_stub_warned) {
         fprintf(stderr, "posmask-stubs: RED stub active, posmask API not implemented yet (leaf 00T gate)\n");
         posmask_stub_warned = true;
     }
 }
+
+#ifndef POSMASK_API_AVAILABLE
 
 extern "C" {
 
@@ -62,8 +67,11 @@ bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t dev) {
 
 }
 
+#endif // !POSMASK_API_AVAILABLE
+
 // C3 - red: ignores all inputs and reports ineligible, so every positive
 // eligibility row fails today while negative rows remain assertable.
+// Leaf 01 does not satisfy C3 (llama-side, leaf 03): compiled unconditionally.
 bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev) {
@@ -72,4 +80,3 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
     return false;
 }
 
-#endif // !POSMASK_API_AVAILABLE

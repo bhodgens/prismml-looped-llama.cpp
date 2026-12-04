@@ -2541,6 +2541,25 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // posmask (plans/posmask C1b): FLASH_ATTN_EXT op_params slot for n_window.
+    // existing FA ext params: 0 scale, 1 max_bias, 2 logit_softcap, 3 prec,
+    // 4 n_kv_max. slot 5 is unused by every backend in this fork.
+#define GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX 5
+
+    // Position-derived attention mask (posmask, master.md C1).
+    // a = FLASH_ATTN_EXT node. mask (src[3]) must be NULL when kpos is set.
+    // kpos = src[6]: I32 [n_kv], INT32_MAX = invisible cell.
+    // qpos = src[7]: I32 [n_batch] query rows.
+    // n_window stored at op_params index above; INT32_MAX = unbounded.
+    // visible(q,k) = kpos[k] != INT32_MAX &&
+    //                (int64_t)qpos[q] - (int64_t)kpos[k] >= 0 &&
+    //                (int64_t)qpos[q] - (int64_t)kpos[k] < (int64_t)n_window
+    GGML_API void ggml_flash_attn_ext_set_posmask(
+            struct ggml_tensor * a, struct ggml_tensor * kpos,
+            struct ggml_tensor * qpos, int32_t n_window);
+    GGML_API bool ggml_flash_attn_ext_get_posmask(const struct ggml_tensor * a,
+            struct ggml_tensor ** kpos, struct ggml_tensor ** qpos, int32_t * n_window);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

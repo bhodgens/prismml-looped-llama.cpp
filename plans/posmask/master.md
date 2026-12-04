@@ -203,6 +203,21 @@ delegate_task list first).
 
 ## Contract Amendments
 (record C1b here after leaf 01)
+N_WINDOW_PARAM_INDEX = 5
+- Justification (leaf 01 audit, fork base b12295): FLASH_ATTN_EXT op_params in
+  use are 0=scale, 1=max_bias, 2=logit_softcap (ggml.c:5617 ggml_set_op_params
+  float[3]; read by ggml-cuda/fattn.cu:139-140, fattn-common.cuh:1331-1333,
+  fattn-mma-f16.cuh:2184, fattn-vec.cuh:552, fattn-tile.cuh:1244/1327,
+  ggml-metal/ggml-metal-ops.cpp:4262-4264, ggml-vulkan.cpp:8395,
+  ggml-webgpu.cpp:1991-1993, ggml-zdnn/fattn.cpp), 3=prec
+  (ggml.c:5641/5650, ggml-prec ggml_prec_set_acc/get_acc ggml.c:3352/3396,
+  ggml-cuda/mmq.cu:134), 4=n_kv_max (ggml.c:5657, ggml-cuda/fattn.cu:142,
+  fattn-common.cuh:1201, ggml-sycl/fattn-sparse.cpp:127,
+  ggml-zdnn/fattn.cpp:24). Index 5 is free in every backend's FA ext reader
+  list; GGML_MAX_OP_PARAMS/sizeof(int32_t) = 16 slots. Macro
+  GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX defined in ggml/include/ggml.h,
+  which flips 00T's POSMASK_API_AVAILABLE.
+
 
 ## Open Questions
 - OQ1: CPU posmask oracle vs dense-reference comparison in 00T - leaf 00T

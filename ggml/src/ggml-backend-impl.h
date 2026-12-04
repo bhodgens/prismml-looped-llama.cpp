@@ -216,6 +216,11 @@ extern "C" {
         ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
         void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
         void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
+
+        // (optional) flash-attn posmask capability (plans/posmask C2).
+        // NULL/absent = false. Only CUDA/HIP set it true, and only after the
+        // kernels derive visibility (02a/02b); CPU/Metal must stay false.
+        bool (*supports_flash_attn_posmask)(ggml_backend_dev_t dev);
     };
 
     struct ggml_backend_device {

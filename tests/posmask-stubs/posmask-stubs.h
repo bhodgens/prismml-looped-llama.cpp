@@ -30,7 +30,6 @@ extern "C" {
 #endif
 
 // ---- C1: ggml posmask API (byte-match master.md C1) ----
-// a = FLASH_ATTN_EXT node. mask may be NULL only if kpos/qpos set.
 GGML_API void ggml_flash_attn_ext_set_posmask(
     struct ggml_tensor * a, struct ggml_tensor * kpos,
     struct ggml_tensor * qpos, int32_t n_window);
@@ -47,8 +46,12 @@ GGML_API bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t de
 }
 #endif
 
+#endif // !POSMASK_API_AVAILABLE
+
 // ---- C3: llama eligibility predicate (byte-match master.md C3) ----
 // C3 uses C++ references, declared outside extern "C".
+// Leaf 01 (C1/C2 in real ggml headers) does NOT satisfy C3: this block stays
+// stubbed until leaf 03 lands it in src/llama-graph.h.
 // src/llama-graph.h:
 // = cparams.flash_attn && dev supports && !alibi_on_tokens &&
 //   !model->hparams.use_mrope && cparams.n_seq_max == 1 &&
@@ -59,4 +62,3 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev);
 
-#endif // !POSMASK_API_AVAILABLE
