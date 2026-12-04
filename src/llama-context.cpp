@@ -1208,6 +1208,18 @@ static bool llama_mtp_prefill_lean() {
     return v;
 }
 
+// LLAMA_MTP_PREFILL_SKIP=2 reuses the prefill-lean stash machinery in common/speculative.cpp, so the previous
+// decode nextn rows must be held here too - enable the same double buffer without the LEAN env being set.
+static bool llama_mtp_nextn_dbuf() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_MTP_PREFILL_LEAN");
+        if (e && atoi(e) != 0) return true;
+        const char * s = getenv("LLAMA_MTP_PREFILL_SKIP");
+        return s && atoi(s) >= 2;
+    }();
+    return v;
+}
+
 const float * llama_context::get_embeddings_nextn_gen_data(int64_t gen) {
     if (gen == nextn_gen) {
         synchronize();
@@ -2398,7 +2410,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // LLAMA_MTP_PREFILL_LEAN: odd decodes write the unmasked nextn rows into a second buffer, so a reader can still
     // take the previous decode's rows while this one runs (the MTP head's prompt catch-up, one batch behind)
-    const bool nextn_dbuf = llama_mtp_prefill_lean() && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+    const bool nextn_dbuf = llama_mtp_nextn_dbuf() && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
                             embd_nextn.data != nullptr && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;
     if (nextn_dbuf) {
         float * main_rows = embd_nextn.data;

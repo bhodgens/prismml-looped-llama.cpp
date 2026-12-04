@@ -2519,6 +2519,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         static const bool v = [] { const char * e = getenv("LLAMA_MTP_PREFILL_LEAN"); return e && atoi(e) != 0; }();
         return v;
     }
+
+    // LLAMA_MTP_PREFILL_SKIP=1 (default off): during prompt processing the MTP head does not re-eat the prompt.
+    // Only the last row of each prompt ubatch enters ctx_dft (and pending_h is seeded from the target's final
+    // nextn row), so the head's output at the other prompt positions - which is never sampled before the first
+    // decode step - costs no compute. Greedy target output is unchanged by construction (the verify path is
+    // untouched; drafts only affect which tokens are proposed). Draft acceptance can degrade while ctx_dft's
+    // prompt KV stays sparse - same trade as llama.cpp issue #27306's skip arms and vLLM PR #69275's
+    // last-token-only draft prefill. Takes precedence over LLAMA_MTP_PREFILL_LEAN for prompt batches.
+    // =2 (tail-ubatch): instead, all prompt ubatches except the final one are dropped entirely and the
+    // final prompt ubatch is decoded in full at the first output batch (LLAMA_MTP_PREFILL_LEAN hold
+    // machinery with superseded stashes discarded, not decoded). Kept draft KV is contiguous.
+    static int prefill_skip() {
+        static const int v = [] { const char * e = getenv("LLAMA_MTP_PREFILL_SKIP"); return e ? atoi(e) : 0; }();
+        return v;
+    }
     std::vector<deferred_rows> deferred;
 
     // ARC-LAB: chained drafts (LLAMA_MTP_CHAIN; independent implementation of the technique described by llamADALL).
@@ -2852,11 +2867,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
             const bool continues = d.n_valid > 0 && batch_in.tokens[k0].pos[0] == d.pos[d.n_valid - 1] + 1;
-            if (continues) {
+            bool any_output_in = false;
+            for (int32_t k = 0; k < batch_in.size(); ++k) {
+                any_output_in = any_output_in || batch_in.tokens[k].output;
+            }
+            const bool supersede_drop = continues && prefill_skip() == 2 && !any_output_in;
+            if (continues && !supersede_drop) {
                 if (!flush_deferred(seq_id) && !d.catchup_failed) {
                     return false;
                 }
             } else {
+                if (supersede_drop) {
+                    const float * lean_rows = llama_get_embeddings_nextn_gen_data(params.ctx_tgt, d.lean_gen);
+                    if (lean_rows != nullptr) {
+                        std::memcpy(pending_h[seq_id].data(),
+                                lean_rows + (size_t) (d.n_valid - 1) * n_embd,
+                                (size_t) n_embd * sizeof(float));
+                    }
+                }
                 d.pending = false;
                 d.lean    = false;
             }
@@ -2934,8 +2962,65 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // LLAMA_MTP_PREFILL_SKIP: prompt batches (all token ids, no outputs, one sequence, longer than a
+        // verify batch) feed the head only their last row. Mid-prompt the last row of ubatch j is the only
+        // position that could ever pair with a sampled token (ubatch j+1's first token arrives in the next
+        // process() call, and its head input row h_{p-1} is re-seeded from the fresh target rows there - so
+        // skipping the rest of ubatch j cannot change any row the first decode draft consumes). pending_h
+        // ends the prompt holding the target's true final-row hidden, identical to the eager and lean paths.
+        if (!is_mem_shared && prefill_skip() == 1 && !chain_heads) {
+            int  n_seq_in = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                n_seq_in += i_batch_beg[seq_id] >= 0;
+            }
+            bool all_ids   = true;
+            bool any_output = false;
+            for (int k = 0; k < n_tokens; ++k) {
+                all_ids   = all_ids   && batch_in.tokens[k].id != LLAMA_TOKEN_NULL;
+                any_output = any_output || batch_in.tokens[k].output;
+            }
+            const llama_seq_id s0 = n_tokens > 0 ? batch_in.tokens[0].seq_id : -1;
+            bool contiguous = n_seq_in == 1 && s0 >= 0 && i_batch_beg[s0] == 0 && i_batch_end[s0] == n_tokens - 1;
+
+            if (all_ids && !any_output && contiguous && n_tokens > this->params.n_max + 1) {
+                const float * h_tgt_rows = llama_get_embeddings_nextn(ctx_tgt);
+                if (h_tgt_rows != nullptr) {
+                    batch.clear();
+
+                    const int32_t k_last = n_tokens - 1;
+                    const auto &  t_last = batch_in.tokens[k_last];
+
+                    const int32_t idx = batch.add(t_last.id, t_last.pos[0], s0, false);
+                    batch.set_embd_state(idx, { h_tgt_rows + (size_t) (k_last - 1) * n_embd, 1, (size_t) n_embd });
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) prefill-skip tail failed rc=%d (pos=%d)\n",
+                                (int) rc, (int) t_last.pos[0]);
+                        return false;
+                    }
+
+                    std::memcpy(pending_h[s0].data(), h_tgt_rows + (size_t) k_last * n_embd, row_bytes);
+                }
+
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] >= 0) {
+                        verify_h_rows[seq_id] = 0;
+                        deferred[seq_id].pending = false;
+                        deferred[seq_id].lean    = false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared && prefill_lean() && !chain_heads) {
+        // LLAMA_MTP_PREFILL_SKIP=2 reuses the lean hold machinery: same one-batch-late stash, but a stash
+        // superseded by the next prompt batch is dropped (pending_h refreshed from its last target row)
+        // instead of decoded, so only the final prompt ubatch ever reaches ctx_dft during the prompt.
+        const bool lean_hold = prefill_lean() || prefill_skip() == 2;
+        if (!is_mem_shared && lean_hold && !chain_heads) {
             int  n_seq_lean = 0;
             bool ids_lean   = true;
             bool any_output = false;
@@ -2961,7 +3046,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (d.pending) {
                     // a non-lean stash (verify rows) that this batch continues: decode it first (waits for the target)
                     const bool continues = d.n_valid > 0 && batch_in.tokens[0].pos[0] == d.pos[d.n_valid - 1] + 1;
-                    if (continues) {
+                    if (d.lean && prefill_skip() == 2) {
+                        // this prompt batch supersedes the held one: the head's output for the earlier rows is
+                        // never consumed. Refresh the cross-batch carry from the held batch's last target row
+                        // (still valid until the ring overwrites) and drop the decode.
+                        const float * lean_rows = llama_get_embeddings_nextn_gen_data(params.ctx_tgt, d.lean_gen);
+                        if (lean_rows != nullptr) {
+                            std::memcpy(pending_h[seq_id].data(),
+                                    lean_rows + (size_t) (d.n_valid - 1) * n_embd, row_bytes);
+                        }
+                        d.pending = false;
+                        d.lean    = false;
+                    } else if (continues) {
                         if (!flush_deferred(seq_id)) {
                             return false;
                         }
