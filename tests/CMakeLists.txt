@@ -440,6 +440,21 @@ llama_build(test-export-graph-ops.cpp)
 # Not wired into ctest: currently fails to link by design.
 llama_build(test-looped-config.cpp)
 
+# posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
+# stubs (tests/posmask-stubs/) so the binaries run and assert RED while the
+# C1/C2/C3 APIs are unimplemented; leaf 01 flips POSMASK_API_AVAILABLE and
+# the stub TU compiles away, making the suite assert against the real APIs.
+llama_build_and_test(test-flash-attn-posmask.cpp posmask-stubs/posmask-stubs.cpp
+    LABEL posmask LINK ggml)
+target_include_directories(test-flash-attn-posmask PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # internal headers (llama_cparams, llama_model hparams), like batch-alloc
+    llama_build_and_test(test-llama-posmask-eligibility.cpp posmask-stubs/posmask-stubs.cpp
+        LABEL posmask LINK llama)
+    target_include_directories(test-llama-posmask-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
