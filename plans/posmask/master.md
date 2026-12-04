@@ -241,6 +241,26 @@ No CPU forward abort needed; test-llama-posmask-eligibility case10 (plain graph
 compute) stays valid. ctest -R posmask 2/2 green post-fix; dense-path identity
 verified by rerun of leaf-03 checks.
 
+### C5: parity-gate numeric tolerance (issue #11 finding, 2026-12-04)
+- posmask declines mask-coupled routing (use_gqa_opt/sparse require
+  mask!=nullptr), forcing ncols2==1 vec/mma instances where the dense baseline
+  uses ncols2>1. Result: fp summation-order differences, ZERO below
+  ctx=FATTN_KQ_STRIDE, up to ~0.12 logit at near-tie positions (measured
+  LFM2.5-1.2B-Q4_K_M, CUDA sm_70, GGML_CUDA_BATCH_INVARIANT=1: 1 argmax flip /
+  269 generated tokens; flip margin 0.047-0.141 logit; mean KLD 1.3e-04).
+  Dense fa-on vs fa-off shows an identical delta band (max 0.129) - same noise
+  class. Single-tile (ctx < FATTN_KQ_STRIDE) outputs are bitwise-identical.
+- GPU parity gate (scripts/posmask-parity-gpu.sh) therefore accepts, per cell:
+  (a) byte-identical streams, OR
+  (b) teacher-forced top-1 agreement at >= 99% of positions AND every argmax
+  flip having pre-flip top2 margin <= 2x the dense fa-on/fa-off noise floor
+  measured on the same model. Record the dense-vs-dense floor per ship config.
+- Activation proof MANDATORY per cell: 'posmask on/off' debug line AND the
+  ~8 MiB kq_mask compute-buffer drop; no-proof cells are vacuous (two agents
+  produced false-parity results this way).
+- Stricter alternative if exact parity ever required: compile
+  ncols2=gqa_ratio posmask vec instances instead of declining them.
+
 
 ## Open Questions
 - OQ1: CPU posmask oracle vs dense-reference comparison in 00T - leaf 00T
