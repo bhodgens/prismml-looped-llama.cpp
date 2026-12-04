@@ -152,7 +152,8 @@ short (repo AGENTS.md); no em-dashes in code/comments/commits.
 | 02a | COMPLETE | 1ba576bf1 |
 | 02b | COMPLETE | 4187838ea |
 | 03 | COMPLETE | 8940a6a38 |
-| 04 | RUNNING | - |
+| 04 | GATES-RUN | remote fixes landed: fe25cc4ac..+2 (Volta decline, AMD tile rows) |
+| 04 | GATES-RUN | see ws52: CUDA/HIP units+ops GREEN; parity RED (activated path diverges, 2/4 CUDA + 1/1 HIP; ship model never activates - MRoPE); WS47 combo 18/20 dense; buffers -8 MiB confirmed; HIP marker NOT flipped (local stays false; remote clones flipped prematurely) |
 Orchestrator reconciliation on top of wave B: 5daa33620 (dispatch gate now
 routes vec/tile/mma families instead of vec-only; C3 stub guard macro;
 eligibility fake-device rows - ctest -R posmask 2/2 green locally).

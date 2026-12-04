@@ -704,6 +704,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             ggml_is_quantized(V->type) || mask_required_dkq) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        if (volta_mma_available(cc) && Q->ne[1] <= 16) {
+            // Volta mma-f16 compiles instances with ncols1*ncols2 >= 32 only (NO_DEVICE_CODE below 32 on sm_70).
+            // The posmask case forces ncols2 == 1, so a node routed here with Q->ne[1] <= 16 lands on the dead
+            // 16-wide instance. Decline it to the llama dense-mask fallback (wider batches get ncols1 32/64, fine).
+            const int gqa_ratio_pm = Q->ne[2] / K->ne[2];
+            const int ncols2_max_pm = dkq == 320 ? 32 : ((dkq == 576 || dkq == 192) ? 16 : 8);
+            int eff = 1;
+            while (gqa_ratio_pm % (2 * eff) == 0 && eff < ncols2_max_pm) {
+                eff *= 2;
+            }
+            if (Q->ne[1] * eff > 16) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+        }
         // fall through: cc routing picks vec (decode/BI), tile (volta mid-batch), mma-f16 (prefill).
         // mask==nullptr forces use_gqa_opt=false everywhere below, i.e. the ncols2==1 instances 02b built.
     }
