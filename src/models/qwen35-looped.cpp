@@ -527,10 +527,11 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     };
 
     // per-token RMS ratio helper (eps 1e-6 inside the sqrt, per loop_guards):
-    // returns x scaled to the RMS of ref
+    // returns x scaled to the RMS of ref. WS49: route via build_rms_match
+    // (sum-of-squares form). The old inv_ref = rms_norm(ref)/ref divided by
+    // each ref lane: 0/0 -> NaN on a zero lane, amplified by loop passes.
     auto rms_match = [&](ggml_tensor * x, ggml_tensor * ref) -> ggml_tensor * {
-        ggml_tensor * inv_ref = ggml_div(ctx0, ggml_rms_norm(ctx0, ref, 1e-6f), ref);
-        return ggml_div(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), inv_ref);
+        return build_rms_match(x, ref);
     };
 
     // ---- prelude: layers 0..core_start-1 (physical slots) ----
