@@ -8446,13 +8446,14 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
-// posmask capability (plans/posmask C2). CUDA: true once the vec family derives visibility (02a);
-// the dispatch gate declines any node the posmask kernels cannot carry, so no unsupported derivation runs.
-// HIP keeps false until leaf 02b lands mma/tile coverage (fattn sources are shared).
+// posmask capability (plans/posmask C2). CUDA true (02a/02b kernels landed);
+// the dispatch gate + C3b op probe decline any node they cannot carry, so no
+// unsupported derivation runs. HIP true after gate F (ws52/i11: ops green on
+// gfx1151, C5-accepted parity; R9700 runtime cells still owed - see #12).
 static bool ggml_backend_cuda_device_supports_flash_attn_posmask(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
 #ifdef GGML_USE_HIP
-    return false;
+    return true;  // gate F passed: HIP ops 4857/4857 + C5-accepted parity cells (ws52/i11, gfx1151)
 #else
     return true;
 #endif // GGML_USE_HIP
