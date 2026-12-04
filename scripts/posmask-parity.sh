@@ -48,7 +48,10 @@ LOOPED="$FIXDIR/tiny-looped.gguf"
 run_cli() {
     local model="$1" log="$2" prompt="$3"
     shift 3
-    LLAMA_ATTN_POS_MASK_DISABLE="$DISABLE_VAL" \
+    # C3 env check is getenv-presence: DISABLE=0 would still disable. unset for the on side.
+    local pmenv=(LLAMA_ATTN_POS_MASK_DISABLE=1)
+    [[ "$DISABLE_VAL" == "0" ]] && pmenv=(-u LLAMA_ATTN_POS_MASK_DISABLE)
+    env "${pmenv[@]}" \
         "$CLI" -m "$model" -p "$prompt" -ngl 0 -c 512 -n "$N_PREDICT" \
              --temp 0 --seed 42 -fa on --single-turn --no-display-prompt \
              --no-context-shift "$@" 2>/dev/null \

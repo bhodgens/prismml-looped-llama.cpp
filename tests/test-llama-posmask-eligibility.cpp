@@ -66,11 +66,30 @@ struct fake_model : llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override { return nullptr; }
 };
 
-// a device pointer used only as an identity token; with stubs active the C3
-// body ignores it, with leaf 03's body it consults C2 on it. we pass the real
-// CPU device so the supports answer is the honest C2 one once implemented.
+// C3 consults C2 on the passed device. The real CPU device must report false
+// (and rows expecting ineligible=true would then be unfair on CPU/Metal
+// hosts), so rows that expect a capable device use a synthesized device
+// struct whose iface reports true. ggml_backend_device is a complete struct
+// in ggml-backend-impl.h (same pattern as test-alloc.cpp).
+#include "../ggml/src/ggml-backend-impl.h"
+
+static bool fake_dev_supports(ggml_backend_dev_t dev) {
+    (void) dev;
+    return true;
+}
+
 static ggml_backend_dev_t pick_dev(bool dev_supports) {
-    (void) dev_supports;
+    static ggml_backend_device fake = [] {
+        ggml_backend_device d = {};
+        d.iface.supports_flash_attn_posmask = fake_dev_supports;
+        d.iface.get_type = [](ggml_backend_dev_t) {
+            return GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        return d;
+    }();
+    if (dev_supports) {
+        return &fake;
+    }
     return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 }
 
