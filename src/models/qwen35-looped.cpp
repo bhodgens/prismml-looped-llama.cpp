@@ -54,6 +54,26 @@ uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool terna
     return t;
 }
 
+// WS49 root fix (looped rms_match 0/0 NaN channel; wall class cross-validated dead by WS50):
+// out = x * sqrt(clamp(sum(ref^2)) / clamp(sum(x^2))). Identical algebra for finite rows
+// (rms_norm(x) / (rms_norm(ref)/ref) = x * rms(ref)/rms(x)), but with NO per-lane division --
+// the old inv_ref = rms_norm(ref)/ref forms 0/0 -> NaN on any zero lane -- and clamped row
+// sums keep the scale finite for degenerate/overflowed rows.
+static ggml_tensor * looped_rms_match_floored(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * ref) {
+    // shipped graph form: inv_ref_i = rms_norm(ref)_i/ref_i = 1/rms(ref) (per-lane div);
+    // out_i = rms_norm(x)_i/inv_ref_i = x_i * rms(ref)/rms(x). NaN channels: ref_i=0 ->
+    // 0/0=NaN in inv_ref -> NaN out lane; dirty/NaN lanes in x or ref poison row sums.
+    // floored form: out = x * sqrt(clamp(sum(ref^2))/clamp(sum(x^2))) - identical finite
+    // algebra, NO per-lane division, clamped row sums -> always finite.
+    const float nf = (float) x->ne[0];
+    const float lo = nf * 1e-12f;   // ~ (1e-6)^2 floor after sqrt: matches eps semantics
+    const float hi = nf * 1.0e23f;  // keeps the ratio finite in f16 range
+    ggml_tensor * sx = ggml_clamp(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, x, x)), lo, hi);
+    ggml_tensor * sr = ggml_clamp(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, ref, ref)), lo, hi);
+    ggml_tensor * scale = ggml_sqrt(ctx0, ggml_div(ctx0, sr, sx)); // [1, N] broadcasts over [N, tokens]
+    return ggml_mul(ctx0, x, scale);
+}
+
 // rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n)
 void looped_rms_match(float * out, const float * m, const float * ref, int n) {
     float ms = 0.0f;
@@ -62,7 +82,8 @@ void looped_rms_match(float * out, const float * m, const float * ref, int n) {
         ms += m[i] * m[i];
         rs += ref[i] * ref[i];
     }
-    const float scale = sqrtf(rs / n) / sqrtf(ms / n);
+    const float ms_r = sqrtf(ms / n);
+    const float scale = sqrtf(rs / n) / (ms_r > 1e-6f ? ms_r : 1e-6f); // WS49 EXP3a floor
     for (int i = 0; i < n; ++i) {
         out[i] = m[i] * scale;
     }
@@ -498,8 +519,7 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // per-token RMS ratio helper (eps 1e-6 inside the sqrt, per loop_guards):
     // returns x scaled to the RMS of ref
     auto rms_match = [&](ggml_tensor * x, ggml_tensor * ref) -> ggml_tensor * {
-        ggml_tensor * inv_ref = ggml_div(ctx0, ggml_rms_norm(ctx0, ref, 1e-6f), ref);
-        return ggml_div(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), inv_ref);
+        return looped_rms_match_floored(ctx0, x, ref);
     };
 
     // ---- prelude: layers 0..core_start-1 (physical slots) ----
@@ -604,9 +624,8 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
     ggml_tensor * ns = build_norm(m_prev, m.ws_norm_s, nullptr, LLM_NORM_RMS, -1);
     ggml_tensor * na = build_norm(anchor, m.ws_norm_a, nullptr, LLM_NORM_RMS, -1);
 
-    // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
-    ggml_tensor * inv_a = ggml_div(ctx0, ggml_rms_norm(ctx0, anchor, 1e-6f), anchor);
-    ggml_tensor * s_hat = ggml_div(ctx0, ggml_rms_norm(ctx0, ns, 1e-6f), inv_a);
+    // s_hat = ns scaled to the per-token RMS of anchor (WS49: floored form, no per-lane div).
+    ggml_tensor * s_hat = looped_rms_match_floored(ctx0, ns, anchor);
 
     ggml_tensor * cat = ggml_concat(ctx0, ns, na, 0); // [2S, N]: state first
 
@@ -668,8 +687,8 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_loopcd_hidden(
     ggml_tensor * delta = ggml_sub(ctx0, m_prev, m_ref);
     ggml_tensor * h = ggml_add(ctx0, m_prev, ggml_scale(ctx0, delta, omega));
     if (m.cfg.rms_match) {
-        ggml_tensor * inv_m = ggml_div(ctx0, ggml_rms_norm(ctx0, m_prev, 1e-6f), m_prev);
-        h = ggml_div(ctx0, ggml_rms_norm(ctx0, h, 1e-6f), inv_m);
+        // WS49: floored form (no per-lane division), see looped_rms_match_floored.
+        h = looped_rms_match_floored(ctx0, h, m_prev);
     }
     cb(h, "loop_cd_hidden", -1);
     return h;
