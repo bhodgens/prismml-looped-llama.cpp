@@ -147,12 +147,18 @@ short (repo AGENTS.md); no em-dashes in code/comments/commits.
 ## Completion Tracking Table
 | doc | status | commit |
 |---|---|---|
-| 00T | PENDING | |
-| 01 | PENDING | |
-| 02a | PENDING | |
-| 02b | PENDING | |
-| 03 | PENDING | |
-| 04 | PENDING | |
+| 00T | COMPLETE | 394d86340 |
+| 01 | COMPLETE | 065a5217b |
+| 02a | COMPLETE | 1ba576bf1 |
+| 02b | COMPLETE | 4187838ea |
+| 03 | COMPLETE | 8940a6a38 |
+| 04 | RUNNING | - |
+Orchestrator reconciliation on top of wave B: 5daa33620 (dispatch gate now
+routes vec/tile/mma families instead of vec-only; C3 stub guard macro;
+eligibility fake-device rows - ctest -R posmask 2/2 green locally).
+Known risk handed to 04: on CUDA, a posmask node the dispatch gate DECLINES
+may offload-fail and execute UNMASKED on CPU (silent wrong answer). 04 must
+verify and implement C3b (op-level probe at graph build) if confirmed.
 
 ## Execution Budgets
 | leaf | wall p50 | tool calls | tier | notes |
