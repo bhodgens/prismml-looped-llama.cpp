@@ -69,9 +69,10 @@ bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t dev) {
 
 #endif // !POSMASK_API_AVAILABLE
 
-// C3 - red: ignores all inputs and reports ineligible, so every positive
-// eligibility row fails today while negative rows remain assertable.
-// Leaf 01 does not satisfy C3 (llama-side, leaf 03): compiled unconditionally.
+// C3 - red: ignored all inputs and reported ineligible while stubbed. Real
+// predicate lands in src/llama-graph.cpp (leaf 03); the definition below is
+// compiled only until src/llama-graph.h declares it.
+#if !defined(LLAMA_GRAPH_POSMASK_ELIGIBLE_DECLARED)
 bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev) {
@@ -79,4 +80,5 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
     posmask_stub_note();
     return false;
 }
+#endif // !LLAMA_GRAPH_POSMASK_ELIGIBLE_DECLARED
 

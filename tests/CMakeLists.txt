@@ -446,7 +446,7 @@ llama_build(test-looped-config.cpp)
 # the stub TU compiles away, making the suite assert against the real APIs.
 llama_build_and_test(test-flash-attn-posmask.cpp posmask-stubs/posmask-stubs.cpp
     LABEL posmask LINK ggml)
-target_include_directories(test-flash-attn-posmask PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(test-flash-attn-posmask PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # internal headers (llama_cparams, llama_model hparams), like batch-alloc

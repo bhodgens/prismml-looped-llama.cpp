@@ -687,6 +687,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+    // posmask (plans/posmask C1, leaves 02a/02b): src[6] checked first, NULL mask alone stays legacy bias-only.
+    // All three families (vec/tile/mma-f16) derive visibility under posmask, so fall through to the normal
+    // cc-based routing below. The mask-coupled optimizations auto-disable on mask==nullptr (use_gqa_opt,
+    // sparse compaction), which is exactly the ncols2==1 / no-sparse instance set 02b/02a implement; their
+    // launchers GGML_ABORT on any other shape. Decline the head sizes whose legacy routes REQUIRE mask or
+    // gqa-opt (192/320/512/576 need gqa_opt; 40/72 have no mma instance, and 40 no vec instance; 512/576
+    // no vec), and ALiBi (slope is mask-coupled). A declined node falls to the llama dense-mask fallback (03).
+    if (KQV->src[6] != nullptr) {
+        const int dkq = Q->ne[0];
+        // posmask instances exist for dense f16 K/V only (02a vec, 02b mma/tile, all ncols2==1);
+        // head sizes whose legacy routes require the mask/gqa-opt are declined.
+        const bool mask_required_dkq = dkq == 192 || dkq == 320 || dkq == 512 || dkq == 576 ||
+                                       dkq == 40 || dkq == 72;
+        if (mask != nullptr || max_bias != 0.0f || ggml_is_quantized(K->type) ||
+            ggml_is_quantized(V->type) || mask_required_dkq) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // fall through: cc routing picks vec (decode/BI), tile (volta mid-batch), mma-f16 (prefill).
+        // mask==nullptr forces use_gqa_opt=false everywhere below, i.e. the ncols2==1 instances 02b built.
+    }
+
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (can_use_vector_kernel) {
