@@ -241,6 +241,18 @@ No CPU forward abort needed; test-llama-posmask-eligibility case10 (plain graph
 compute) stays valid. ctest -R posmask 2/2 green post-fix; dense-path identity
 verified by rerun of leaf-03 checks.
 
+### C6: MRoPE text-only relaxation + vision guard (ruling 2026-12-04, leaf 05)
+User ruling on #12: relax the model-level use_mrope() decline. 1D positions:
+unchanged. n_pos>=3 (mrope): eligible only while every ubatch token has
+dims 0/1/2 all-equal (text mode t=h=w); the 2D mask term
+(llama-kv-cache.cpp:2058-2066) then coincides with the 1D rule, keeping
+posmask a representation change. Sticky degrade: once any non-equal dims
+(vision span) is seen, this cache instance stays dense for the process
+session (ext cells persist; per-build flip would be wrong). Leaf 05 also
+audits has_cell_ext() behavior for text-mode mrope exts + qpos stride for
+n_pos=3, per its leaf doc.
+
+
 ### C5: parity-gate numeric tolerance (issue #11 finding, 2026-12-04)
 - posmask declines mask-coupled routing (use_gqa_opt/sparse require
   mask!=nullptr), forcing ncols2==1 vec/mma instances where the dense baseline
