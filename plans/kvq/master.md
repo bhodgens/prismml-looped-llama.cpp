@@ -456,6 +456,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   inputs are structural (24 per-slot state machines at T=3, digest H7/H8) + empirical gates (per-pass
   recall@1024 >= 0.9, pipelining cost < 30% of step). The ~22 GB/s figure is assumed - replace with a
   measured borg number once 04's timeline counters land.
+- CA-12 (orchestrator, HIP probes 2026-12-05, borg ~/git/kvq-eval/ENV-REPORT.md section 8): deferred wave-D
+  probes ran clean under a one-process rule. (1) LDS/SIMT staging probe PASS on BOTH archs (gfx1201 3.3 ms,
+  gfx1151 2.4-2.8 ms per 1000 staging+gather reps, max_err 0; I_MAJOR + RDNA3 MIRRORED fragment maps both
+  verified against a host oracle) - the cp.async replacement pattern works on real silicon. (2) Macro truth:
+  gfx1201 = RDNA4+WMMA only; gfx1151 = RDNA3+RDNA3_5+WMMA; CP_ASYNC_AVAILABLE=false under HIP on both -
+  closes memo R6 (Strix maps exactly per hip.h:222-228). (3) ggml-hip smoke build of plan/kvq configures +
+  compiles clean (compile-only, kept in borg build-hip/ for leaf 06 reuse). (4) NEW CONSTRAINT: libamdhip64
+  7.2.70201 SEGFAULTS when TWO of our processes hold HIP contexts concurrently (Strix XDNA node SVA bind
+  fails at open, ret -19 -> null deref; kernel log amdxdna_drm_open). Rule for ALL borg GPU waves: run ONE
+  HIP process at a time, serialize even trivial probes; a probe segfaulting at first hipMalloc = check for a
+  sibling process first. The standing llama-server predating the probes does NOT trigger it.
 - CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
   precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
   ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
