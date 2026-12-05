@@ -20,6 +20,11 @@ from #9 (do not inflate): >= 1.15x decode at >= 128K ctx on borg R9700 vs our q8
 ~0 or negative (fit/scratch overhead) and record that honestly. GDN note: 48 of 64 layers are Gated DeltaNet
 with no per-token KV (src/models/qwen35.cpp:19-23); kvq touches the attention minority only, so the VRAM win
 is ~20x on those 16 layers, not on the whole cache.
+Pinned-RAM mechanism correction (drift audit 2026-12-04): the fork's pinned-host precedent is cudaHostRegister
+inside ggml_backend_cuda_register_host_buffer (ggml/src/ggml-cuda/ggml-cuda.cu:7681, :7675-7697), i.e. REGISTER
+an existing buft_host buffer; there is no cudaHostAlloc anywhere in ggml-cuda.cu (only allreduce.cu:279 and the
+vendors/hip.h macro map hip.h:79). Leaves 03/04 build on the register path (hipHostRegister); any host-mirror
+free from a pool thread synchronizes the device (vendor pool.h:28) - trim only at quiescent points.
 
 This tree does NOT accept the vendor's lossy tail silently: #9's acceptance is rewritten here as a QUALITY BAND
 gate (teacher-forced KLD + top-1 agreement vs f16-KV reference, thresholds FROZEN by leaf 00T before any
@@ -31,22 +36,29 @@ Four layers, contract-pinned:
 1. ggml op layer: new GGML_OP_KVQ_ATTN (10-source op, C1) + packed-code tensor layout (C2) + CPU reference
    forward (correctness oracle). No new ggml tensor TYPE: K2V1 codes are i32 payload tensors with the C2
    bit-field layout, per (chunk, kv head) i8 table blobs - NOT the PQ2_0M type (that is the posmask-era fixed
-   codec; different math, see findings s7).
+   codec; different math, see findings s2 item 6).
 2. CUDA kernel layer: vendor kvq-attn.cu ported as-is on the sm_80+ path (cp.async + mma.sync m16n8k16 -
    forbidden on sm_70), plus a NEW Volta SIMT coarse-scan kernel for V100 (02b) since the vendor hard-gates
    `ampere_mma_available` (kvq-attn.cu:2272) and our ship V100 is sm_70.
 3. llama layer: llama_kvq_store (per-sequence two-tier state: chunk page pool, pinned Q8_0 host mirror, LRU
    resident slots, N-2 prefetch state machine with KIND_* copy callbacks) integrated as a kvq mode inside the
-   existing llama_kv_cache/llama_memory_hybrid path for the 16 attention layers; pinned host RAM reuses
-   cudaHostAlloc/hipHostMalloc (ggml/src/ggml-cuda/ggml-cuda.cu:7681 region).
+   existing llama_kv_cache/llama_memory_hybrid path for the 16 attention layers; pinned host RAM reuses the
+   cudaHostRegister path in ggml_backend_cuda_register_host_buffer (ggml/src/ggml-cuda/ggml-cuda.cu:7681;
+   hipHostRegister via vendors/hip.h:79 on HIP).
 4. Looped-engine adaptation (the only genuinely novel design): vendor prefetch assumes ONE cache visit per
    attention layer per token. Our T=2/T=3 replay hits the same 16 layers 2-3x per token
-   (src/models/qwen35-looped.cpp:25-31 - replayed core layers are full-attention layer 3's clone); lookahead
+   (src/models/qwen35-looped.cpp:25-31 - replayed core layers are full-attention layer 3's clone; slot math
+   at :25-31, clone derivation at :176-181); lookahead
    windows, LRU eviction ordering, and host->VRAM pipelining must be redesigned or the feature ships T=1-only.
    Decision baked in: gate everything on T=1 first; leaf 05 carries the replay-safe prefetch redesign and may
    rule "not now" with a trigger.
+   Store-digest warning (2026-12-04): the vendor ring cell index pos % n_cell means a second visit overwrites
+   its own K/V history; the vendor-compatible fix is the per-visit-virtual-slot design our loop overlay already
+   builds (qwen35-looped.cpp:154-163, 390-397).
 
-HIP port (06) rides the existing hipify-glob of ggml-cuda sources (posmask precedent); gfx1201 has
+HIP port (06) rides the existing HIP source glob (posmask precedent): ggml/src/ggml-hip/CMakeLists.txt:60,63
+GLOBs pick up every ggml-cuda *.cu/*.cuh automatically (no hipify step; cuda->hip macros come from
+ggml/src/ggml-cuda/vendors/hip.h:79-90); gfx1201 has
 async-copy + WMMA analogs; gfx1151 (Strix) is the same ISA family.
 
 ## Interface Contracts
@@ -247,12 +259,15 @@ byte-identical outputs to pre-tree HEAD on CPU + one GPU smoke); merge plan/kvq 
 checkout ONLY if 07 gates are green; re-run gate subset; remove worktree.
 
 File-ownership map (disjointness proof for waves): 01 owns ggml/include/ggml.h, ggml/src/ggml.c,
-ggml/src/ggml-cpu/ops.*, ggml-prec hooks; 02a owns ggml/src/ggml-cuda/kvq-attn.cu, kvq-attn-launch.cuh,
+ggml/src/ggml-cpu/ops.*, ggml-cpu CMake only if a new .cpp is created (GGML_CPU_SOURCES is explicit, see CA-4);
+02a owns ggml/src/ggml-cuda/kvq-attn.cu, kvq-attn-launch.cuh,
 fattn.cu dispatch-hook line, ggml-cuda.cu op-table line; 02b owns ggml/src/ggml-cuda/kvq-coarse-sm70.cu(+.cuh);
 03 owns src/llama-kvq-params.h, src/models/qwen35.cpp hook, common/arg.cpp; 04 owns src/llama-kvq-store.*,
 src/llama-kvq-pool.*, src/llama-kvq-fit.*, ggml-backend copy-callback-early (2 files); 05 owns
 src/llama-kvq-lookahead.*; 06 owns ggml/src/ggml-hip/* + hip compat ifdefs in kvq-attn.cu (post-02a merge,
-serialized); 07 owns scripts/kvq-*, docs/looped-deployment.md, NOTICE attribution.
+serialized); 07 owns scripts/kvq-*, docs/looped-deployment.md, NOTICE attribution (file does not exist yet -
+CREATE it). SHARED-FILE HAZARD: src/CMakeLists.txt (LLAMA_CORE_SOURCES, :12-45) is touched by leaves 03/04/05
+(new .cpp registrations) - resolve via amendment CA-4 below.
 
 ## Review Checklist
 The orchestrator verifies each child in-session:
@@ -263,7 +278,8 @@ The orchestrator verifies each child in-session:
 - [ ] C6 build-time node probe present at every kvq node site; no kvq node can offload to CPU at runtime
 - [ ] C5 band enforced in 07 gates with per-cell ACTIVATION PROOF (posmask lesson: a kvq cell that never
       activated is vacuous - require the store's log line + packed-code buffer size in -lv 4 output)
-- [ ] No host-tier code path touches pageable RAM for Q8 mirror (cudaHostAlloc/hipHostRegister only)
+- [ ] No host-tier code path touches pageable RAM for Q8 mirror (pinned via the
+      cudaHostRegister/hipHostRegister path of ggml-cuda.cu:7681 only)
 - [ ] Looped engine: with T>=2, kvq host tier either refuses enable (stage-gate) or 05's redesign is active
 - [ ] Pinned-RAM budget printed at init; OOM path degrades to VRAM tier then to dense with a log, never crash
 - [ ] ASCII only; MIT attribution preserved in ported file headers; no debug leftovers; no line-number
@@ -273,9 +289,15 @@ Output: APPROVED or a list of specific gaps.
 ## Coding Conventions
 C++17 fork style; no exceptions in ggml; GGML_ASSERT at contract boundaries, GGML_ABORT on impossible states;
 kernel code within existing launch helpers; ported vendor code keeps a provenance header comment
-("kvq design/impl excerpts (c) JetBrains s.r.o. / llama.cpp contributors, MIT") per findings s8; comments
-ASCII-only, 1-2 lines (repo AGENTS.md); no em-dashes in code/comments/commits; new ggml files are
-globs-discovered (no CMake edits needed for ggml-cuda - verify before assuming).
+("kvq design/impl excerpts (c) JetBrains s.r.o. / llama.cpp contributors, MIT") per master Coding Conventions
+(this file); comments
+ASCII-only, 1-2 lines (repo AGENTS.md); no em-dashes in code/comments/commits; new ggml-cuda files are
+GLOBs-discovered (ggml/src/ggml-cuda/CMakeLists.txt:114,117 - no CMake edit needed there). BUILD-SYSTEM
+GOTCHA (drift audit 2026-12-04): new src/llama-kvq-*.cpp files are NOT discovered - LLAMA_CORE_SOURCES is an
+EXPLICIT list at src/CMakeLists.txt:12-45; every leaf that creates a new src/*.cpp MUST append it there (see
+amendment CA-4). ggml-cpu is an explicit list too (GGML_CPU_SOURCES, ggml/src/ggml-cpu/CMakeLists.txt:29-58)
+but leaf 01 only modifies already-listed files. tests/CMakeLists.txt pattern = llama_build_and_test (:96),
+kvq precedent at :466-470.
 
 ## Requirement Traceability
 | Req | Source (verbatim-ish from #9 / context) | Plan element | Verified by |
@@ -314,8 +336,8 @@ line exists in Contract Amendments.
 | 02a | 90m | 150 | full | 2300-line vendor kernel port, 2x retry tax expected |
 | 02b | 80m | 140 | full | new SIMT kernel - hardest novel CUDA on V100 |
 | 03 | 60m | 120 | full | cache mode + flags + fit hook across 5-8 src/ files |
-| 04 | 100m | 160 | full | store/pool/LRU/prefetch, threads + events |
-| 05 | 40m | 80 | full | decision-heavy; NOT-NOW closes it fast |
+| 04 | 100m | 160 | full | store/pool/LRU/prefetch, threads + events. NOTE (drift audit 2026-12-04): pool-thread frees of pinned memory synchronize the device (vendor pool.h:28) - trim() with queued graphs stalls the GPU; staging safety rests purely on copy-stream ordering (gather :1906); the own_stale/own_sinks/base_rec/mir_busy/joined invariant set (vendor store.cpp scr_alloc/dec_alloc/use_streams) is the subtlest state in the file. Leaf 04 brief must carry these.
+| 05 | 40m | 80 | full | decision-heavy; NOT-NOW closes it fast. NOTE (store digest 2026-12-04): vendor ring cell index is pos % n_cell - a second visit overwrites its own K/V history; per-visit-virtual-slot design already exists in our loop overlay (qwen35-looped.cpp:154-163, 390-397; layer-3 clone derivation at :176-181). One trigger / one pending (!l.pending :2140) / 9 events / one select() scan per layer are single-visit assumptions. Rotating chains + N_TBUF=4 tail buffer + resident VRAM scale ~3x with n_slots at T=3. |
 | 06 | 120m | 160 | low-medium | port is ifdef-level; remote build/iterate on borg dominates wall |
 | 07 | 140m | 170 | low | scripted gate sweep; declared long V100+borg windows (below) |
 Gate exceptions (stall-watchdog exempt while driver alive + logging): 00T Strix measurement sweep (~20 min);
@@ -376,6 +398,34 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   documents the exclusion into C4 eligibility).
 - CA-3 (04): ggml_backend_sched_set_copy_callback_early added to ggml-backend (our fork lacks the vendor's
   early-copy API; minimal diff, default-off behavior unchanged).
+- CA-4 (orchestrator, drift audit 2026-12-04): new src/llama-kvq-*.cpp files are NOT globs-discovered -
+  LLAMA_CORE_SOURCES at src/CMakeLists.txt:12-45 is explicit. Resolution: leaves do NOT edit
+  src/CMakeLists.txt (keeps waves file-disjoint); each leaf declares its new .cpp filenames in its report and
+  the ORCHESTRATOR appends all of them to LLAMA_CORE_SOURCES at each wave's review-commit step
+  (serial, one writer). Leaf build verification may use a temporary local CMake edit, but the leaf commit
+  must not carry it. Same rule for ggml-cpu if ever a new .cpp appears there (GGML_CPU_SOURCES,
+  ggml/src/ggml-cpu/CMakeLists.txt:29-58).
+- CA-5 (orchestrator, kernel digest 2026-12-04): vendor kernel facts for 02a/02b briefs - exactly THREE
+  kernels are Ampere-only with no fallback: kvq_coarse (kvq-attn.cu:626-1014), kvq_precise (:1022-1297),
+  kvq_precise_m (:1305-1567), all inside #ifdef AMPERE_MMA_AVAILABLE; the other 8 kernels + softmax/reduction
+  helpers are arch-neutral and reusable by 02b. sm_80 intrinsics are localized (kvq_mma :171, ldmatrix
+  :177-188, cp.async :189-196). The mma path accumulates V TRANSPOSED in the code domain - a naive SIMT dot
+  produces non-transposed O, so kvq_merge indexing changes if 02b accumulates in the dim domain. Vendor
+  determinism is a CONTRACT (fixed summation orders, bitwise-identical 8-repeat runs, shuffled-page-table
+  identity - test-kvq-attn.cpp); 02b must preserve run-to-run bitwise stability. GPU tolerance vs double CPU
+  ref: NMSE 2e-5 (test-kvq-attn.cpp:404-406). Register/smem: 255-reg spills at N=48 single-group; coarse
+  ~60KB, precise ~84KB smem at D=256/N=48 (V100 96KB opt-in fits, 1 block/SM for precise). Vendor backend
+  op-table wiring is NOT in the snapshot - 02a follows our fattn dispatch pattern
+  (ggml-cuda.cu:2690 compute switch, :8369 supported dispatch, fattn include :28). GGML_KVQ_ATTN_LSE and
+  SCORE_TOPK have ZERO vendor test coverage - 02a must add cells. kvq-attn-problem.h is MISSING from the
+  vendor snapshot - recover from vendor repo before 02a dispatch (issue to file).
+- CA-6 (orchestrator, store digest 2026-12-04): vendor facts for 03/04 briefs - CA-3's early callback is
+  REQUIRED by the vendor store (store.h:47); our fork's plain set_copy_callback
+  (ggml/src/ggml-backend.cpp:2234) fires only inside copy_input for host-weight split inputs (:1877), so the
+  early variant is a real port, not a rename. GGML_OP_KVQ_FIT and the ring-cache API (set_ring/move_bufs/
+  ring_add) do not exist in our fork - leaf 03 owns landing the op + ring API the store needs before 04's
+  code is reachable. Per-chunk V fit uses the o_proj metric (M_V); fit allocations must be sized for
+  n_slots (T multiplies per-slot fit work), not n_phys.
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
