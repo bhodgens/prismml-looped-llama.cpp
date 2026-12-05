@@ -442,35 +442,46 @@ pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing 
 
 ---
 
-## 6. posmask: position-derived attention mask (WS52, plan/posmask)
+## 6. posmask: position-derived attention mask (WS52-WS55, plans/posmask)
 
 posmask replaces the materialized kq_mask tensor on the flash-attention path with an
 in-kernel visibility predicate derived from KV/query positions (kpos/qpos int32 buffers,
 4 B/cell instead of ~16 KiB/token of mask fill + H2D). It is a representation change, not
-a math change: greedy token streams MUST be identical to the dense-mask path.
+a math change: greedy token streams are identical to the dense-mask path except at
+near-tie positions described by the C5 tolerance rule (master.md Contract Amendments) -
+single-tile contexts are bitwise identical; multi-tile flips are accumulation-order
+noise at or below the dense fa-on/fa-off kernel-swap band.
 
-Activation (all must hold, per graph build; log line `posmask on/off` at `-v`/debug):
+Activation (all must hold, per graph build; log line `posmask on/off[: reason]` at `-v`):
 
 - `--flash-attn on` (the FA path only; `-fa off` is untouched dense math)
-- backend capability C2: CUDA true, HIP gated behind the leaf-04 runtime parity marker,
-  CPU/Metal/Vulkan false
-- causal attention, single sequence (`n_seq_max == 1`), no alibi, no mrope, standard or
-  no SWA (SWA layers get n_window = n_swa; full layers unbounded)
+- backend capability C2: CUDA true, HIP true (gfx1201 + gfx1151 verified), CPU/Metal/Vulkan false
+- causal attention, single sequence (`n_seq_max == 1`), no alibi, standard or no SWA
+  (SWA layers get n_window = n_swa; full layers unbounded)
+- M-RoPE models (including the qwen35 ship files): eligible for TEXT-ONLY sessions
+  (C6: dims 0/1/2 all-equal); the first vision span latches the cache dense for its
+  lifetime - vision models/spans run the dense mask, always correct, never mixed
 - op-level probe C3b: a node shape the CUDA kernel dispatch declines (head sizes with
   mask-coupled routes, quantized K/V) silently falls back to the dense mask per node
 - kill-switch env: `LLAMA_ATTN_POS_MASK_DISABLE=1` forces the dense path. The check is
   getenv-presence based: setting it to `0` STILL disables. unset = enabled.
+- graph reuse: posmask inputs resolve the per-decode memory context by role + cache
+  identity (ws53 fix, 2afb5102a); a mismatch rebuilds the graph instead of dereferencing.
 
 Window semantics (contract C1): `visible(q,k) = kpos[k] != INT32_MAX && 0 <= qpos[q]-kpos[k] < n_window`.
 
-Default state after WS52 gates: CUDA builds run posmask ON by default whenever the
-gates below were green for the config; declined shapes and any host can force the dense
-path with the env var. HIP keeps the device capability marker false until the borg
-runtime parity cells (leaf 04 gate 5) pass on the merged tree.
+Default state (post-ws55, 2026-12-05): posmask ships ON by default on CUDA and HIP
+builds. Every measured gate is green on the fixed binary; declined shapes and any host
+can force dense via the env var. Metal/CPU are unaffected (dense path unchanged).
 
-Gate status snapshot (2026-12-04, worktree plan/posmask 5daa33620 + leaf-04 fixes):
-unit 2/2 green, test-backend-ops FLASH_ATTN_EXT green (CPU+Metal), tiny-GGUF E2E parity
-green, dense-path unchanged. V100 real-model parity, WS47 combo, HIP runtime, and paired
-perf cells were NOT run this session (remote sync to socrates/borg was not approved) -
-run `scripts/posmask-parity-gpu.sh` on the host before trusting the CUDA/HIP rows of the
-Test Gate table.
+Gate status (2026-12-05, looped-qwen35 @ 5e76c7e72, report loopedqwen-ws55-regate.md):
+- crash arm (posmask + MTP + BI + reuse): 92/92 clean (pre-fix baseline 4/94 segfaults)
+- paired perf V100 ship model: tg128 -0.11 %, tg256 +0.14 %, pp -0.5 to -1.6 % (true kernel
+  cost; the earlier -15 % tg tax was the reuse bug, now closed)
+- graph reuse proof: 119 reused = dense 119 (pre-fix: 0)
+- parity: all ship configs byte-identical off-vs-on incl. the three previously-crashed
+  cells; one HIP near-tie flip 30x under the C5 bar
+- WS47 combo: 17/20 (bar 13±1), fail set == ws47's, 0 pos-0 poisons; server tg median
+  48.1 t/s (reuse recovery visible)
+- buffer win: CUDA compute -7.97 MiB and host -7.97 MiB at -c 8192 (kq_mask off graph),
+  verified on V100 and Strix
