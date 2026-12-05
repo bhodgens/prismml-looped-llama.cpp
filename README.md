@@ -14,7 +14,8 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-04): T>=2 looping ships.** Measured decode (tok/s, MTP on,
+> **Status (2026-12-05): T>=2 looping ships, posmask on by default (CUDA+HIP).**
+> Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
 > Radeon R9700 (gfx1201) 57.3 -> **126 / 92 / 75** (MTP 2.1x, needs the PT-planar
 > kernels in this branch); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench easy
