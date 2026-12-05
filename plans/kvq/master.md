@@ -426,6 +426,36 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   ring_add) do not exist in our fork - leaf 03 owns landing the op + ring API the store needs before 04's
   code is reachable. Per-chunk V fit uses the o_proj metric (M_V); fit allocations must be sized for
   n_slots (T multiplies per-slot fit work), not n_phys.
+- CA-7 (orchestrator, fork integration map 2026-12-04): exact integration anchors for 03/04 briefs live in
+  /Users/caimlas/kvq-audit/fork-integration-map.md. Four surprises the leaves must handle: (1) T>=2 refusal
+  has NO plumbing - no cparams field carries loop pass count (the loop overlay only expands hparams.n_layer_all
+  at load, qwen35-looped.cpp:150-163); leaf 03 adds pass-count plumbing AND fires the refusal in
+  qwen35-looped's per-slot build path (:733+). (2) A SECOND kvq-graph write path exists beyond build_attn:
+  qwen35.cpp:840-841 (MTP kv-only) and :1245-1248 (MTP chain decode) call cpy_k/cpy_v + build_attn_mha
+  directly - eligibility must refuse these MTP/spec-verify paths explicitly. (3) the cb_eval backup sched
+  (llama-context.cpp:1639) registers no copy callback - kvq triggers never fire in eval graphs; document or
+  guard. (4) --kvq implying -fa on must set params.flash_attn_type (not a bool) at arg.cpp:1781; llama_kv_cache
+  has NO buft_host pinned-cell precedent (host KV staging today is set_input_kpos I32, kv-cache.cpp:1361) -
+  move_bufs creates the pinned buft via cudaHostRegister from scratch. Vendor op-table wiring reference is now
+  IN the snapshot: theirs-ggml-cuda.cu (dispatch + supports_op, ~:3203/~:7249) and
+  theirs-ggml-backend-meta.cpp (scalar-only split-state carve-out); note ggml-backend-impl.h genuinely has
+  zero kvq refs in the vendor tree too.
+- CA-8 (orchestrator, HIP feasibility 2026-12-04): memo at /Users/caimlas/kvq-audit/hip-feasibility.md.
+  Mapping proven by fork precedent: mma.sync m16n8k16 -> WMMA builtins at mma.cuh:1461 (RDNA4) / :1468
+  (RDNA3, opsel); ldmatrix -> LDS-gather (mma.cuh:838-990); cp.async -> SIMT staging
+  (fattn-mma-f16.cuh:367,796 - CP_ASYNC_AVAILABLE is NVIDIA-only, common.cuh:332). GAPS leaf 06 must close:
+  cp_async_commit_group shim missing from cp-async.cuh (vendor uses it at kvq-attn.cu:1093,1358);
+  ampere_mma_available is NVIDIA-only -> needs an RDNA3/RDNA4 HIP helper or the op silently declines;
+  kvq-attn.cu hand-indexes mma fragments without mma.cuh -> 06 derives per-arch register maps for 3 kernels
+  x 2 archs (RDNA3/RDNA4 builtin mismatch = silent corruption, unguarded RDNA3 builtin fails compile on
+  gfx1201); async overlap lost on HIP = perf risk vs the 1.15x bar. borg first-cell commands in the memo.
+- CA-9 (orchestrator, prefetch memo 2026-12-04): leaf 05 decision inputs at
+  /Users/caimlas/kvq-audit/looped-prefetch-analysis.md. Bandwidth does NOT gate: worst-case T=3 prefetch
+  demand 0.16-0.26x of ~22 GB/s assumed achievable; visits/token 16/20/24 at T=1/2/3; host pages at 256K
+  10.07/12.59/15.11 GiB; device codes 1.57/1.96/2.36 GiB vs f16 baseline 16/20/24 GiB per slot. Deciding
+  inputs are structural (24 per-slot state machines at T=3, digest H7/H8) + empirical gates (per-pass
+  recall@1024 >= 0.9, pipelining cost < 30% of step). The ~22 GB/s figure is assumed - replace with a
+  measured borg number once 04's timeline counters land.
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
