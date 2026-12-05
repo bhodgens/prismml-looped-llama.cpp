@@ -460,6 +460,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-llama-posmask-mrope PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
+# kvq leaf 00T test gate (plans/kvq/). Codec cases assert against the ported
+# vendor CPU reference (tests/kvq-ref.h); C1 rows are RED-BY-API through the
+# stubs (tests/kvq-stubs/) until leaf 01 flips KVQ_API_AVAILABLE, then the
+# stub TU compiles away and the tests exercise the real op.
+llama_build_and_test(test-kvq-codec.cpp kvq-stubs/kvq-stubs.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+set_source_files_properties(test-kvq-codec.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
+# kvq leaf 00T fidelity harness (dump/compare/self-test + simulated-kvq mode)
+llama_build_and_test(test-kvq-fidelity.cpp
+    LABEL kvq LINK llama-common)
+target_include_directories(test-kvq-fidelity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+set_source_files_properties(test-kvq-fidelity.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
