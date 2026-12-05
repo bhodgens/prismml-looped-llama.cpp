@@ -89,14 +89,68 @@ void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
     }
 }
 
-bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
+// ws53 fix: resolve the graph's TOP-LEVEL memory context to the kv sub-context
+// a posmask input was built against. the old code blind-static_cast'ed
+// params.mctx to llama_kv_cache_context*; when the top-level is a wrapper
+// (iswa/hybrid - 64-byte objects) that is type confusion and the read of n_kv
+// at offset 0x90 runs past the allocation: the wild-pointer SIGSEGV.
+// resolution failure returns nullptr, which the caller treats as "no reuse".
+const llama_kv_cache_context * llama_graph_posmask_resolve_mctx(
+        llm_graph_posmask_role role, const llama_memory_context_i * top) {
+    if (top == nullptr || top->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return nullptr;
+    }
 
-    this->mctx = mctx;
+    switch (role) {
+        case llm_graph_posmask_role::KV:
+            return dynamic_cast<const llama_kv_cache_context *>(top);
+        case llm_graph_posmask_role::ISWA_BASE:
+            {
+                const auto * w = dynamic_cast<const llama_kv_cache_iswa_context *>(top);
+                return w ? w->get_base() : nullptr;
+            }
+        case llm_graph_posmask_role::ISWA_SWA:
+            {
+                const auto * w = dynamic_cast<const llama_kv_cache_iswa_context *>(top);
+                return w ? w->get_swa() : nullptr;
+            }
+        case llm_graph_posmask_role::HYBRID_ATTN:
+            {
+                const auto * w = dynamic_cast<const llama_memory_hybrid_context *>(top);
+                return w ? w->get_attn() : nullptr;
+            }
+        case llm_graph_posmask_role::HYBRID_ISWA_BASE:
+            {
+                const auto * w = dynamic_cast<const llama_memory_hybrid_iswa_context *>(top);
+                const auto * a = w ? w->get_attn() : nullptr;
+                return a ? a->get_base() : nullptr;
+            }
+        case llm_graph_posmask_role::HYBRID_ISWA_SWA:
+            {
+                const auto * w = dynamic_cast<const llama_memory_hybrid_iswa_context *>(top);
+                const auto * a = w ? w->get_attn() : nullptr;
+                return a ? a->get_swa() : nullptr;
+            }
+    }
+
+    return nullptr;
+}
+
+bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
+    // ws53: resolve through the recorded role instead of casting the top-level
+    const auto * mctx_cur = llama_graph_posmask_resolve_mctx(role, params.mctx);
+
+    // never reuse across a different underlying cache (identity anchor); on any
+    // resolution mismatch we rebuild instead of dereferencing a mis-typed pointer
+    if (mctx_cur == nullptr || mctx_cur->get_kv() != kv) {
+        return false;
+    }
+
+    this->mctx = mctx_cur;
 
     bool res = true;
 
-    res &= self_kpos && self_kpos->ne[0] == mctx->get_n_kv();
+    res &= self_kpos && self_kpos->ne[0] == mctx_cur->get_n_kv();
     res &= self_qpos && self_qpos->ne[0] == params.ubatch.n_tokens;
     res &= !params.ubatch.is_pos_2d() || posmask_ubatch_text_only(params.ubatch);
 
@@ -110,7 +164,8 @@ static std::unique_ptr<llm_graph_input_posmask> build_attn_inp_posmask_impl(
      const llama_ubatch & ubatch,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx,
-    llm_graph_result * res) {
+    llm_graph_result * res,
+    llm_graph_posmask_role role = llm_graph_posmask_role::KV) {
     // C6: 1D positions as before; n_pos>=3 (mrope) only while text-only. one
     // host-side scan per build; a vision ubatch latches the cache's sticky
     // degrade before the gate is evaluated, so this build already declines
@@ -155,7 +210,7 @@ static std::unique_ptr<llm_graph_input_posmask> build_attn_inp_posmask_impl(
         ? (int32_t) mctx->get_kv()->get_n_swa()
         : INT32_MAX;
 
-    auto inp = std::make_unique<llm_graph_input_posmask>(cparams, mctx, n_window);
+    auto inp = std::make_unique<llm_graph_input_posmask>(cparams, mctx, mctx->get_kv(), n_window, role);
 
     inp->dev = mctx->get_kv()->get_dev();
 
@@ -3489,7 +3544,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     const llama_hparams & hparams,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur,
-    llm_graph_result * res) {
+    llm_graph_result * res,
+    llm_graph_posmask_role pm_role = llm_graph_posmask_role::KV) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -3507,7 +3563,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     inp->self_v_rot = mctx_cur->build_input_v_rot(ctx0);
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res, pm_role);
 
         if (pm) {
             inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
@@ -3625,7 +3681,8 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
     const llama_hparams & hparams,
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur,
-    llm_graph_result * res) {
+    llm_graph_result * res,
+    llm_graph_posmask_role pm_role = llm_graph_posmask_role::KV) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
 
@@ -3639,7 +3696,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
     }
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur, res, pm_role);
 
         if (pm) {
             inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
@@ -4173,14 +4230,14 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     inp->self_v_rot_swa = mctx_cur->get_swa()->build_input_v_rot(ctx0);
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res, llm_graph_posmask_role::ISWA_BASE);
         if (pm) {
             inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
     }
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res, llm_graph_posmask_role::ISWA_SWA);
         if (pm) {
             inp->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
@@ -4215,14 +4272,14 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
     inp->self_k_rot_swa = mctx_cur->get_swa()->build_input_k_rot(ctx0);
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_base(), res, llm_graph_posmask_role::ISWA_BASE);
         if (pm) {
             inp->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
     }
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, mctx_cur->get_swa(), res, llm_graph_posmask_role::ISWA_SWA);
         if (pm) {
             inp->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
@@ -4472,7 +4529,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res);
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res, llm_graph_posmask_role::HYBRID_ATTN);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4483,7 +4540,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res);
+    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), res, llm_graph_posmask_role::HYBRID_ATTN);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4517,14 +4574,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     }
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_base(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_base(), res, llm_graph_posmask_role::HYBRID_ISWA_BASE);
         if (pm) {
             inp_attn->inp_posmask = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
     }
 
     {
-        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_swa(), res);
+        auto pm = build_attn_inp_posmask_impl(ctx0, ubatch, cparams, attn_ctx->get_swa(), res, llm_graph_posmask_role::HYBRID_ISWA_SWA);
         if (pm) {
             inp_attn->inp_posmask_swa = (llm_graph_input_posmask *) res->add_input(std::move(pm));
         }
