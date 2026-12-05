@@ -174,7 +174,7 @@ int main(void) {
     {
         llama_cparams cp{};
         cp.flash_attn = true;
-        llm_graph_input_posmask inp(cp, nullptr, INT32_MAX);
+        llm_graph_input_posmask inp(cp, nullptr, nullptr, INT32_MAX);
 
         std::vector<int32_t> text = {
             /*dim0*/ 0, 1,

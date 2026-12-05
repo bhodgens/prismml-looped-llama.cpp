@@ -66,7 +66,8 @@ run_cell() {
 
 FAILED=0; CELLS=0
 SUM="$LOGDIR/$TAG.summary.txt"; : > "$SUM"
-echo "== posmask GPU parity: $TAG (n=$N_PREDICT, ctx=$CTX, ${LOOPED:+looped T=$LOOPED }${MTP:+mtp }-fa on) ==" | tee -a "$SUM"
+MTP_TAG=""; [[ $MTP -eq 1 ]] && MTP_TAG="mtp "
+echo "== posmask GPU parity: $TAG (n=$N_PREDICT, ctx=$CTX, ${LOOPED:+looped T=$LOOPED }${MTP_TAG}-fa on) ==" | tee -a "$SUM"
 
 for i in "${!PROMPTS[@]}"; do
     p="${PROMPTS[$i]}"

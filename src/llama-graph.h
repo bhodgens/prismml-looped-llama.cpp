@@ -39,6 +39,7 @@ class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
+class llama_kv_cache;
 
 // certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
@@ -384,15 +385,35 @@ public:
 // eligible graphs. kpos is refilled and re-uploaded on every set_input (C4 epoch
 // hazard). The mask tensor stays allocated (unused by the FA node) so topology
 // and shape consumers (can_reuse, qsa sel asserts) are unaffected.
+// ws53 fix: which sub-context of the graph's TOP-LEVEL memory context a posmask
+// input was built against. The graph's inputs are reuse-checked against
+// llm_graph_params::mctx, which is the top-level context; for wrapper memories
+// (iswa, hybrid) the posmask cache is a sub-context (get_base/get_swa/get_attn).
+// A blind static_cast of the top-level pointer to llama_kv_cache_context* is
+// type confusion: the wrappers are 64 bytes and the read of n_kv at offset 0x90
+// lands past the allocation -> wild pointer SIGSEGV under graph reuse.
+enum class llm_graph_posmask_role {
+    KV,               // top-level is llama_kv_cache_context
+    ISWA_BASE,        // top-level is llama_kv_cache_iswa_context, cache = get_base()
+    ISWA_SWA,         // top-level is llama_kv_cache_iswa_context, cache = get_swa()
+    HYBRID_ATTN,      // top-level is llama_memory_hybrid_context, cache = get_attn()
+    HYBRID_ISWA_BASE, // top-level is llama_memory_hybrid_iswa_context, cache = get_attn()->get_base()
+    HYBRID_ISWA_SWA,  // top-level is llama_memory_hybrid_iswa_context, cache = get_attn()->get_swa()
+};
+
 class llm_graph_input_posmask : public llm_graph_input_i {
 public:
     llm_graph_input_posmask(
             const llama_cparams & cparams,
             const llama_kv_cache_context * mctx,
-            int32_t n_window) :
+            const llama_kv_cache * kv,
+            int32_t n_window,
+            llm_graph_posmask_role role = llm_graph_posmask_role::KV) :
+        n_window(n_window),
         cparams(cparams),
         mctx(mctx),
-        n_window(n_window) {
+        role(role),
+        kv(kv) {
     }
     ~llm_graph_input_posmask() = default;
 
@@ -412,6 +433,11 @@ public:
 
     const llama_cparams cparams;
     const llama_kv_cache_context * mctx;
+
+    // ws53 fix: sub-context role for resolving params.mctx in can_reuse (see
+    // llm_graph_posmask_role above) and the long-lived cache identity anchor
+    const llm_graph_posmask_role role;
+    const llama_kv_cache * kv;
 };
 
 // C3: graph builders additionally require causal_attn; C6: 1D positions, or
@@ -424,6 +450,11 @@ inline bool llm_graph_posmask_usable(
 // posmask (C6): free-function view of llama_ubatch::is_pos_text_only, for the
 // eligibility test TU and future callers. defined in llama-graph.cpp.
 bool posmask_ubatch_text_only(const llama_ubatch & ubatch);
+
+// posmask (ws53 fix): resolve a graph's top-level memory context to the kv
+// sub-context recorded by a posmask input's role. exported for unit tests.
+const llama_kv_cache_context * llama_graph_posmask_resolve_mctx(
+        llm_graph_posmask_role role, const llama_memory_context_i * top);
 
 // posmask (plans/posmask C3): eligibility predicate, exported for tests (leaf 00T).
 // normative form in plans/posmask/master.md as amended by C6 (no model-level
