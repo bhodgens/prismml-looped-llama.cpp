@@ -315,7 +315,7 @@ kvq precedent at :466-470.
 ## Completion Tracking Table
 | doc | status | commit |
 |---|---|---|
-| 00T | PENDING | |
+| 00T | TESTS_IN_PROGRESS - harness v3 committed 256696a3a; v2 sweep RETRACTED (CA-11); C5b blocked pending pad-edge fix + borg re-run (agent 00T-b dispatched 2026-12-05) | 256696a3a |
 | 01 | PENDING (blocked by C5b) | |
 | 02a | PENDING (blocked by 01 + C5b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
