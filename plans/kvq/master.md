@@ -456,6 +456,28 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   inputs are structural (24 per-slot state machines at T=3, digest H7/H8) + empirical gates (per-pass
   recall@1024 >= 0.9, pipelining cost < 30% of step). The ~22 GB/s figure is assumed - replace with a
   measured borg number once 04's timeline counters land.
+- CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
+  precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
+  ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
+  (canonical looped-omega0-socrates.gguf absent on host; documented 1548/1548 tensor-identical), 6 prompts,
+  CPU build + GPU smoke (V100, CUDA_VISIBLE_DEVICES=0). Precedent found: chat_02 diverges CPU-vs-GPU at the
+  final truncated token, deterministic PER BACKEND (5/5 identical reruns each side) - the identity gate must
+  compare per-backend (CPU leaves vs CPU baseline, GPU cells vs GPU baseline), never cross-backend.
+  borg pre-staged: ~/git/kvq-eval/ENV-REPORT.md (ROCm 7.2.1, hip:0=gfx1201 32CU, hip:1=gfx1151 20CU
+  integrated; WMMA probes pass on both archs, negative control fails as required; RAM tight - no builds
+  while measurement cells run).
+- CA-11 (orchestrator, 00T preaudit 2026-12-05): adversarial audit /Users/caimlas/kvq-audit/00T-preaudit.md
+  found CRITICAL defects in the first fidelity harness build; orchestrator verified the top claims against
+  the code. FIRST-SWEEP C5b NUMBERS ARE VOID. Required fixes before band authoring: (1) f16-vs-f32 capture
+  type confusion in sim_intercept_fa (test-kvq-fidelity.cpp:341-372); (2) cb_eval ask-time rewrite ordering
+  clobbered by cpy_k/cpy_v (:326-337 vs ggml-backend.cpp:1989-2014); (3) q8 floor cell vacuous - -ctk/-ctv
+  silently ignored (fidelity:681-709, band-sweep:42-43); (4) margin never computed, read from wrong side
+  (:47, :491-511, :596); (5) memory infeasibility at 128K/256K - dense per-position prob vectors, switch to
+  top-k sparse + tail mass; (6) metric must be query-Gram, not identity (:234-239, :377-382); (7) band-sweep
+  errexit bug at :63-64; (8) activation-proof counters not gated. AUDIT-PASSED components to keep: teacher
+  forcing, stubs byte-match C1/C3, kvq-ref.h vendor fidelity + MIT header, RED-BY-API integrity, eigh/gram
+  double precision. 00T is in a fix-and-rerun cycle under steering; C5b stays blocked until the re-run
+  passes orchestrator review against the audit file.
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
