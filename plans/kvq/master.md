@@ -467,6 +467,42 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   fails at open, ret -19 -> null deref; kernel log amdxdna_drm_open). Rule for ALL borg GPU waves: run ONE
   HIP process at a time, serialize even trivial probes; a probe segfaulting at first hipMalloc = check for a
   sibling process first. The standing llama-server predating the probes does NOT trigger it.
+- CA-13 (orchestrator, op-surface inventory 2026-12-05, /Users/caimlas/kvq-audit/op-surface-inventory.md):
+  41 edit sites / 24 files for GGML_OP_KVQ_ATTN+FIT; 12 mandatory for a CPU-green build. LOCKSTEP FACTS leaf
+  01 MUST honor: THREE static_asserts demand GGML_OP_COUNT==103 (ggml.c:1147, ggml.c:1265, ggml-rpc.h:14 -
+  the last also requires an RPC_PROTO_PATCH_VERSION bump or header-only consumers break); ggml-cpu.c has FOUR
+  per-op switches (dispatch :2153, n_tasks :2357, work-size :3104, abort-default :2571 - a missing work-size
+  case is silently fatal if the CPU forward uses wbuffer); CPU supports_op defaults TRUE for unknown ops
+  (ggml-cpu.cpp:485) so C6's 'CPU true for reference' must be made explicit, not accidental; RPC supports_op
+  returns true unconditionally - NEVER schedule kvq on RPC backends; openvino supports_op keys on
+  ggml_op_name() strings so the op name choice is load-bearing; backend-meta needs the vendor scalar-only
+  split-state carve-out (theirs-ggml-backend-meta.cpp:1126/:157); ONLY 16 i32 op_param slots exist
+  (GGML_MAX_OP_PARAMS=64, ggml.h:226) - C1b layout (5 fixed + 8 per-stream + 3 reserved) consumes all 16,
+  SCORE_TOPK's n_top/n_sink must fit reserved slots. STUB DRIFT (S8): kvq-stubs.h declares 3 pack_* functions
+  master C3 omits, and master C3's llama_kvq_table comment fields do not match the stub struct - leaf 01
+  byte-matches the STUB and fixes master via amendment. Link gap (S9): test-kvq-codec links only ggml; the
+  pack_*/codec symbols need a real TU on that link line (01 owns the tests/CMakeLists.txt edit or retains
+  the stub TU). No new .cpp in ggml-cpu/ or src/ without orchestrator CMake append (CA-4).
+- CA-14 (orchestrator, sm70 SIMT design 2026-12-05, /Users/caimlas/kvq-audit/sm70-simt-design.md): leaf 02b
+  design precursor. VERDICT LEAN: GO for SIMT coarse kernel with column groups; SIMT-only sm_70 with a perf
+  risk budget on coarse decode ALU; NO V100 mma fallback for precise kernels (Volta m8n8k4 fragment plumbing
+  not worth the precision-contract divergence). SIMT accumulates V in code-major order matching vendor
+  layout -> kvq_merge indexing reusable; adaptation REPORTED to 02a, never edited by 02b. Staging =
+  CA-12-verified uint2/uint synchronous LDS + NBUF=2 load-ahead. Precision = plain f32 ops over f16 loads,
+  explicit __float2half round sites, NMSE 2e-5 compatible. Risks: register pressure at N=48, uncoalesced
+  LDS gather, per-lane serial k-loops, lost cp.async overlap. 02b must add a coarse-vs-precise timing split
+  on V100 before freezing launch configs.
+- CA-15 (orchestrator, rebase surface 2026-12-05, /Users/caimlas/kvq-audit/rebase-surface.md): R4 inputs for
+  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts (looped-qwen35 tip is 4 commits ahead of the kvq
+  base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. kvq -> upstream/prism =
+  a FULL FORK MERGE (fork is 70 commits ahead, ~25 shared files diverged) - do not attempt as part of this
+  tree. Upstream is 41 commits / 8 days ahead of the kvq base. Collision matrix over kvq-owned files: 12
+  CLEAN, 11 fork-only (MISSING-UPSTREAM), 3 ACTIVE: ggml-backend.cpp + ggml-backend-impl.h (upstream
+  f53b886b1 2026-12-03 added a 266-line batched tensor copy API in leaf 04's copy-callback-early
+  neighborhood - the one true conflict risk), ggml-cuda.cu (3 commits since merge-base, upstream reshaping
+  the dispatch area), fattn.cu (0 since merge-base but densest 60d history; 02a's hook sits inside
+  ggml_cuda_get_best_fattn_kernel which upstream edited 2 days pre-base - textual risk rises with drift).
+  Leaf 07's rebase-plan section cites this doc; upstream refs locally ~1 day stale at analysis time.
 - CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
   precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
   ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
