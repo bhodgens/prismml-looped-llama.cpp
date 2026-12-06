@@ -467,13 +467,15 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
     }
     const int slot = g_stats.fa_seen % g_pass1_slots;
     g_stats.fa_seen++;
-    // new positions this ubatch wrote (cpy_k already done at ask=false)
-    const int new_rows = (int) L;
-    if (new_rows > 0) {
+    // rows this ubatch wrote (cpy_k already done at ask=false): [p0, min(n_kv, p0 + L))
+    // the looped graph fires several FA nodes per ubatch (layer x pass); they all see the
+    // same L, so only the observation whose view extends past the captured frontier appends
+    const int row_end = (int) std::min<int64_t>(n_kv, p0 + L);
+    {
         const int row0 = g_cap.n_pos; // append at the current end
-        const int n_real = std::min<int>(new_rows, std::max(0, g_real_tokens - row0)); // skip pad rows
+        const int n_real = std::min(row_end, g_real_tokens) - row0; // skip pad rows
         if (n_real <= 0) {
-            return false; // pad-only ubatch (nothing real to capture)
+            return false; // pad rows only, or rows already captured by an earlier FA node
         }
         for (int64_t g = 0; g < G; g++) {
             auto & krows = g_cap.k[(size_t) slot*G + g];
