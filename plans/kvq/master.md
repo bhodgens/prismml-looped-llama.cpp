@@ -323,7 +323,7 @@ kvq precedent at :466-470.
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
 | 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
 | 06 | PENDING (blocked by 02a, 02b, 04) | |
-| 07 | REVIEWED + COMMITTED (540d6124d + 7ba9c8743); parity/perf/recall scripts + docs + NOTICE landed; local tiny tier green (P1+P4); remote cells scripted for orchestrator launch; 7 discovered issues recorded | 540d6124d |
+| 07 | PENDING | |
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
 Gate rule: implementation children stay PENDING until 00T reaches TESTS_VALIDATED AND the C5b amendment
 line exists in Contract Amendments.
@@ -431,6 +431,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   sim KLD/top-1 number enters the band. Open diagnostic: why build_attn built 1 FA node per decode
   ubatch on the looped graph (suspect: FA-node count is per pass-0 visit, or posmask 'nodev' decline
   alters graph shape on CPU).
+- CA-22 (orchestrator, FA-capture resolution 2026-12-06): CA-21's open diagnostic SOLVED - it was a
+  harness dispatch bug, not a graph bug. The looped graph builds one FA node per (full-attn layer,
+  pass) per ubatch; with cparams.cb_eval the sched walks each split PER NODE (ggml-backend.cpp
+  :2016-2045) and BREAKS the node loop when a post-eval (ask=false) callback returns false
+  (:2040-2042). The old cap_cb/sim2_cb returned false on every ask=false path -> first FA node's
+  post-eval killed the walk -> 1 observation per ubatch -> 1 slot captured -> byte-identical dump
+  (CA-21's symptom). Fix 34fe6faf6: return true on every ask=false path; per-slot capture frontier
+  keyed on the slot's own row count; --ubatch knob added. Local validation: tiny looped fixture now
+  reports 5 FA nodes/ubatch (was 1), observations scale with ubatches x passes, activation counters
+  green, sim-vs-f16ref KLD 1.6e-07 (nonzero, near-tie as expected at 1b/2b on 64 tokens). Borg
+  32K re-run CONFIRMS: 'sim: 24 FA nodes per ubatch' (16 full-attn layers x pass structure + sinks).
+  A gcc build break en route (missing <stdexcept> in llama-kvq-pool.cpp) fixed e46da226b. The
+  model-band-vacuous state is OVER: the re-run (ctx32768.kvqsim2.ndjson, STATUS32B) will produce the
+  first real whole-model sim KLD/top-1 for C5b confirmation.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
