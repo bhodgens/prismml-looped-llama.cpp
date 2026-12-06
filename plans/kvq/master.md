@@ -535,10 +535,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 - CA-18 (orchestrator, wave-D feasibility 2026-12-05, borg ENV-REPORT.md 'wave-D feasibility'): R9700
   31.86 GiB usable; weights looped-omega0-vendorhead 6.1 GiB. ALL kvq cells FIT at 128K/256K (device 8.4-10
   GiB, host pages 5-15.1 GiB of 80 available). MARGINAL: dense f16-KV baseline at 256K/T=3 (31.60 GiB,
-  +0.26 headroom vs graph allowance - plan q8_0-KV fallback baseline). H2D probe DEFERRED - the standing
+  +0.26 headroom vs graph GPU allowance - plan q8_0-KV fallback baseline). H2D probe DEFERRED - the standing
   llama-server holds KFD and the one-process rule outranks the probe; CA-9's ~22 GB/s stays an estimate
   unless measured in a no-server window. No mtphead* GGUF exists on borg (only vendorhead + socrates +
   Bonsai base) - wave-D gates naming mtphead need it built/uploaded first.
+- CA-19 (orchestrator, user directive 2026-12-06): the socrates V100 cards are IN USE by another workload -
+  the V100 is OFF-LIMITS for all kvq cells this session. Impacted cells re-scoped: WS47 regression cell
+  (07), leaf 02b sm_70 F5 test cells, and the V100 informative leg of the R1/R3 perf matrix are DEFERRED
+  until the user clears the card. R9700 (borg) remains the first-class perf gate per #9 and is unaffected.
+  CPU-only work on socrates is unaffected. Any leaf brief that names a V100 cell carries this deferral.
 - CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
   precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
   ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
