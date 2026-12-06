@@ -316,7 +316,7 @@ kvq precedent at :466-470.
 | doc | status | commit |
 |---|---|---|
 | 00T | REVIEWED - harness v3 + probe fix 08d153d54; C5b PROVISIONAL pasted (floor-anchored); sim cells pending crash fix (00T follow-up lane); OQ5 answered: vendor CPU ref vs CUDA = statistical only | 256696a3a + 08d153d54 |
-| 01 | IN_PROGRESS (wave A dispatched 2026-12-06; C5b provisional satisfied per amendment - kernel leaves stay blocked) | |
+| 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
 | 02a | PENDING (blocked by 01 + C5b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
 | 03 | PENDING (blocked by 01) | |
