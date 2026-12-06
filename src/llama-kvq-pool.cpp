@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 
 // kvq (plans/kvq C2, leaf 04). Pool of chunk pages of the host side of the
