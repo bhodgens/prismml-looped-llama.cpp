@@ -444,6 +444,9 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
         g_stats.fa_total++;
         return true; // request post-eval observation
     }
+    if (g_pass1_slots == 0) {
+        return false; // probe decode: slot count unknown yet, capture state is empty
+    }
     ggml_tensor * k = t->src[1]; // [D, n_kv, G] f16 view, post-permute
     ggml_tensor * v = t->src[2]; // [D, n_kv, G] f16 view, post-permute
     ggml_tensor * q = t->src[0]; // [D, L, H] f32 view
@@ -484,14 +487,16 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
         const int chunk_rows = g_cfg.chunk;
         for (int64_t h = 0; h < q->ne[2]; h++) {
             const int64_t g = h / (q->ne[2] / G);
-            const int c = (int) (p0 / chunk_rows);
-            auto & acc = qgram_acc(slot, c, g);
-            std::vector<float> qrow(D);
-                for (int64_t lp = 0; lp < L; lp++) {
+            for (int64_t lp = 0; lp < L; lp++) {
                 std::vector<float> qrow(D);
                 std::vector<char> qraw(ggml_nbytes(q));
                 ggml_backend_tensor_get(q, qraw.data(), 0, ggml_nbytes(q));
                 std::memcpy(qrow.data(), qraw.data() + lp*q->nb[1] + h*q->nb[2], (size_t) D*sizeof(float));
+                // owning chunk by real row position; p0 drifts on looped graphs
+                // because each loop pass appends rows again
+                int c = (int)((row0 + lp) / chunk_rows);
+                c = std::min(c, g_maxchunks - 1);
+                auto & acc = qgram_acc(slot, c, (int) g);
                 for (int64_t i = 0; i < D; i++) {
                     const float qi = qrow[(size_t) i];
                     if (qi == 0.0f) continue;

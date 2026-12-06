@@ -8476,6 +8476,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
     /* .supports_flash_attn_posmask = */ ggml_backend_cuda_device_supports_flash_attn_posmask,
+    /* .supports_kvq_attn       = */ NULL, // kvq kernels land in 02a/02b; CUDA must stay false until then
 };
 
 // backend reg

@@ -800,6 +800,17 @@ bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t device) {
     return false;
 }
 
+bool ggml_backend_dev_supports_kvq_attn(ggml_backend_dev_t device) {
+    GGML_ASSERT(device);
+    // default false: a device must opt in via the reg iface (CPU ref forward;
+    // CUDA/HIP after 02a/02b/06). RPC never claims it (plans/kvq CA-13).
+    if (device->iface.supports_kvq_attn != NULL) {
+        return device->iface.supports_kvq_attn(device);
+    }
+
+    return false;
+}
+
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {

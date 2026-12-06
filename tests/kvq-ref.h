@@ -32,16 +32,19 @@
 #if __has_include("../src/llama-kvq-codec.h")
 #define KVQ_REF_API_AVAILABLE 1
 #include "../src/llama-kvq-codec.h"
-#include "../src/llama-kvq-pack.h"
+#if defined(GGML_KVQ_API)
+#define KVQ_API_AVAILABLE 1 // same flip marker as kvq-stubs.h (leaf 01 landed)
+#endif
 #else
 #define KVQ_REF_API_AVAILABLE 0
 
 #include "kvq-stubs/kvq-stubs.h"
+#endif // KVQ_REF_API_AVAILABLE
+
+// ---- helpers shared by both flavors ----
 
 #define KVQ_GGML_ASSERT(x) \
     do { if (!(x)) { fprintf(stderr, "kvq-ref assertion failed: %s\n", #x); abort(); } } while (0)
-
-// llama_kvq_table comes from kvq-stubs.h (single definition site).
 
 // step in units of sigma of the MSE-optimal uniform quantizer for a Gaussian, by bits (Max 1960)
 static const float kvq_gauss_step[9] = { 0.0f, 1.596f, 0.9957f, 0.5860f, 0.3352f, 0.1881f, 0.1041f, 0.0569f, 0.0308f };
@@ -68,6 +71,9 @@ static void kvq_parallel_for(int64_t n, int n_threads, const F & f) {
         w.join();
     }
 }
+
+#if !KVQ_REF_API_AVAILABLE
+// llama_kvq_table comes from kvq-stubs.h (single definition site).
 
 // part[i*n + j], j >= i, = sum over the rows [r0, r1) of x[r][i] x[r][j] in float, in row order (the lower triangle is undefined)
 static void kvq_gram_block(const float * x, int64_t r0, int64_t r1, int32_t n, int64_t stride, float * part) {
@@ -678,6 +684,25 @@ static void kvq_ref_quantize_tab(llama_kvq_table & t) {
 }
 
 #endif // KVQ_REF_API_AVAILABLE
+
+// quantize t.inv in place to the i8 per-component-scale grid the op reads,
+// folding the scale into step (so kvq_ref_decode afterwards = op decode)
+static void kvq_ref_quantize_tab(llama_kvq_table & t) {
+    for (int c = 0; c < t.n; c++) {
+        float * row = t.inv.data() + (size_t) c*t.n;
+        float mx = 0.0f;
+        for (int i = 0; i < t.n; i++) {
+            mx = std::max(mx, std::fabs(row[i]));
+        }
+        const float scale = mx/127.0f;
+        for (int i = 0; i < t.n; i++) {
+            row[i] = mx > 0.0f ? std::nearbyint(row[i]/scale) : 0.0f; // the i8 integer the op reads
+        }
+        if (t.bits[c]) {
+            t.step[c] *= scale;
+        }
+    }
+}
 
 // ---- reference fit/encode/decode (vendor kvq-ref.h bodies, verbatim where
 // ---- unchanged; they call the C3 functions above in either flavor) ----

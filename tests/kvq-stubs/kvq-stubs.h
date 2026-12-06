@@ -19,8 +19,9 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
-// flip marker: leaf 01 defines GGML_OP_KVQ_ATTN in ggml/include/ggml.h
-#if defined(GGML_OP_KVQ_ATTN)
+// flip marker: leaf 01 defines GGML_KVQ_API in ggml/include/ggml.h
+// (a #define - enum values are not visible to the preprocessor)
+#if defined(GGML_KVQ_API)
 #define KVQ_API_AVAILABLE 1
 #else
 #define KVQ_API_AVAILABLE 0

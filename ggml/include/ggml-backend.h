@@ -199,6 +199,11 @@ extern "C" {
     // path actually derives visibility from src[6]/src[7] (CUDA/HIP, 02a/02b).
     GGML_API bool                          ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t device);
 
+    // kvq capability (plans/kvq C6): true only where a real GGML_OP_KVQ_ATTN
+    // kernel exists. CPU true for the reference forward (tests, never llama
+    // runtime routing); CUDA/HIP flip in 02a/02b/06.
+    GGML_API bool                          ggml_backend_dev_supports_kvq_attn(ggml_backend_dev_t device);
+
     //
     // Backend (reg)
     //

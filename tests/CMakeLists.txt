@@ -460,19 +460,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-llama-posmask-mrope PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
-# kvq leaf 00T test gate (plans/kvq/). Codec cases assert against the ported
-# vendor CPU reference (tests/kvq-ref.h); C1 rows are RED-BY-API through the
-# stubs (tests/kvq-stubs/) until leaf 01 flips KVQ_API_AVAILABLE, then the
-# stub TU compiles away and the tests exercise the real op.
-llama_build_and_test(test-kvq-codec.cpp kvq-stubs/kvq-stubs.cpp
+# kvq leaf 00T test gate (plans/kvq/). Leaf 01 landed the real headers, so
+# KVQ_API_AVAILABLE flips and the stub TU compiles away; the codec symbols
+# come from the production TU (src/llama-kvq-codec.cpp, CA-4 orchestrator
+# append to LLAMA_CORE_SOURCES pending - linked directly here meanwhile).
+llama_build_and_test(test-kvq-codec.cpp ../src/llama-kvq-codec.cpp
     LABEL kvq LINK ggml)
-target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set_source_files_properties(test-kvq-codec.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
 
 # kvq leaf 00T fidelity harness (dump/compare/self-test + simulated-kvq mode)
-llama_build_and_test(test-kvq-fidelity.cpp
+# kvq-ref.h defers to the production codec (leaf 01), so the codec TU rides
+# the link line until the orchestrator appends it to LLAMA_CORE_SOURCES (CA-4).
+llama_build_and_test(test-kvq-fidelity.cpp ../src/llama-kvq-codec.cpp
     LABEL kvq LINK llama-common)
-target_include_directories(test-kvq-fidelity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(test-kvq-fidelity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set_source_files_properties(test-kvq-fidelity.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
 
 if (TARGET gguf-model-data)

@@ -20,7 +20,9 @@
 
 #include "kvq-ref.h"
 
+#if !KVQ_API_AVAILABLE
 #include "kvq-stubs/kvq-stubs.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
