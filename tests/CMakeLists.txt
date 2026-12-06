@@ -454,6 +454,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL posmask LINK llama)
     target_include_directories(test-llama-posmask-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # kvq leaf 03 (F6): eligibility predicate table; links the real llama lib
+    # (the predicate lives in llama-graph.cpp, no stubs needed after leaf 01)
+    llama_build_and_test(test-llama-kvq-eligibility.cpp
+        LABEL kvq LINK llama)
+    target_include_directories(test-llama-kvq-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
     # posmask leaf 05 (C6): text-only ubatch check + sticky vision degrade units
     llama_build_and_test(test-llama-posmask-mrope.cpp posmask-stubs/posmask-stubs.cpp
         LABEL posmask LINK llama)

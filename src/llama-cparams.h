@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-hparams.h"  // LLAMA_MAX_LAYERS
+#include "llama-kvq-params.h"
 #include "llama.h"
 
 #include <array>
@@ -84,4 +85,13 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    // kvq (plans/kvq C4): opt-in deep-context mode, default OFF. R8: with
+    // kvq.enabled false every path below is untouched.
+    llama_kvq_params kvq;
+
+    // kvq (CA-7 surprise 1): loop replay pass count of the active graph build.
+    // No existing field carried it (the loop overlay only expands hparams at
+    // load); the looped graph ctor sets it before any attention layer builds.
+    int32_t loop_passes = 1;
 };

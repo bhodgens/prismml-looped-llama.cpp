@@ -462,6 +462,15 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     passes = (int) t;
     LLAMA_LOG_INFO("%s: looped graph passes = %d\n", __func__, passes);
 
+    // kvq (CA-7 surprise 1): plumb the pass count into cparams before any
+    // attention layer builds so the eligibility predicate can refuse T>=2.
+    // mutable cparams: llm_graph_context holds a const ref to the live struct
+    const_cast<llama_cparams &>(cparams).loop_passes = passes;
+    if (cparams.kvq.enabled && passes != 1) {
+        LLAMA_LOG_INFO("%s: kvq refused, loop passes = %d (T=1 only until leaf 05)\n",
+                __func__, passes);
+    }
+
     // per spec section 3: max_slot = T_max - 2 when configured, pass slots clamp
     const uint32_t span = m.cfg.end - m.cfg.start;
     const int max_slot = m.cfg.count >= 2 ? (int) m.cfg.count - 2 : 0;
@@ -735,6 +744,12 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cu
     const uint32_t span = m.cfg.end - m.cfg.start;
     const int n_phys_l = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
     const int base = pass == 0 ? (int) m.cfg.start : n_phys_l + (pass - 1) * (int) span;
+
+    // kvq (CA-7 surprise 1): the per-slot build path refuses too, matching the
+    // main eligibility check; keep this a no-op when kvq is off.
+    if (cparams.kvq.enabled && cparams.loop_passes != 1) {
+        LLAMA_LOG_INFO("%s: kvq refused at per-slot build, pass = %d\n", __func__, pass);
+    }
 
     for (uint32_t i = 0; i < span; ++i) {
         const int il = base + (int) i;

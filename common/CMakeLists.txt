@@ -240,6 +240,8 @@ if (LLAMA_DSPARK_MARKOV_METAL)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+# kvq (CA-4): llama-common compiles ../src/llama-kvq-params.h via common.h
+target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a

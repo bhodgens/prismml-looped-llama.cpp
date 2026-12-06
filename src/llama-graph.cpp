@@ -69,6 +69,61 @@ bool posmask_ubatch_text_only(const llama_ubatch & ubatch) {
     return ubatch.is_pos_text_only();
 }
 
+// kvq (plans/kvq C4): normative eligibility predicate. env kill-switch uses the
+// same static-once getenv-presence pattern as posmask above.
+bool llama_graph_kvq_eligible(const llama_cparams & cparams,
+                              const llama_model & model,
+                              ggml_backend_dev_t dev) {
+    // default-OFF doctrine: no flag, no kvq anywhere
+    if (!cparams.kvq.enabled) {
+        return false;
+    }
+
+    // stage-1 is VRAM-only (04 owns the host tier)
+    if (cparams.kvq.tier != LLAMA_KVQ_TIER_VRAM) {
+        return false;
+    }
+
+    // env kill-switch (getenv presence, LLAMA_ATTN_POS_MASK_DISABLE pattern)
+    if (getenv("LLAMA_KVQ_DISABLE") != nullptr) {
+        return false;
+    }
+
+    if (!cparams.flash_attn) {
+        return false;
+    }
+
+    if (!cparams.causal_attn) {
+        return false;
+    }
+
+    // OQ4: hard-refuse multi-seq
+    if (cparams.n_seq_max != 1) {
+        return false;
+    }
+
+    // CA-7 surprise 1: T>=2 replay is refused until leaf 05's redesign
+    if (cparams.loop_passes != 1) {
+        return false;
+    }
+
+    const uint32_t hd = model.hparams.n_embd_head_k();
+    if (hd != 128 && hd != 256) {
+        return false;
+    }
+
+    // CPU serves the reference forward in tests only, never llama runtime
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+
+    if (!ggml_backend_dev_supports_kvq_attn(dev)) {
+        return false;
+    }
+
+    return true;
+}
+
 void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -3255,6 +3310,36 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_posmask = use_flash_attn && kpos != nullptr && qpos != nullptr && n_stream == 1 &&
         k->ne[1] == kpos->ne[0] && q->ne[1] == qpos->ne[0];
 
+    // kvq (CA-7 surprise 3): the cb_eval backup sched (llama-context.cpp) registers
+    // no copy callback, so kvq fit/trigger nodes never fire in eval graphs - fine,
+    // kvq graphs are not eval graphs; documented here, no guard in this leaf.
+    // kvq (C4/C6): stage-1 builds NO kvq node - the store (04) owns the device-side
+    // code tensors. Eligibility is still evaluated here so the F6/elig logging and
+    // the T>=2/MTP refusals hold with only flags present; when the predicate says
+    // eligible but the op is not yet backed on the device, the dense FA below runs
+    // (the kvq-store branch is a no-op stub until leaf 04).
+    // kvq (CA-7 surprise 3): the cb_eval backup sched (llama-context.cpp) registers
+    // no copy callback, so kvq fit/trigger nodes never fire in eval graphs - fine,
+    // kvq graphs are not eval graphs; documented here, no guard in this leaf.
+    // kvq (C4/C6): stage-1 builds NO kvq node - the store (04) owns the device-side
+    // code tensors, so the kvq-store branch here is a no-op stub. When eligible but
+    // the op is unbacked (02a/02b/06 pending), the dense FA below runs byte-identical
+    // to today's cache path.
+    if (pm_dev != nullptr) {
+        const auto * mctx_hyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
+        const auto * mctx_kv  = dynamic_cast<const llama_kv_cache_context *>(mctx);
+        const llama_model * m_kvq = nullptr;
+        if (mctx_hyb != nullptr) {
+            m_kvq = &mctx_hyb->get_attn()->get_model();
+        } else if (mctx_kv != nullptr) {
+            m_kvq = &mctx_kv->get_model();
+        }
+        if (m_kvq != nullptr && llama_graph_kvq_eligible(cparams, *m_kvq, pm_dev)) {
+            // store integration point (leaf 04): build ggml_kvq_attn over the store's
+            // packed codes + tail views, then probe the FINAL node with
+            // ggml_backend_dev_supports_op (C3b lesson) and rebuild dense on decline
+        }
+    }
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 

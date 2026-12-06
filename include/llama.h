@@ -413,6 +413,20 @@ extern "C" {
         const char * path_kv_mean_center;
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
 
+        // kvq (plans/kvq C4): opt-in two-tier KV mode; mirrored into llama_cparams::kvq
+        // by common_context_params_to_llama. Keep the pointer form out of the public C
+        // struct: fields arrive as scalars until the host tier (04) needs more.
+        int32_t kvq_enabled;      // 0 = off (default), nonzero = --kvq
+        int32_t kvq_tier;         // llama_kvq_tier value (default 2 = host)
+        int32_t kvq_bits_k;       // average K bits (default 2)
+        int32_t kvq_bits_v;       // average V bits (default 1)
+        int32_t kvq_chunk_rows;   // rows per chunk (default 8192)
+        int32_t kvq_resident_cap; // resident LRU rows (default 4096)
+        int32_t kvq_n_sink;       // attention sink rows (default 4)
+        int32_t kvq_lead;         // lookahead chunks (default 2)
+        int32_t kvq_prefetch_n;   // prefetch window rows (default 1024)
+        int32_t kvq_max_batch;    // spec-verify ubatch width (default 8)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

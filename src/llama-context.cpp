@@ -338,6 +338,19 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
+    // kvq (plans/kvq C4): mirror the public scalars into the internal params.
+    // loop_passes stays 1 here; the looped graph ctor overwrites it per build.
+    cparams.kvq.enabled      = params.kvq_enabled != 0;
+    cparams.kvq.tier         = params.kvq_tier;
+    cparams.kvq.bits_k       = params.kvq_bits_k;
+    cparams.kvq.bits_v       = params.kvq_bits_v;
+    cparams.kvq.chunk_rows   = params.kvq_chunk_rows;
+    cparams.kvq.resident_cap = params.kvq_resident_cap;
+    cparams.kvq.n_sink       = params.kvq_n_sink;
+    cparams.kvq.lead         = params.kvq_lead;
+    cparams.kvq.prefetch_n   = params.kvq_prefetch_n;
+    cparams.kvq.max_batch    = params.kvq_max_batch;
+
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = false;
@@ -4611,6 +4624,16 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.path_kv_mean_center         =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
+        /*.kvq_enabled                 =*/ 0,
+        /*.kvq_tier                    =*/ 2,    // LLAMA_KVQ_TIER_HOST
+        /*.kvq_bits_k                  =*/ 2,
+        /*.kvq_bits_v                  =*/ 1,
+        /*.kvq_chunk_rows              =*/ 8192,
+        /*.kvq_resident_cap            =*/ 4096,
+        /*.kvq_n_sink                  =*/ 4,
+        /*.kvq_lead                    =*/ 2,
+        /*.kvq_prefetch_n              =*/ 1024,
+        /*.kvq_max_batch               =*/ 8,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

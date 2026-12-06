@@ -433,6 +433,16 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev);
 
+// kvq (plans/kvq C4): eligibility predicate, exported for tests (F6 table).
+// engages only when ALL true: --kvq on, env unset (LLAMA_KVQ_DISABLE), FA on,
+// causal, n_seq_max == 1 (OQ4 hard-refuse), VRAM tier, head_dim in {128, 256},
+// loop passes == 1 (T>=2 refusal, CA-7). GPU nodes additionally need the C6
+// per-node probe (build path); CPU never serves kvq at runtime, so dev is a
+// non-CPU device when this returns true.
+bool llama_graph_kvq_eligible(const llama_cparams & cparams,
+                              const llama_model & model,
+                              ggml_backend_dev_t dev);
+
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 public:
     llm_graph_input_attn_no_cache(const llama_hparams & hparams, const llama_cparams & cparams) :
