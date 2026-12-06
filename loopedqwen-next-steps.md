@@ -6,6 +6,45 @@ verdict, the FA-on CUDA quality tables, the "pending WS32" markers, the
 82%-dequant and 43%-launch-gap claims). Report files cited inline live at
 /Users/caimlas/loopedqwen-*.md and /Users/caimlas/{r9700-window,amd-build}.md.
 
+## CORRECTIONS (2026-12-06, ws53-ws57) - read before quoting anything below
+
+The consolidated state above predates five measurement waves. Changes that
+supersede it:
+
+1. QUALITY CLAIM RETIRED: "depth improves quality on AMD" was a cross-build
+   artifact. ws57 ran the whole ladder on ONE build (5e76c7e72, posmask on,
+   executed-test grading): Strix vanilla 18/20, T=1 18/20, T=2 17/20, T=3 17/20
+   (no MTP); T=2+MTP 16/20, T=3+MTP 15/20. Depth and MTP COST quality on AMD
+   HIP. MTP remains a speed lever only (~1.5-2x tg there).
+   Report: /Users/caimlas/loopedqwen-ws57-strix.md
+2. V100 SHIP CELL UPDATED: the fixed binary (rms clamp c867e0fd5 + posmask
+   reuse fix 2afb5102a) measures T=3+MTP 17/20 at -fa on + BATCH_INVARIANT,
+   0 poisons (ws55 g5-grade PASS_COUNT 17, re-verified). The 13/20 ws47 row
+   and the 12/20 FA-off rows are stale. V100 vanilla baseline = 16/20 (ws56,
+   both FA arms agree). So on V100, looped T=3+MTP now BEATS vanilla (17>16)
+   - the one live quality-from-depth data point, from bug fixes not passes.
+   Reports: /Users/caimlas/loopedqwen-ws55-regate.md, -ws56-vanilla.md
+3. "BEST ROW ON ANY BACKEND" now ties: R9700 17/20 (ws47) and V100 17/20
+   (ws55) are equal; hip:0 has no vanilla baseline (GPU held by Strata since
+   ws56), so R9700 numbers are unverified-on-current-build. ws57's Strix
+   vanilla 18/20 is the highest single number measured on this rig.
+4. BYTE-IDENTITY SCOPED: T=1 == stock at token level holds on CUDA and Metal.
+   On HIP it holds at PASS-SET level only; token streams diverge from stock
+   ~token 20-60, deterministically (ws57 finding - candidate HIP follow-up
+   issue).
+5. POSMASK SHIPS: on by default CUDA+HIP for text-only sessions incl. the
+   MRoPE ship files (C6); vision spans latch dense. Perf: tg -0.1/+0.1%,
+   pp -0.5..-3.4% (grows with ctx, no sign flip), buffer -7.97 MiB.
+6. PREFILL NUMBERS REPLACED by ws56 at HEAD: V100 stock pp2048 ub2048
+   1042.5 t/s (old 598-935 rows were shorter-prompt/older-build); the
+   "+8-9% draft-skip" claim does NOT reproduce (neutral); q8_0 KV on V100 is
+   a 2-5% speed LOSS (capacity-only, like Metal). R9700 955/725 = PT-planar
+   window, unreproducible while hip:0 busy; Strix current-build ladder:
+   stock 359, T1 358, T2 282, T3 234 (pp2048 ub2048).
+   Reports: /Users/caimlas/loopedqwen-ws56-prefill.md, -ws56-amd.md
+Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
+and the defect-history sections remain accurate.
+
 ## Objective
 
 Ship the best depth (T=2/T=3) + MTP spec decode, with NO draft-acceptance
