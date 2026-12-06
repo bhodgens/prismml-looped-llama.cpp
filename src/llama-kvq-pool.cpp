@@ -127,7 +127,7 @@ int32_t llama_kvq_pool::trim() {
                 n_commit++;
             }
         } else { // queued, nobody took it: drop as soon as allocated
-            drop[p] = 1;
+            drop[p] = 1; // the worker's post-alloc kill check does the free
         }
         n++;
     }
@@ -140,7 +140,7 @@ int32_t llama_kvq_pool::trim() {
 
 void llama_kvq_pool::wait_frees() {
     std::unique_lock<std::mutex> lk(m);
-    cv_done.wait(lk, [&]() { return todo_free.empty() && n_freeing == 0 && todo.empty() && n_commit == 0; });
+    cv_done.wait(lk, [&]() { return todo_free.empty() && n_freeing == 0 && todo.empty() && n_commit == 0 && n_inflight == 0; });
 }
 
 void llama_kvq_pool::queue(int32_t page) {
@@ -282,22 +282,30 @@ void llama_kvq_pool::run() {
 
         const bool is_drop = drop[p];
         bool ok = true;
+        n_inflight++;
         if (!is_drop) {
             ok = alloc_now(p);
             cv_done.notify_all();
         }
+        n_inflight--;
         lk.lock();
+        // re-read drop: trim may have marked the page while alloc_now held the
+        // lock released; keep the flag until the kill decision below so the
+        // in-flight alloc is freed, not left READY
+        const bool kill = is_drop || drop[p] || !ok;
         drop[p] = 0;
-        n_commit--;
-        if (is_drop || !ok) {
-            // freeing goes after the allocations (the device syncs)
-            if (is_drop) {
-                // went ready between the trim and here, or never: free either way
-                lk.unlock();
-                free_now(p);
-                lk.lock();
-                cv_done.notify_all();
-            } else {
+        if (kill) {
+            // freeing goes after the allocations (the device syncs); keep the
+            // page committed until the free lands so wait_frees cannot return
+            // while a READY page still exists
+            lk.unlock();
+            free_now(p);
+            lk.lock();
+            cv_done.notify_all();
+            n_commit--;
+        } else {
+            n_commit--;
+            if (!ok) {
                 todo_free.push_back(p);
             }
         }

@@ -137,6 +137,7 @@ private:
     std::deque<int32_t>     todo;              // pages to allocate (or to drop)
     std::deque<int32_t>     todo_free;         // pages to free, after the allocations
     int32_t                 n_freeing = 0;     // frees in flight on the thread
+    int32_t                 n_inflight = 0;    // allocs in flight on the thread (lock released)
     bool                    stop = false;
     int32_t                 n_commit = 0;      // pages that are queued, ready or being freed
     stats                   stat;
