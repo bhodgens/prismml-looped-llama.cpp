@@ -42,6 +42,7 @@ supersede it:
    window, unreproducible while hip:0 busy; Strix current-build ladder:
    stock 359, T1 358, T2 282, T3 234 (pp2048 ub2048).
    Reports: /Users/caimlas/loopedqwen-ws56-prefill.md, -ws56-amd.md
+7. HARNESS NOTE: the n=20 set is 18 easy + 2 medium (verified in dataset); v2 harness + easy75 set at tools/lcb-harness/ (grader 4 outcomes, sign-test compare); all /20 quality rows in this doc predate the label fix.
 Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
 and the defect-history sections remain accurate.
 
