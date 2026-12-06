@@ -789,7 +789,7 @@ static int run_sim(const dump_params & dp) {
     // count FA nodes per ubatch first (one 1-token probe decode)
     {
         common_batch probe(ctx1);
-        probe.add(toks[0], 0, { 0 }, false);
+        probe.add(toks[0], 0, { 0 }, true); // outputs=true: outputs=false gives n_outputs=0 and a zero-row out_ids get_rows SIGFPE on the looped graph
         g_stats.fa_total = 0;
         if (llama_process(ctx1, LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) {
             fprintf(stderr, "probe decode failed\n");
