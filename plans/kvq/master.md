@@ -315,8 +315,8 @@ kvq precedent at :466-470.
 ## Completion Tracking Table
 | doc | status | commit |
 |---|---|---|
-| 00T | TESTS_IN_PROGRESS - harness v3 committed 256696a3a; v2 sweep RETRACTED (CA-11); C5b blocked pending pad-edge fix + borg re-run (agent 00T-b dispatched 2026-12-05) | 256696a3a |
-| 01 | PENDING (blocked by C5b) | |
+| 00T | REVIEWED - harness v3 + probe fix 08d153d54; C5b PROVISIONAL pasted (floor-anchored); sim cells pending crash fix (00T follow-up lane); OQ5 answered: vendor CPU ref vs CUDA = statistical only | 256696a3a + 08d153d54 |
+| 01 | IN_PROGRESS (wave A dispatched 2026-12-06; C5b provisional satisfied per amendment - kernel leaves stay blocked) | |
 | 02a | PENDING (blocked by 01 + C5b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
 | 03 | PENDING (blocked by 01) | |
@@ -388,10 +388,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
 (record C1b after leaf 01; C5b after leaf 00T; CA-* rows as leaves discover them)
-- C5b: KLD_MAX = TBD (00T), TOP1_MIN = TBD (00T), MARGIN_MAX = TBD (00T). Kernel leaves BLOCKED until this
-  line reads real numbers. Proposal to test first (from #9 + posmask C5): KLD_MAX = our WS50 MTP drift floor
-  (measure it on the same harness as a control cell), TOP1_MIN = 0.97, MARGIN_MAX = 2x dense fa-on/fa-off
-  noise floor.
+- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [PROVISIONAL - floor-anchored only; sim cells
+  SIGFPE/SIGSEGV-blocked, see kvq-audit/band/kvq-band.json]. Justification (validated cells only): the
+  32K q8_0-vs-f16 floor is KLD 0.000760 / top1 0.9969 (102 flips / 32768) / max pre-flip margin 11.60
+  (p99.9 = 4.25; 128K partial confirms, max 12.18); 0.005 sits 6.6x above the floor and 1.6x below the
+  vendor's demonstrated-acceptable 0.0082 on THEIR model; 0.99 admits ~3x floor flip rate while holding
+  99% trajectory agreement; 12.0 bounds flips to this model's observed near-tie envelope (a floor flip at
+  margin 11.6 exists, so the margin gate is load-bearing). NOT frozen from sim data: the K2V1 codec
+  contribution is UNMEASURED - sim crashed in the harness probe decode (zero-row out_ids get_rows,
+  n_outputs=0; probe fix 08d153d54 applied, residual SIGSEGV under debug). Kernel leaves (02a/02b/06)
+  MUST NOT treat C5b as final until the 32K/128K sim cells re-run green (fix lane: probe row output=true
+  variant or grade pass-2 vs the pass-1 dump). Leaf 01 (ggml op + CPU codec) is NOT gated on sim cells:
+  it defines the ops the sim consumes and its gate tests are the codec cases. STOP branch NOT fired: no
+  sim evidence of top1 < 0.90; floor shows quantization-robust. Pending follow-ups in order: (1) sim
+  crash fix + 32K sim cell, (2) 128K q8kv floor dump + compare (f16ref partial 81921/131072 preserved at
+  borg ~/git/kvq-eval/band/ctx131072.f16ref.PARTIAL-81921.ndjson), (3) 128K sim cell, (4) CA-2
+  posmask-coexistence numeric cell, (5) OQ1/OQ2 from sim fit output.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
