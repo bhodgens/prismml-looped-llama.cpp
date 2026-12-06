@@ -539,11 +539,11 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   llama-server holds KFD and the one-process rule outranks the probe; CA-9's ~22 GB/s stays an estimate
   unless measured in a no-server window. No mtphead* GGUF exists on borg (only vendorhead + socrates +
   Bonsai base) - wave-D gates naming mtphead need it built/uploaded first.
-- CA-19 (orchestrator, user directive 2026-12-06): the socrates V100 cards are IN USE by another workload -
-  the V100 is OFF-LIMITS for all kvq cells this session. Impacted cells re-scoped: WS47 regression cell
-  (07), leaf 02b sm_70 F5 test cells, and the V100 informative leg of the R1/R3 perf matrix are DEFERRED
-  until the user clears the card. R9700 (borg) remains the first-class perf gate per #9 and is unaffected.
-  CPU-only work on socrates is unaffected. Any leaf brief that names a V100 cell carries this deferral.
+- CA-19 (orchestrator, user directive 2026-12-06, LIFTED 2026-12-06): the socrates V100 cards were IN USE
+  by another workload and OFF-LIMITS for kvq cells; the user cleared the card on 2026-12-06 - the deferral
+  is LIFTED. WS47 regression cell (07), leaf 02b sm_70 F5 test cells, and the V100 informative leg of the
+  R1/R3 perf matrix are back in scope under the standing shared-host rules (~/git/kvq-eval only, unique
+  ports, kill discipline, load-avg<1 before timing, no builds while another tree measures).
 - CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
   precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
   ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
