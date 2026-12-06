@@ -417,6 +417,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   32K cell is the decisive number. OQ2 partial: V gain range [0.62, 1.85] - gain word is REAL (not
   constant), GGML_KVQ_NO_VGAIN = NO pending the 32K cell. 32K sim cell launched on borg (kvqsim), C5b
   confirmation pending its KLD/top-1.
+- CA-21 (orchestrator, 32K sim verdict 2026-12-06, borg kvq-band + run-sim32.log): the 32K sim cell
+  COMPLETED with all activation gates green (rc=0, 16 chunks fitted, roundtrip K 0.181 / V 0.249 frob rel,
+  131056 rows rewritten across 1600 FA intercepts, OQ1 = 0.9925 mean over 16 chunks, OQ2 V gain
+  [0.51, 2.31]). RESULT: sim dump BYTE-IDENTICAL to the f16ref dump (md5 equal, 0/32768 lines differ,
+  KLD 0.000000, top-1 32768/32768). Orchestrator forensics: the graph the sim built had ONE FA node per
+  ubatch (probe counted 1; a 16-full-attn-layer looped model should show 16+ per decode ubatch) - i.e.
+  the sim captured and rewrote one layer, the other 15 ran dense. VERDICT: the cell is CODEC-VALID
+  (roundtrip error measured at 32K scale on real K/V rows: K 2^-2.5, V 2^-2.0) but MODEL-BAND-VACUOUS
+  (KLD 0.0 / top-1 1.0 must NOT be cited as end-model fidelity evidence; the one-layer rewrite did not
+  move the output distribution above dump precision). C5b STAYS PROVISIONAL floor-anchored; a follow-up
+  sim lane must make the graph capture ALL full-attn layers (probe FA count >= 16 gate) before any
+  sim KLD/top-1 number enters the band. Open diagnostic: why build_attn built 1 FA node per decode
+  ubatch on the looped graph (suspect: FA-node count is per pass-0 visit, or posmask 'nodev' decline
+  alters graph shape on CPU).
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
