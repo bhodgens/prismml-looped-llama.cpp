@@ -323,7 +323,7 @@ kvq precedent at :466-470.
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
 | 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
 | 06 | PENDING (blocked by 02a, 02b, 04) | |
-| 07 | PENDING | |
+| 07 | REVIEWED + COMMITTED (540d6124d + 7ba9c8743); parity/perf/recall scripts + docs + NOTICE landed; local tiny tier green (P1+P4); remote cells scripted for orchestrator launch; 7 discovered issues recorded | 540d6124d |
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
 Gate rule: implementation children stay PENDING until 00T reaches TESTS_VALIDATED AND the C5b amendment
 line exists in Contract Amendments.
