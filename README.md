@@ -14,18 +14,22 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-05): T>=2 looping ships, posmask on by default (CUDA+HIP).**
+> **Status (2026-12-06): T>=2 looping ships, posmask on by default (CUDA+HIP).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
 > Radeon R9700 (gfx1201) 57.3 -> **126 / 92 / 75** (MTP 2.1x, needs the PT-planar
 > kernels in this branch); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench easy
-> n=20 (executed-test grading): V100 15/20 per depth (-fa off), R9700 17/20 at T=2
-> and T=3, Strix 16/17/16. T=1 output is byte-identical to stock Bonsai PTQ1_0.
+> n=20 (executed-test grading): V100 vanilla 16/20, looped T=3+MTP 17/20 on the fixed
+> binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
+> 16/15 with MTP (ws57) - depth and MTP COST quality on AMD HIP; the earlier
+> "depth improves quality on AMD" rows were cross-build artifacts and are retired.
+> T=1 equals stock at pass-set level everywhere; per-token byte identity holds on
+> CUDA/Metal, NOT on HIP (deterministic divergence ~token 20-60).
 > Key flags per platform: see
 > [`docs/looped-deployment.md`](docs/looped-deployment.md) (`scripts/looped-run.sh`
 > prints the right command line). Caveat: MTP is verified bit-identical vs no-spec
-> on Metal; on CUDA rare near-tie argmax flips appear at long generations (open
-> issue; accepted tokens remain identical). [`loopedqwen-next-steps.md`](loopedqwen-next-steps.md)
+> on Metal; on CUDA rare near-tie argmax flips appear at long generations (classified
+> tie-noise, C5 tolerance, issue #11 closed; accepted tokens remain identical). [`loopedqwen-next-steps.md`](loopedqwen-next-steps.md)
 > carries the full record: 15 defects fixed (all in code, none needed retraining),
 > converter + overlay exporter tooling (`tools/loopedqwen-convert/`, run
 > `check_head.py` before trusting a GGUF), and the AMD port notes.
