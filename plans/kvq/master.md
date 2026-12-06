@@ -320,8 +320,8 @@ kvq precedent at :466-470.
 | 02a | PENDING (blocked by 01 + C5b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
 | 03 | REVIEWED + COMMITTED (d977d5c57); eligibility 12/12; T>=2 + MTP refusals in; default-off unchanged; kvq ctest 3/3 | d977d5c57 |
-| 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527); store suite 152 pass, kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
-| 05 | PENDING (conditional - may close as NOT-NOW ruling) | |
+| 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
+| 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
 | 06 | PENDING (blocked by 02a, 02b, 04) | |
 | 07 | PENDING | |
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
