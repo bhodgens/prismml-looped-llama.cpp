@@ -8382,6 +8382,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_KVQ_FIT:
+            // plans/kvq (leaf 04): fit kernels land in 02a; CUDA must not claim
+            // the op until then (a silent CPU offload of the fitter graphs is
+            // exactly the posmask C3b failure class).
+            return false;
 
         default:
             return false;

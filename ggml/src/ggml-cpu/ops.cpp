@@ -12065,6 +12065,110 @@ void ggml_compute_forward_kvq_attn(
     }
 }
 
+// ggml_compute_forward_kvq_fit (plans/kvq leaf 04, CA-6): CPU reference of the
+// fit steps (MEAN/COV/ROT/GAIN), matching the CPU codec math (f32 products,
+// double-accumulated sums). CODE and packing arrive with 02a; the op rejects
+// them at graph build, so a reached-abort here is a kernel bug, not a contract.
+static void ggml_kvq_fit_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x   = dst->src[0];
+    const ggml_tensor * par = dst->src[1];
+
+    const int32_t mode = ggml_get_op_params_i32(dst, 0);
+    const int64_t D    = x->ne[0];
+    const int64_t n    = x->ne[1];
+    const int64_t B    = x->ne[2];
+
+    for (int64_t b = 0; b < B; b++) {
+        const float * xb   = (const float *) ((const char *) x->data + b*x->nb[2]);
+        float * res        = (float *) ((char *) dst->data + b*dst->nb[2]);
+
+        if (mode == GGML_KVQ_FIT_MEAN) {
+            // res [D, n]: running mean over the rows, summed in double
+            std::vector<double> acc(D, 0.0);
+            for (int64_t r = 0; r < n; r++) {
+                const float * row = xb + r*D;
+                for (int64_t i = 0; i < D; i++) {
+                    acc[i] += row[i];
+                }
+                const double c = (double) (r + 1);
+                for (int64_t i = 0; i < D; i++) {
+                    res[r*D + i] = (float) (acc[i]/c);
+                }
+            }
+        } else if (mode == GGML_KVQ_FIT_COV) {
+            // res [D, D]: sum over the rows of x x^T, f32 products
+            const int ith = params->ith;
+            const int nth = params->nth;
+            for (int64_t i = ith; i < D; i += nth) {
+                float * out = res + i*D;
+                for (int64_t j = 0; j <= i; j++) {
+                    double acc = 0.0;
+                    for (int64_t r = 0; r < n; r++) {
+                        acc += (double) (xb[r*D + i] * xb[r*D + j]);
+                    }
+                    out[j] = (float) acc;
+                    res[j*D + i] = out[j]; // symmetric fill
+                }
+            }
+        } else if (mode == GGML_KVQ_FIT_ROT) {
+            // x = y: res [D, n], y[c] = sum_i x[i]*fwd[i][c], f32 products
+            const float * fwd = (const float *) par->data; // [D, D], element [c, i] = fwd[i][c]
+            for (int64_t r = 0; r < n; r++) {
+                const float * row = xb + r*D;
+                float * out = res + r*D;
+                for (int64_t c = 0; c < D; c++) {
+                    double acc = 0.0;
+                    for (int64_t i = 0; i < D; i++) {
+                        acc += (double) (row[i] * fwd[c*D + i]);
+                    }
+                    out[c] = (float) acc;
+                }
+            }
+        } else { // GGML_KVQ_FIT_GAIN
+            // x = y; res [D, n]: sigma[c] = sqrt(mean of (y[c]/g)^2), g = sqrt(sum_c y^2/den) + 1e-8
+            const float * gpar = (const float *) par->data; // [D, 4]: row 3, element 0 = den
+            const float den = gpar[3*D + 0];
+            GGML_ASSERT(den > 0.0f);
+            for (int64_t r = 0; r < n; r++) {
+                float * y = res + r*D;
+                const float * row = xb + r*D;
+                double s2 = 0.0;
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = row[c];
+                    s2 += (double) (y[c] * y[c]);
+                }
+                const float g = (float) std::sqrt(s2/(double) den) + 1e-8f;
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = y[c]/g;
+                }
+                double m2 = 0.0;
+                for (int64_t c = 0; c < D; c++) {
+                    m2 += (double) (y[c] * y[c]);
+                }
+                const float sigma = (float) std::sqrt(m2/(double) n);
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = sigma;
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_kvq_fit(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_kvq_fit_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 
 // ggml_compute_forward_dsv4_hc_comb
 

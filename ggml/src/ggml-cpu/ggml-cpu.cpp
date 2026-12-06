@@ -485,6 +485,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             // plans/kvq C6: CPU true for the reference forward (correctness
             // tests); llama never routes kvq to CPU at runtime (leaf 03).
             return true;
+        case GGML_OP_KVQ_FIT:
+            // plans/kvq (leaf 04): same doctrine - CPU reference for tests.
+            return true;
         default:
             return true;
     }

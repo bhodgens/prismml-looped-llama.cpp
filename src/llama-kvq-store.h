@@ -1,0 +1,355 @@
+#pragma once
+
+// kvq (plans/kvq C7, leaf 04): packed two-tier state of the attention layers,
+// host tier.
+//
+// kvq design/impl excerpts (c) JetBrains s.r.o. / llama.cpp contributors, MIT
+// Ported from the vendor snapshot (llama-kvq-store.{h,cpp}) onto our cache
+// classes, trimmed to the minimal surface the leaf-04 gates exercise (CPU
+// tests T1-T8). The device-side streams/events of the full vendor pipeline
+// (KIND_* copy-callback machinery, scratch prefill path, fitter scheduling)
+// are declared here with their vendor semantics; the CPU build exercises the
+// host logic (LRU placement, dedup, enable constraints, pool lifecycle,
+// shutdown order), the GPU build (02a) activates the rest.
+//
+//   device: packed coarse rows and tables of the coarse region, resident
+//           precise rows (rkv, ridx) of the layers, top-k bias
+//   host:   precise store (the q8_0 K/V rows of the coarse region), mirrors of
+//           the resident rows, slot state and row bitmaps of the resident slots
+//
+// resident slots of a (layer, kv head): [0, n_sink) hold the sinks (pinned),
+// then cap evictable slots, then one trash slot. The unit of residency is one
+// position's q8_0 K/V row per (layer, kv head) - ROWS, not chunks (CA-16);
+// a chunk is never resident as a unit. A slot is free iff its row is not in
+// the current request; the missing rows take the oldest free slots first
+// (ties by slot order), so placement does not depend on the top-k order.
+
+#include "llama-kvq-params.h"
+#include "llama-kvq-pool.h"
+
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+struct llama_ubatch;
+struct llama_batch;
+class llama_kv_cache;
+class llama_io_write_i;
+class llama_io_read_i;
+
+// The smallest coarse region is one chunk; the prefetch selects prefetch_n rows
+// that are not sinks.
+inline int32_t llama_kvq_resident_slots(const llama_kvq_params & p) {
+    return p.resident_cap;
+}
+
+class llama_kvq_store {
+public:
+    int64_t head_dim()  const { return D; }
+    size_t  row_bytes() const { return ROW; }
+    size_t  tab_slot()  const { return TAB_SLOT; }
+
+    enum kind {
+        KIND_PREFETCH = 0,
+        KIND_JOIN     = 1,
+        KIND_SCR_UP   = 2,
+        KIND_SCR_JOIN = 3,
+        KIND_SCR_RB   = 4,
+        KIND_COUNT    = 5,
+    };
+
+    // kc, vc, tab: packed codes + tables of the coarse region; rkv/ridx: the
+    // resident rows and their slot table; trig[KIND_COUNT]: host f32[1]
+    // trigger tensors (CPU-buffer weights, so their reader starts a split and
+    // the copy callback fires).
+    struct layer_tensors {
+        ggml_tensor * kc    = nullptr; // i32 [nwk, C, G, n_pages]
+        ggml_tensor * vc    = nullptr; // i32 [nwv + 1, C, G, n_pages]
+        ggml_tensor * tab   = nullptr; // i8 [TAB_SLOT, 2*G, n_pages]
+        ggml_tensor * rkv   = nullptr; // q8_0 [D, cap_tot, G, 2], alias of the start of rkv_h
+        ggml_tensor * rkv_h = nullptr; // f32 [ROW/4, 2*G*cap_tot + N_TRASH]
+        ggml_tensor * ridx  = nullptr; // i32 [cap_tot, G]
+        ggml_tensor * stage = nullptr; // f32 [ROW/4, n_stage], rows to scatter
+        ggml_tensor * slots = nullptr; // i32 [n_stage], their rows of rkv_h
+        ggml_tensor * trig[KIND_COUNT] = {};
+    };
+
+    // the tensors hold n_rows coarse rows, table sets of n_chunk_rows rows.
+    // layer_ids: the attention layers of the store (the expanded slot sequence,
+    // n_slots, under the looped overlay - fork gap G5: the rotation chains are
+    // built over this sequence, N_TBUF=4 documented unproven at T >= 3).
+    // host_max_bytes: cap of the page host memory, 0: none.
+    llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, int32_t n_rows,
+            int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
+            int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
+            size_t host_max_bytes = 0, size_t host_keep_bytes = 0,
+            const std::vector<int32_t> & layer_order = {});
+    ~llama_kvq_store();
+
+    // checks the parameters against the allocation, performs the vendor
+    // constraint checks and resets the resident slots and the counters.
+    // false (one log line, nothing enabled) on any refused config: the caller
+    // degrades to the VRAM tier or the dense path, never a crash (G9).
+    bool enable(const llama_kvq_params & p, const llama_kv_cache & kv);
+
+    void set_backend(const std::vector<ggml_backend_t> & backends);
+
+    // waits for the main stream and the copy streams (decode thread)
+    void synchronize();
+
+    // per-layer wiring: the prefetch fetch + join of slot il (C7 contract).
+    // build_decode_graph calls build_fetch(il - lead) and build_join(il); the
+    // scratch triggers are prefill-path only (inert until 02a, fork gap G3).
+    void build_decode_graph(ggml_context * ctx, ggml_cgraph * gf, int il);
+
+    // host-side bookkeeping before each graph of the packed path (C7 contract).
+    // Takes the public batch and converts to ubatch positions internally (G7).
+    void poll(const llama_batch & ubatch, llama_kv_cache & kv);
+
+    // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
+    void set_n_coarse(int32_t seq, int32_t n);
+    void set_n_host(int32_t seq, int32_t n);
+
+    // the resident slots of the sequence start empty (the sinks stay)
+    void reset_resident(int32_t seq);
+
+    // decode-thread progress marks: which side holds the rows [n_host, n)
+    void sync_store(int32_t seq, int32_t n);
+    void sync_ring(int32_t seq, int32_t n);
+
+    // the K or V of the positions [p0, p1) of every layer between the host
+    // store [g][row][K, V] and the host ring [cell][g][ROW] (K, V)
+    void ring_copy(int32_t seq, bool to_store, int32_t p0, int32_t p1);
+
+    // ggml_backend_sched copy callback (registered via
+    // ggml_backend_sched_set_copy_callback_early, CA-3), false if src is not a
+    // trigger (the normal weight-copy path runs).
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+
+    const layer_tensors & get_layer(int32_t il) const;
+
+    // the pages of the sequence: it holds one for each chunk [0, n_page_chunks(seq))
+    bool    reserve(int32_t seq, int32_t n_pos);
+    void    release_from(int32_t seq, int32_t c0);
+    void    release_all();
+    int32_t n_page_chunks(int32_t seq) const { return seqs[seq].n_page; }
+
+    // host precise store: the K row then the V row (2*ROW bytes) of position
+    // pos of kv head g of layer il, in the page of its chunk
+    uint8_t * host_row(int32_t seq, int32_t il, int32_t g, int32_t pos) const { return row_ptr(seq, layer_of_il.at(il), g, pos); }
+
+    // pinned host memory of the device, or the CPU buffer type
+    ggml_backend_buffer_type_t host_buft() const { return buft_host; }
+
+    // runs [p, p + n) of the range [p0, p1) that lie in one chunk: f(p, n)
+    template <typename F>
+    void chunk_runs(int32_t p0, int32_t p1, F && f) const {
+        for (int32_t p = p0; p < p1; ) {
+            const int32_t n = std::min(p1, (p/n_crow + 1)*n_crow) - p;
+            f(p, n);
+            p += n;
+        }
+    }
+
+    int32_t n_seq()               const { return (int32_t) seqs.size(); }
+    int32_t n_coarse(int32_t seq) const { return seqs[seq].n_coarse; }
+    int32_t n_host  (int32_t seq) const { return seqs[seq].n_host; }
+    int32_t n_chunks()     const { return n_chunk; }
+    int32_t n_rows()       const { return n_rows_; }
+    int32_t n_chunk_rows() const { return n_crow; }
+    int32_t n_head_kv()    const { return G; }
+    int32_t n_words(bool is_v) const { return is_v ? nwv : nwk; }
+    int64_t n_ring()       const { return n_cell; } // cells of the ring cache
+
+    std::vector<int32_t> layer_ids() const;
+
+    // the pool of pages
+    llama_kvq_pool & get_pool() const { return *pages; }
+
+    // the pinned budget print (review-checklist requirement) and the OOM
+    // degrade query: false after a refused enable / failed reserve
+    bool enabled() const { return is_enabled; }
+
+private:
+    struct layer;
+    struct gather_pool;
+    struct worker;
+
+    // the resident set of one attention layer slot of one sequence
+    struct layer_seq {
+        std::vector<int32_t>  ridx;       // [G][cap_tot], mirror of the device ridx
+        std::vector<uint64_t> res;        // [G][n_bmw], bitmap of the resident rows of the evictable slots
+        std::vector<uint64_t> req;        // [G][n_bmw], bitmap of the rows of the request being planned
+        std::vector<uint32_t> slot_stamp; // [G][cap_tot], stamp of the last request that listed the row
+        uint32_t stamp    = 0;            // selection clock
+        uint32_t pf_stamp = 0;            // stamp of the last prefetch
+        uint8_t * mirror  = nullptr;      // pinned host mirror [2][G][cap_tot][ROW], in buf_mir of the sequence
+    };
+
+    // the state of one sequence
+    struct seq_state {
+        int32_t n_coarse = 0;
+        int32_t n_host   = 0;
+        int32_t st_ok    = 0; // decode thread: the host store holds the rows of the positions [n_host, st_ok)
+        int32_t rg_ok    = 0; // decode thread: the host ring holds the rows of the positions [n_host, rg_ok)
+        int32_t hc_hi    = 0;
+        std::vector<int32_t> page_tab; // chunk -> page, -1: none
+        int32_t              n_page = 0;
+        ggml_backend_buffer_ptr buf_mir; // pinned host mirrors of the resident rows
+        std::vector<layer_seq> lay;      // per layer slot
+    };
+    std::vector<seq_state> seqs;
+    int32_t                cur = 0; // the sequence of the current ubatch
+
+    int32_t n_rows_   = 0;
+    int32_t n_crow    = 0;
+    int32_t n_chunk   = 0;
+    int32_t G         = 0;
+    int32_t nwk       = 0;
+    int32_t nwv       = 0;
+    int32_t nwv_row   = 0;
+    int32_t cap       = 0; // evictable slots
+    int32_t n_sink    = 0;
+    int32_t cap_tot   = 0;
+    int64_t n_bmw     = 0; // 64-bit words of a row bitmap
+    int32_t n_rot     = 0; // attention layers through the rotating buffers, 0: each layer its own buffer
+    int32_t n_buf     = 0;
+    int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
+    bool    is_enabled = false;
+    bool    cut_warn  = false;
+
+    llama_kvq_params params;
+
+    ggml_backend_buffer_type_t buft      = nullptr;
+    ggml_backend_buffer_type_t buft_host = nullptr;
+    ggml_backend_dev_t         dev       = nullptr;
+
+    std::vector<layer>                   layers;
+    std::unordered_map<int32_t, size_t> layer_of_il;
+
+    std::unordered_map<const ggml_tensor *, std::pair<size_t, int>> trig_of; // trigger -> layer index, kind
+
+    ggml_context_ptr        ctx_dev;
+    ggml_context_ptr        ctx_codes; // kc, vc, tab
+    ggml_backend_buffer_ptr buf_codes;
+    std::unique_ptr<llama_kvq_pool> pages;
+    ggml_context_ptr        ctx_alias;
+    ggml_context_ptr        ctx_host;
+    ggml_backend_buffer_ptr buf_dev;
+    ggml_backend_buffer_ptr buf_host; // triggers
+    ggml_backend_buffer_ptr buf_pin;  // pinned staging [h_ridx | h_slots | h_stage]
+    ggml_context_ptr        ctx_stage;
+    ggml_backend_buffer_ptr buf_stage;
+    ggml_backend_ptr        backend_cp; // copy stream
+    ggml_backend_ptr        backend_bu; // base upload stream
+    ggml_backend_t          backend_main = nullptr;
+
+    // the device buffers of the resident rows
+    struct res_buf {
+        ggml_tensor * rkv_h = nullptr;
+        ggml_tensor * rkv   = nullptr;
+    };
+    std::vector<res_buf> bufs;
+
+    // the rotating tail buffers, q8_0 [D*G, n_cell] K and V each (G5: built
+    // over the n_slots sequence; N_TBUF=4 sufficiency at T >= 3 unproven)
+    static constexpr int32_t N_TBUF = 4;
+    struct tail_buf {
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+    };
+    std::vector<tail_buf> tbufs;
+    int64_t n_cell = 0; // cells of the ring (of one stream)
+
+    int32_t n_str  = 1; // streams of a packed ubatch at most
+    int32_t ub_n   = 1;
+    int32_t ub_seq[8] = { 0 };
+    int32_t ub_lo[8]  = { 0 }; // decode thread: positions [ub_lo[s], ub_hi[s]) of stream s
+    int32_t ub_hi[8]  = { 0 };
+    std::atomic<int32_t> tb_lo[8] = {}; // the worker uploads the cells of the positions [tb_lo[s], tb_hi[s])
+    std::atomic<int32_t> tb_hi[8] = {};
+
+    ggml_tensor * bias    = nullptr; // f32 [n_rows], -inf for the sinks
+    int64_t       n_stage = 0;       // rows of the staging tensors
+    ggml_tensor * jblk    = nullptr; // i8, the device block [ridx | slot list | staging rows]
+    size_t      off_stage = 0;
+    size_t      off_slots = 0;
+
+    // pinned staging with the layout of jblk, shared by the layers (safe via
+    // copy-stream ordering only)
+    uint8_t * h_stage  = nullptr; // [n_stage][ROW], K and V row of each fetch
+    int32_t * h_ridx   = nullptr; // [G][cap_tot]
+    int32_t * h_slots  = nullptr; // [n_stage]
+    int64_t   slots_hi = 0;       // entries of the device slot list that are not trash
+
+    // positions of the current ubatch, for the token count
+    int64_t  ub_tokens = 0;
+    int64_t  n_ubatch  = 0;
+    int64_t  n_tokens  = 0;
+
+    std::unique_ptr<gather_pool> pool;
+    std::unique_ptr<worker>      work;
+
+    // host side of the rows of the chunk of a position, through its page
+    uint8_t * row_ptr(int32_t s, size_t li, int32_t g, int32_t pos) const {
+        const int32_t pg = seqs[s].page_tab[pos/n_crow];
+        GGML_ASSERT(pg >= 0 && "kvq: a row of a chunk without a page");
+        return pages->rows_ptr(pg, (int32_t) li) + ((size_t) g*pages->rows(pg) + pos%n_crow)*2*ROW;
+    }
+    uint8_t * hcode_ptr(int32_t s, size_t li, bool is_v, int32_t g, int32_t pos) const {
+        const int32_t pg = seqs[s].page_tab[pos/n_crow];
+        GGML_ASSERT(pg >= 0 && "kvq: a row of a chunk without a page");
+        const size_t nb = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+        return (is_v ? pages->vc_ptr(pg, (int32_t) li) : pages->kc_ptr(pg, (int32_t) li)) + ((size_t) g*pages->rows(pg) + pos%n_crow)*nb;
+    }
+    const int64_t D;
+    const size_t  ROW;      // q8_0 row of D values
+    const size_t  TAB_SLOT; // inverse table (D*D bytes) + aux floats (3*D)
+    uint8_t * htab_ptr(int32_t s, size_t li, int32_t c, int32_t m) const {
+        GGML_ASSERT(seqs[s].page_tab[c] >= 0 && "kvq: the tables of a chunk without a page");
+        return pages->tab_ptr(seqs[s].page_tab[c], (int32_t) li) + (size_t) m*TAB_SLOT;
+    }
+
+    layer_seq & ls(const layer & l);
+    layer_seq & ls(int32_t s, const layer & l);
+
+    void use_seq(int32_t s);
+    void use_streams(const int32_t * ids, int32_t n);
+
+    bool acquire_pages(int32_t seq, int32_t n, int32_t * pg);
+
+    // rows per kv head of one request
+    int64_t n_req(int64_t n_top, int64_t L) const;
+
+    // unrequested slot-list entries point at N_TRASH spread trash rows
+    static constexpr int64_t N_TRASH = 1024;
+    int32_t trash_row(int64_t j) const { return (int32_t) (2*G*cap_tot*n_str + j % N_TRASH); }
+
+    // the prefetch of L positions needs the scores: the union can exceed the slots
+    bool pf_scores(int64_t n_top, int64_t L) const { return n_top*L > cap; }
+
+    void flush_ubatch();
+    void cut_request(layer & l, layer_seq & q, int32_t st, int32_t g, int64_t n_u);
+    void place(layer & l, layer_seq & q, int32_t g, uint32_t now);
+    void plan_prefetch(layer & l);
+    void plan_stream(layer & l, int32_t st);
+    void fill_ridx(layer & l);
+    void gather(layer & l, int64_t n_rows);
+    void upload(ggml_backend_t backend, layer & l);
+    void run_prefetch(layer & l);
+    void wait(layer & l);
+    void drop(layer & l);
+    void drop_pending();
+    void wait_mirrors();
+    void reset_base();
+    void write_mirror(layer & l);
+    void issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
+    void issue_tail(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
+    void read_ring(layer & l);
+    void pt_up(int32_t seq);
+};

@@ -2158,6 +2158,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_kvq_attn(params, tensor);
             } break;
+        case GGML_OP_KVQ_FIT:
+            {
+                ggml_compute_forward_kvq_fit(params, tensor);
+            } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
@@ -2360,6 +2364,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GATED_DELTA_NET_REPLAY:
         case GGML_OP_KVQ_ATTN:
+        case GGML_OP_KVQ_FIT:
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -3118,6 +3123,12 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t D   = node->src[0]->ne[0];
                         const int64_t nkv = ggml_get_op_params_i32(node, 1) + node->src[5]->ne[1];
                         cur = (D + nkv + nkv) * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_KVQ_FIT:
+                    {
+                        // per thread: one row of x through the fit step (ROT stage buffer)
+                        const int64_t D = node->src[0]->ne[0];
+                        cur = D * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:
                     {

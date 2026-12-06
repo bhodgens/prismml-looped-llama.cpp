@@ -614,6 +614,7 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET_REPLAY, // ARC-LAB: appended last so the existing op numbers do not move
 
         GGML_OP_KVQ_ATTN, // plans/kvq: appended last so the existing op numbers do not move
+        GGML_OP_KVQ_FIT,  // plans/kvq (leaf 04, CA-6): device fit steps of the codec, appended last
 
         GGML_OP_COUNT,
     };
@@ -652,6 +653,29 @@ extern "C" {
             struct ggml_tensor * ridx,  // [cap, G, S]             i32
             struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
             float scale, int n_coarse, int n_chunk_rows, int mode);
+
+    // kvq fit (plans/kvq leaf 04, CA-6): device steps of the codec fit, one graph
+    // per (chunk, layer-group) built by the fitter between ubatches. Minimal
+    // surface this leaf lands; the CUDA kernels are leaf 02a territory, the CPU
+    // forward computes the math per mode (fit runs on the main backend).
+    //
+    // x:   [D, n, B] f32, rows of each task contiguous (nb1 == D*sizeof(float))
+    // par: [D, k, B] f32, mode-dependent (ROT: k = D forward transform; GAIN and
+    //      CODE: k = 4, rows of step/bits/bit-offset/den)
+    // res: [D, n, B] (MEAN, ROT, GAIN) or [D, D, B] (COV); CODE and the packing
+    //      modes are leaf 02a: not constructible yet (GGML_ABORT at build).
+    enum ggml_kvq_fit_mode {
+        GGML_KVQ_FIT_MEAN = 0,
+        GGML_KVQ_FIT_COV  = 1,
+        GGML_KVQ_FIT_ROT  = 2,
+        GGML_KVQ_FIT_GAIN = 3,
+    };
+
+    GGML_API struct ggml_tensor * ggml_kvq_fit(
+            struct ggml_context * ctx,
+            int                   mode,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * par); // ROT, GAIN
 
     enum ggml_unary_op {
         GGML_UNARY_OP_ABS,

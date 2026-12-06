@@ -384,6 +384,12 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // kvq (plans/kvq CA-3): early variant of set_copy_callback - fires BEFORE the
+    // scheduler waits for the split backend, so the handler can enqueue async
+    // copies that overlap the previous split's compute. Fork-only; the default
+    // (never registered) path is unchanged.
+    GGML_API void                 ggml_backend_sched_set_copy_callback_early(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 

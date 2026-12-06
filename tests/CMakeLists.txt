@@ -483,6 +483,15 @@ llama_build_and_test(test-kvq-fidelity.cpp ../src/llama-kvq-codec.cpp
 target_include_directories(test-kvq-fidelity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set_source_files_properties(test-kvq-fidelity.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
 
+# kvq leaf 04 (CA-16): host-tier store/pool units. T1-T8 CPU-only must pass;
+# T9-T13 print an explicit skip on a CPU-only host. The pool TU rides the link
+# line until the orchestrator appends llama-kvq-store.cpp/llama-kvq-pool.cpp to
+# LLAMA_CORE_SOURCES (CA-4; store.cpp needs a GPU ring cache, so only the pool
+# TU links here).
+llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp
+    LABEL kvq LINK llama-common)
+target_include_directories(test-kvq-store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
