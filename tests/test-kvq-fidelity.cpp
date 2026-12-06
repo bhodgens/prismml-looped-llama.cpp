@@ -444,8 +444,11 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
         g_stats.fa_total++;
         return true; // request post-eval observation
     }
+    // ask=false: returning true keeps the sched's per-split observation loop
+    // running; a false here breaks it and truncates capture to the first FA
+    // node of the split (ggml-backend.cpp node-walk semantics).
     if (g_pass1_slots == 0) {
-        return false; // probe decode: slot count unknown yet, capture state is empty
+        return true; // probe decode: count nodes only, capture state is empty
     }
     ggml_tensor * k = t->src[1]; // [D, n_kv, G] f16 view, post-permute
     ggml_tensor * v = t->src[2]; // [D, n_kv, G] f16 view, post-permute
@@ -468,14 +471,15 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
     const int slot = g_stats.fa_seen % g_pass1_slots;
     g_stats.fa_seen++;
     // rows this ubatch wrote (cpy_k already done at ask=false): [p0, min(n_kv, p0 + L))
-    // the looped graph fires several FA nodes per ubatch (layer x pass); they all see the
-    // same L, so only the observation whose view extends past the captured frontier appends
+    // the looped graph fires several FA nodes per ubatch (layer x pass); each one
+    // owns its own cache slot and all slots advance in lockstep, so append at
+    // this slot's own captured length
     const int row_end = (int) std::min<int64_t>(n_kv, p0 + L);
     {
-        const int row0 = g_cap.n_pos; // append at the current end
+        const int row0 = (int) (g_cap.k[(size_t) slot*g_cap.n_heads].size() / g_cap.D);
         const int n_real = std::min(row_end, g_real_tokens) - row0; // skip pad rows
         if (n_real <= 0) {
-            return false; // pad rows only, or rows already captured by an earlier FA node
+            return true; // nothing new for this slot, keep observing
         }
         for (int64_t g = 0; g < G; g++) {
             auto & krows = g_cap.k[(size_t) slot*G + g];
@@ -510,7 +514,7 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
         }
         g_cap.n_pos = row0 + n_real;
     }
-    return false;
+    return true; // keep the sched observation loop running
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +532,7 @@ struct dump_params {
     int    segment           = 2048;
     int    max_positions     = 0;
     int    random_tokens     = 0;
+    int    ubatch            = 0;
     bool   sim               = false;
 };
 
@@ -560,7 +565,7 @@ static llama_context * make_ctx(llama_model * model, const dump_params & dp, ggm
     const int n_pos = dp.max_positions > 0 ? dp.max_positions : dp.ctx;
     cparams.n_ctx     = dp.ctx ? (uint32_t) dp.ctx : (uint32_t) std::max(n_pos, 512);
     cparams.n_batch   = 2048;
-    cparams.n_ubatch  = 512;
+    cparams.n_ubatch  = dp.ubatch > 0 ? (uint32_t) dp.ubatch : 512;
     cparams.n_threads = 8;
     cparams.n_threads_batch = 8;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -741,7 +746,7 @@ static bool sim2_cb(ggml_tensor * t, bool ask, void *) {
         return false;
     }
     if (!ask) {
-        return false;
+        return true; // keep the sched node walk alive for the next FA ask
     }
     ggml_tensor * k = t->src[1]; // [D, n_kv, G] f16 view, post-permute
     ggml_tensor * v = t->src[2]; // [D, n_kv, G] f16 view, post-permute
@@ -934,6 +939,8 @@ int main(int argc, char ** argv) {
             dp.max_positions = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--random-tokens") && i + 1 < argc) {
             dp.random_tokens = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ubatch") && i + 1 < argc) {
+            dp.ubatch = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) {
             g_cfg.chunk = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--bits-k") && i + 1 < argc) {
