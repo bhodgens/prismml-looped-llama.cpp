@@ -404,6 +404,19 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   crash fix + 32K sim cell, (2) 128K q8kv floor dump + compare (f16ref partial 81921/131072 preserved at
   borg ~/git/kvq-eval/band/ctx131072.f16ref.PARTIAL-81921.ndjson), (3) 128K sim cell, (4) CA-2
   posmask-coexistence numeric cell, (5) OQ1/OQ2 from sim fit output.
+- CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
+  was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
+  looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
+  memory (NaN rows -> chunk 1 corruption, latent segfault). Fix 3d82437af: new-rows range clamped to
+  [p0, min(n_kv, p0+L)); query-Gram accumulates exactly once on the owning observation. VALIDATED
+  (orchestrator-reproduced, deterministic x3): 1024-tok roundtrip K 0.146 / V 0.225 frob rel (K ~2^-2.8,
+  V ~2^-2.2 - consistent with K2V1 + gain), KLD 0.000000, top-1 1024/1024 vs f16ref, exit 0. VENDOR CODEC
+  MATH CLEAN - no change needed (ridge ladder + sigma floor healthy; earlier suspicion disproven).
+  OQ1 partial: whitening offdiag mean 0.9787 (64-tok) / 0.5506 (1024-tok, older buggy capture) / 0.9787
+  (fixed capture) - near-identity at D=128 chunks; whitening buys little on Hadamard-rotated keys, but the
+  32K cell is the decisive number. OQ2 partial: V gain range [0.62, 1.85] - gain word is REAL (not
+  constant), GGML_KVQ_NO_VGAIN = NO pending the 32K cell. 32K sim cell launched on borg (kvqsim), C5b
+  confirmation pending its KLD/top-1.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
