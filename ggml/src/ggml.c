@@ -1144,9 +1144,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_REPLAY",
 
     "KVQ_ATTN",
+
+    "KVQ_FIT",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1264,9 +1266,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
 
     "kvq_attn(q,kc,vc,tab,pt,k,v,rkv,ridx,mask)",
+
+    "kvq_fit(mode,x,par)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6822,6 +6826,49 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     }
 }
 
+// ggml_kvq_fit (plans/kvq leaf 04, CA-6): device steps of the codec fit. The
+// fit runs between ubatches on the main backend, in the store's shared memory;
+// op_params[0] carries the mode. CODE and the packing modes arrive with 02a.
+struct ggml_tensor * ggml_kvq_fit(
+        struct ggml_context * ctx,
+        int                   mode,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * par) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[1] == ggml_row_size(GGML_TYPE_F32, x->ne[0])); // rows contiguous
+    const int64_t D = x->ne[0];
+
+    GGML_ASSERT(mode == GGML_KVQ_FIT_MEAN || mode == GGML_KVQ_FIT_COV ||
+                mode == GGML_KVQ_FIT_ROT  || mode == GGML_KVQ_FIT_GAIN);
+
+    if (mode == GGML_KVQ_FIT_ROT) {
+        GGML_ASSERT(par != NULL && par->type == GGML_TYPE_F32 &&
+                par->ne[0] == D && par->ne[1] == D);
+    } else if (mode == GGML_KVQ_FIT_GAIN) {
+        GGML_ASSERT(par != NULL && par->type == GGML_TYPE_F32 &&
+                par->ne[0] == D && par->ne[1] == 4);
+    } else {
+        GGML_ASSERT(par == NULL); // MEAN, COV take no par
+    }
+
+    int64_t ne[4];
+    if (mode == GGML_KVQ_FIT_COV) {
+        ne[0] = D; ne[1] = D; ne[2] = x->ne[2]; ne[3] = 1; // [D, D, B]
+    } else {
+        ne[0] = D; ne[1] = x->ne[1]; ne[2] = x->ne[2]; ne[3] = 1; // [D, n, B]
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+
+    ggml_set_op_params_i32(result, 0, mode);
+
+    result->op     = GGML_OP_KVQ_FIT;
+    result->src[0] = x;
+    result->src[1] = par;
+
+    return result;
+}
+
 
 // ggml_lightning_indexer
 
@@ -7834,6 +7881,10 @@ void ggml_build_backward_expand(
 
         if (node->op == GGML_OP_KVQ_ATTN) {
             GGML_ABORT("KVQ_ATTN does not support backward pass (training unsupported, plans/kvq)");
+        }
+
+        if (node->op == GGML_OP_KVQ_FIT) {
+            GGML_ABORT("KVQ_FIT does not support backward pass (training unsupported, plans/kvq)");
         }
 
         if (node->type == GGML_TYPE_I32) {
