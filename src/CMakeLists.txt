@@ -39,6 +39,8 @@ set(LLAMA_CORE_SOURCES
     llama-model.cpp
     llama-quant.cpp
     llama-kvq-codec.cpp
+    llama-kvq-store.cpp
+    llama-kvq-pool.cpp
     llama-sampler.cpp
     llama-vocab.cpp
     unicode-data.cpp
