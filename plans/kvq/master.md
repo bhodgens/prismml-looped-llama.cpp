@@ -503,6 +503,42 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   the dispatch area), fattn.cu (0 since merge-base but densest 60d history; 02a's hook sits inside
   ggml_cuda_get_best_fattn_kernel which upstream edited 2 days pre-base - textual risk rises with drift).
   Leaf 07's rebase-plan section cites this doc; upstream refs locally ~1 day stale at analysis time.
+- CA-16 (orchestrator, host-tier design 2026-12-05, /Users/caimlas/kvq-audit/host-tier-design.md): leaf 04
+  precursor. RESIDENCY UNIT IS ROWS, not chunks (mirror [2][G][cap_tot][ROW], vendor store.h:34) - the
+  resident_cap=4096 vs chunk_rows=8192 contradiction resolves: only coupling is prefetch_n <=
+  min(cap, n_crow - n_sink). CA-3 early callback = 4-hunk minimal diff: field at ggml-backend.cpp ~:980,
+  setter ~:2234, decl ggml-backend.h:380, fire INSIDE copy_input between :1860-:1862 (before the split's
+  late wait); NULL callback = proven zero change. Rebase discipline vs upstream f53b886b1: separate commit;
+  its symbols (tensor_copy_n/tensor_set_n/tensor_get_n, *_n iface slots) do not overlap copy_input today.
+  9 fork gaps: G1 ring-cache API absent (leaf 03 owns; 04 unreachable without it), G2 llama-ext.h missing
+  from snapshot (03/04 re-author), G3 scratch path inert until 02a (packed-only subset testable first),
+  G4 multi-stream S>1 unconsumed under n_seq_max==1 (port, ship S=1), G5 layer chains need n_slots rebuild,
+  N_TBUF=4 at T=3 unproven, G6 seq_cp unconsumed, G7 C7 poll(llama_batch) needs internal ubatch conversion
+  (flagged to orchestrator), G8 cb_eval sched never fires callbacks (guard in tests), G9 enable() must gate
+  fit on codes_alloc success (VRAM->dense ladder). Threading: pinned free ONLY after synchronize; shutdown
+  work -> pool -> stream sync; pinned-RAM budget print at enable(). 13 test cases (8 CPU-only, 5 GPU) incl.
+  early-fire-before-sync probe + NULL identity.
+- CA-17 (orchestrator, gate-suite design 2026-12-05, /Users/caimlas/kvq-audit/gate-suite-design.md): SIX
+  Integration-Test-Plan defects found; amendments adopted NOW (leaf 07 designs to these):
+  (1) llama-bench tg CANNOT evidence the 1.15x bar (no KV prefill; kvq benefit is fill-dependent) - perf
+  cells become dual-instrumented fill-then-decode with harness labels (WS51 rule).
+  (2) The 07 budget exception '60-90 min' is arithmetically impossible (~5.1M fill tokens/host paired = 6-8h,
+  CA-12 forbids borg parallelism) - approved scope: either a half-day window OR 256K-on-R9700-only
+  (~3.5-4h). Orchestrator picks at 07 dispatch.
+  (3) Integration step 9 (LCB n=20 at 128K) is VACUOUS as written - LCB prompts never fill an 8192-row
+  chunk so the tier never activates - fix: identical ~126K filler preamble both arms + per-request
+  activation proof + saturation screening with reserve qids.
+  (4) WS47 tolerance conflict: master says +-1, posmask master says +-0 - kvq cell adopts +-1 (delta noted).
+  (5) Script naming drift resolved: canonical kvq-parity.sh (leaf 07 amendment records it).
+  (6) CA-10 baseline lacks a borg HIP leg - kvq-parity.sh must capture the HIP default-off baseline in-run
+  (R8 has no HIP coverage otherwise).
+- CA-18 (orchestrator, wave-D feasibility 2026-12-05, borg ENV-REPORT.md 'wave-D feasibility'): R9700
+  31.86 GiB usable; weights looped-omega0-vendorhead 6.1 GiB. ALL kvq cells FIT at 128K/256K (device 8.4-10
+  GiB, host pages 5-15.1 GiB of 80 available). MARGINAL: dense f16-KV baseline at 256K/T=3 (31.60 GiB,
+  +0.26 headroom vs graph allowance - plan q8_0-KV fallback baseline). H2D probe DEFERRED - the standing
+  llama-server holds KFD and the one-process rule outranks the probe; CA-9's ~22 GB/s stays an estimate
+  unless measured in a no-server window. No mtphead* GGUF exists on borg (only vendorhead + socrates +
+  Bonsai base) - wave-D gates naming mtphead need it built/uploaded first.
 - CA-10 (orchestrator, 2026-12-05): default-off identity BASELINE CAPTURED (Integration Test Plan step 1
   precondition): /Users/caimlas/kvq-audit/baseline/default-off-baseline.json (mirror on socrates
   ~/git/kvq-eval/baseline/), pre-tree HEAD efdcad36c, model looped-omega0-mtphead-f32.gguf sha256 27fd5e3d...
