@@ -319,7 +319,7 @@ kvq precedent at :466-470.
 | 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
 | 02a | PENDING (blocked by 01 + C5b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
-| 03 | PENDING (blocked by 01) | |
+| 03 | REVIEWED + COMMITTED (d977d5c57); eligibility 12/12; T>=2 + MTP refusals in; default-off unchanged; kvq ctest 3/3 | d977d5c57 |
 | 04 | PENDING (blocked by 03, 02a) | |
 | 05 | PENDING (conditional - may close as NOT-NOW ruling) | |
 | 06 | PENDING (blocked by 02a, 02b, 04) | |
