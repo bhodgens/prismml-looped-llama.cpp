@@ -474,3 +474,134 @@ green, dense-path unchanged. V100 real-model parity, WS47 combo, HIP runtime, an
 perf cells were NOT run this session (remote sync to socrates/borg was not approved) -
 run `scripts/posmask-parity-gpu.sh` on the host before trusting the CUDA/HIP rows of the
 Test Gate table.
+
+---
+
+## 7. kvq: two-tier compressed deep-context KV (plan/kvq, issue #9)
+
+### 7.1 What it is
+
+kvq replaces the K/V of the 16 full-attention layers (the other 48 of 64 layers are
+Gated DeltaNet with no per-token KV, src/models/qwen35.cpp:19-23) with a metric-weighted
+K2V1 compressed representation: about 2-bit keys and 1-bit values (per-chunk codec
+tables, packed code rows) resident in VRAM, plus an exact Q8_0 mirror of every row in
+pinned host RAM, an N-2 layer lookahead prefetch, a 4096-row resident LRU (4 pinned
+attention sinks), and fused code-domain attention (GGML_OP_KVQ_ATTN,
+ggml/include/ggml.h:616). The codec is the JetBrains two-tier KV cache ported from the
+vendor snapshot; attribution in NOTICE and per-file provenance headers.
+
+DEFAULT OFF. Opt-in only via `--kvq`. It never changes existing outputs when the flag is
+absent: with no flag the graph builds zero kvq nodes and the byte-identity gate
+(scripts/kvq-parity.sh cell P4) holds.
+
+Scope honesty (issue #9's "500K on 16 GB" claim, shrunk to the true version): kvq touches
+the attention minority (16/64 layers), so the cache win is about 20x on those layers
+(device codes+tables ~1.57 GiB vs ~16 GiB f16-KV per slot at 256K/T=1, CA-9 memo s2),
+NOT 4x on the whole cache. Host pages at 256K/T=1 are ~10.07 GiB pinned RAM.
+
+### 7.2 Ship-mode table (all defaults from src/llama-kvq-params.h:12-31)
+
+| flag/env | default | meaning |
+|---|---|---|
+| `--kvq` | OFF | enable the two-tier mode; implies `-ctk q8_0 -ctv q8_0` and `--flash-attn on` (common/arg.cpp:2498-2511) |
+| `--kvq-tier` | 2 (host) | 1 = VRAM-only (stage-1 bring-up), 2 = host mirror in pinned RAM. NOTE: the eligibility predicate currently engages VRAM tier ONLY (src/llama-graph.cpp:82-85, stage-1); host tier activates when leaf 04's store wiring lands in the graph build |
+| `--kvq-resident-cap` | 4096 | VRAM resident LRU rows |
+| `--kvq-bits-k` / `--kvq-bits-v` | 2 / 1 | K2V1 default bit budgets |
+| `--kvq-lead` | 2 | N-2 lookahead depth in chunks (T=1 assumption) |
+| `LLAMA_KVQ_DISABLE=<any>` | unset | kill switch -> full dense/f16 path, zero kvq nodes (src/llama-graph.cpp:87-90; getenv-presence, so `=0` STILL disables) |
+| chunk rows | 8192 | rows per codec chunk (`--kvq` has no CLI override; cparam `kvq_chunk_rows`) |
+| pinned sinks | 4 | `kvq_n_sink` rows never evicted |
+
+### 7.3 Eligibility matrix (contract C4; predicate at src/llama-graph.cpp:74-125)
+
+kvq engages ONLY when ALL hold; every ineligible case takes today's dense cache path,
+byte-identical:
+
+| condition | check site | notes |
+|---|---|---|
+| `--kvq` flag on | llama-graph.cpp:77-80 | default-off doctrine |
+| `LLAMA_KVQ_DISABLE` unset | llama-graph.cpp:87-90 | presence-based |
+| tier == VRAM (stage-1) | llama-graph.cpp:82-85 | host tier enabled by leaf 04 store wiring; not yet graph-reachable |
+| flash attention on | llama-graph.cpp:92-94 | `--kvq` implies `-fa on` |
+| causal attention | llama-graph.cpp:96-98 | |
+| `n_seq_max == 1` | llama-graph.cpp:100-103 | hard-refuse multi-seq (OQ4); no `--parallel` |
+| loop passes == 1 | llama-graph.cpp:105-108 + qwen35-looped.cpp:469-471 | T>=2 + `--kvq` logs `kvq refused, loop passes = N` and takes the dense path (leaf 05 NOT-NOW ruling, plans/kvq/05-decision.md) |
+| head_dim in {128, 256} | llama-graph.cpp:110-114 | vendor CUDA constraint |
+| non-CPU device | llama-graph.cpp:117-120 | CPU serves the reference forward in tests only |
+| `ggml_backend_dev_supports_kvq_attn(dev)` | llama-graph.cpp:122-124 (decl ggml-backend.h:205) | CUDA sm_80+ after 02a, sm_70 after 02b, HIP after 06 - NONE landed yet, so kvq is currently UNREACHABLE at runtime on every backend; the graph-build kvq branch is a documented stub (src/llama-graph.cpp:3316-3341) |
+| MTP/spec-verify kv-only paths | GGML_ASSERT refusals, src/models/qwen35.cpp:841-842 and :1249-1250 | kvq refuses the MTP store path and the MTP chain decode path |
+| Strix (gfx1151, unified memory) | leaf 06 rule | host tier is DOWNGRADED there (the "host mirror" is the same LPDDR5x - no PCIe win); VRAM tier informational |
+| eval graphs (cb_eval backup sched) | src/llama-kvq-params.h:5-8, llama-graph.cpp:3313-3315 | no copy callback registered, kvq triggers never fire - documented caveat |
+
+OOM/degrade path: pinned-RAM budget is printed at store enable
+(src/llama-kvq-store.cpp:860-871); allocation failures log and degrade
+host->VRAM->dense, never crash (store.cpp:819-845).
+
+### 7.4 Measured numbers
+
+NONE yet. Every cell in the perf matrix (scripts/kvq-perf.sh: hosts x
+{32K, 128K, 256K} x {off, q8, kvq-vram, kvq-host}, paired same-session, medians of 3,
+dual-instrument empty-cache vs fill-then-decode rows, WS51 harness labels) and the
+quality band cells (scripts/kvq-parity.sh ship tier vs the C5b thresholds) is
+ORCHESTRATOR-LAUNCHED - it needs the C5b-confirmed binary (32K sim cell on borg,
+CA-20) and host windows (borg R9700 FIRST as the bar host per #9; CA-17 item 2 approves
+a half-day window or 256K-on-R9700-only scoping; CA-12: one HIP process at a time on
+borg). The 32K decode row is RECORDED WHATEVER IT SHOWS: near-zero or negative vs q8 is
+the honest expected result (fit/scratch overhead; #9's success bar is decode ratio
+kvq-best/q8 >= 1.15 at ctx >= 131072 on R9700, V100 informative only per CA-19).
+
+Current tree state for honesty: leaves 00T/01/03/04 have landed (op, CPU codec,
+eligibility, store/pool); leaves 02a/02b/06 (the CUDA/HIP kernels) have NOT - so no
+hardware cell can run yet, and this section gains its numbers only at 07-final.
+
+### 7.5 kvq upstream/rebase surface (R4; facts: /Users/caimlas/kvq-audit/rebase-surface.md, 2026-12-05, CA-15)
+
+- kvq -> looped-qwen35: 0 expected conflicts. The kvq base (efdcad36c) is 4 commits
+  behind the looped tip and none of the 4 touch kvq-owned files. This is the throwaway
+  merge target per R4.
+- kvq -> upstream/prism directly: that is a FULL FORK MERGE, not a kvq rebase (the fork
+  is 70 commits ahead of upstream's merge-base, ~25 shared files diverged; the posmask
+  fattn.cu hook against upstream's 17-commits-per-60-days edit history is the expensive
+  hunk). Do NOT attempt inside this tree.
+- Active collision watchlist (re-run the rev-list census before any real merge):
+  ggml-backend.cpp / ggml-backend-impl.h - upstream f53b886b1 (2026-12-03) added a
+  266-line batched tensor copy API in exactly leaf 04's copy-callback-early
+  neighborhood: PRIMARY risk; ggml-cuda.cu - 3 commits since merge-base, upstream
+  reshaping the dispatch area, verify the device-interface table slot survives;
+  fattn.cu - 0 commits since merge-base but the densest 60-day history, re-check first
+  if the merge is late.
+- Upstream refs were ~1 day stale at analysis; FETCH immediately before any real rebase
+  (upstream cadence ~daily).
+- Protocol: throwaway merge on a scratch branch in the primary checkout, run the
+  Integration gate subset (default-off identity + WS47 combo + `ctest -R kvq|posmask`),
+  discard the branch, THEN decide.
+
+### 7.6 Revisit conditions (from plans/kvq/05-decision.md, leaf 05 CLOSED NOT-NOW)
+
+The looped T>=2 replay-safe prefetch is ruled NOT-NOW (2026-12-06). kvq ships T=1-only;
+T>=2 + `--kvq` refuses with a log line. ANY one of these five triggers fires a wave-2
+leaf 05b:
+
+1. RECALL INSTRUMENT LANDS AND PASSES: scripts/kvq-lookahead-recall.sh exists (leaf 07;
+   distribution-proxy implementation, lower bound of true row recall - row-level recall
+   needs the GGML_KVQ_SCORE dumps once 02a lands) and on T=2/T=3 dumps at 128K shows
+   per-pass recall@1024 >= 0.9 for BOTH pass1 and pass2 at lead=2.
+2. SHIP DEMAND MATERIALIZES: a concrete product request for T>=2 + `--kvq` serving at
+   >= 128K ctx (the only regime where the 1.15x bar and the VRAM win coexist).
+3. REAL PIPELINING COST EXISTS: leaf 04's timeline counters + a replay-vs-T1 paired
+   sweep measure prefetch pipelining cost < 30% of step time at T>=2 (also replaces the
+   assumed ~22 GB/s pinned H2D figure with a measured borg number; CA-18 deferred the
+   probe under the one-process rule).
+4. LEAD-1 VARIANT SHOWS THE RECALL CLIFF GONE: pass-boundary recall failing at lead=2
+   but a lead=1 (or same-pass-trigger) variant clearing 0.9 per pass shrinks the
+   state-machine cost (lead window halves) and re-prices the redesign.
+5. HOST-TIER HARDWARE CHANGE: any discrete-GPU host change (PCIe gen5 or CXL-attached
+   host tier) moving the s3 bandwidth by > 2x.
+
+Gate tooling: `scripts/kvq-parity.sh` (band + identity cells; exit 0/1/2/3 with
+stop-recommendation on top-1 < 0.90 at 128K), `scripts/kvq-perf.sh` (matrix + bar),
+`scripts/kvq-lookahead-recall.sh` (trigger 1). WS47 regression cell (Integration step 7:
+13/20 +-1 adopted, NOT posmask's +-0, CA-17 item 4) and the LCB n=20 executed-test cell
+(step 9: identical ~126K filler preamble both arms + per-request activation proof +
+saturation screening, CA-17 item 3) run from the same evidence dirs under
+~/git/kvq-eval/ on the hosts.
