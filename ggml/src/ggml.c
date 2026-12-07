@@ -6821,7 +6821,9 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     GGML_ASSERT(n_coarse <= ggml_get_op_params_i32(node, 3)); // n_coarse_max
     GGML_ASSERT(pt->ne[0] >= (n_coarse + n_chunk_rows - 1)/n_chunk_rows);
 
-    for (int i = 13; i < 16; i++) {
+    const int32_t kvq_mode = ggml_get_op_params_i32(node, 2);
+    const int i0 = (kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK ? 15 : 13; // topk uses [13]=n_top [14]=n_sink
+    for (int i = i0; i < 16; i++) {
         GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved
     }
 }
