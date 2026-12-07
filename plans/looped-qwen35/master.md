@@ -251,6 +251,15 @@ Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMP
 
 Gate rule: children stay PENDING until their branch's test gate reaches TESTS_VALIDATED.
 
+CORRECTION (2026-12-07, deep-audit X-10): the COMPLETE rows above were gated on
+redefined criteria, not the leaf contracts. True state per
+/Users/caimlas/loopedqwen-deep-audit-master.md: 01 = golden harness MISSING
+(issue #20) - 'deferred to 05' was a silent downgrade to self-consistency tests;
+03 = PARTIAL - LoRAs loaded-not-applied (issue #19) and overlay math exercised
+only against zero tensors (issue #22); 04 = core deliverable MISSING - MTP draft
+graph delegates to stock builder (issue #21); 05 = PARTIAL (stages 4/7 skipped).
+Treat this table as historical; the issue list (#19-#22) is the live ledger.
+
 ## Integration Test Plan
 
 1. `cmake -B build-looped -DGGML_NATIVE=ON && cmake --build build-looped -j8` — full CPU lane green.
