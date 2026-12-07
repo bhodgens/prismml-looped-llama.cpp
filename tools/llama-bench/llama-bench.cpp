@@ -466,7 +466,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
-    printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
+    printf("  -t, --threads <n>                        0 = auto (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
     printf("  -C, --cpu-mask <hex,hex>                          (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
     printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
@@ -1191,6 +1191,22 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     }
     if (params.n_threads.empty()) {
         params.n_threads = cmd_params_defaults.n_threads;
+    }
+    {
+        // -t 0 means "auto": resolve to the default thread count instead of
+        // letting 0 propagate into the threadpool, which later trips
+        // GGML_ASSERT(cplan->n_threads > 0) in ggml_graph_compute()
+        const int n_threads_auto = common_cpu_get_num_math();
+        bool      resolved_auto  = false;
+        for (auto & nt : params.n_threads) {
+            if (nt <= 0) {
+                nt = n_threads_auto;
+                resolved_auto = true;
+            }
+        }
+        if (resolved_auto) {
+            fprintf(stderr, "note: -t 0 interpreted as auto (%d threads)\n", n_threads_auto);
+        }
     }
     if (params.cpu_mask.empty()) {
         params.cpu_mask = cmd_params_defaults.cpu_mask;
