@@ -14,6 +14,9 @@ pre-WS40: **V100 = T=2, `--flash-attn off`, NO MTP** (15/20 at 47.0 t/s, zero-ri
 (63.1 t/s) is conditional on the WS40 cross-request cascade fix; T=3 + MTP is dead until then.
 T=1 + MTP remains the fallback on the old flags. This doc is the operational layer, not the
 quality verdict.
+Caveat (issue #19): the loop LoRAs in the ship file are not yet applied by the graph; all
+/20 quality rows in this runbook are adapter-null and under re-verification. Speed/decode
+numbers are unaffected (the LoRA path was absent from all timing baselines too).
 
 ---
 

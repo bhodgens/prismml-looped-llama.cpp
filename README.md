@@ -23,6 +23,8 @@
 > 17/20 on the fixed binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
 > 16/15 with MTP (ws57) - depth and MTP COST quality on AMD HIP; the earlier
 > "depth improves quality on AMD" rows were cross-build artifacts and are retired.
+> Caveat (issue #19): the loop LoRAs in the ship file are not yet applied by the graph; all
+> /20 quality rows are adapter-null and under re-verification.
 > T=1 equals stock at pass-set level everywhere; per-token byte identity holds on
 > CUDA/Metal, NOT on HIP (deterministic divergence ~token 20-60).
 > Key flags per platform: see
