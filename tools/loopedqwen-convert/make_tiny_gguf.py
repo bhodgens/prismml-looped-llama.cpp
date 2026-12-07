@@ -195,7 +195,7 @@ def build(flavor, out_path, seed, mrope=False):
             phys = CORE_START + i
             if rec[phys]:
                 groups = [("linear_attn", [
-                    ("in_proj_a", S, key_dim), ("in_proj_b", S, val_dim),
+                    ("in_proj_a", S, SSM_DT_RANK), ("in_proj_b", S, SSM_DT_RANK),
                     ("in_proj_qkv", S, key_dim * 2 + val_dim), ("out_proj", val_dim, S)])]
             else:
                 groups = [("self_attn", [
@@ -209,6 +209,25 @@ def build(flavor, out_path, seed, mrope=False):
                     add(base + "lora_b", np.zeros((d_out, R), dtype=np.float32))
                     add(base + "pass_delta", np.zeros((3, R), dtype=np.float32))
                     add(base + "rem_delta", np.zeros((3, R), dtype=np.float32))
+        # coda lora families (loop_coda.N.<module>.<proj>.{lora_a,lora_b} - no
+        # .layer. segment, per the tensor name table; NOT pass-gated), on exit
+        # slots end..end+lora_layers-1
+        for j in range(2):
+            phys_exit = CORE_END + j
+            if rec[phys_exit]:
+                groups = [("linear_attn", [
+                    ("in_proj_a", S, SSM_DT_RANK), ("in_proj_b", S, SSM_DT_RANK),
+                    ("in_proj_qkv", S, key_dim * 2 + val_dim), ("out_proj", val_dim, S)])]
+            else:
+                groups = [("self_attn", [
+                    ("q_proj", S, q_dim), ("k_proj", S, kv_dim),
+                    ("v_proj", S, kv_dim), ("o_proj", N_EMBD_HEAD * N_HEAD, S)])]
+            groups.append(("mlp", [("up_proj", S, N_FF), ("down_proj", N_FF, S)]))
+            for mod, projs in groups:
+                for proj, d_in, d_out in projs:
+                    base = f"loop_coda.{j}.{mod}.{proj}."
+                    add(base + "lora_a", np.zeros((R, d_in), dtype=np.float32))
+                    add(base + "lora_b", np.zeros((d_out, R), dtype=np.float32))
 
     ww.write_header_to_file()
     ww.write_kv_data_to_file()

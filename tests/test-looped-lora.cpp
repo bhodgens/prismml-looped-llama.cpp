@@ -1,0 +1,234 @@
+// issue #19: loop LoRA application gates (qwen35_looped).
+//
+// Drives the tiny looped fixtures through the llama API and asserts the
+// numeric contract bit-for-bit:
+//   A. nonzero-LoRA fixture T=2 differs from the zero-LoRA fixture T=2
+//      (core LoRA is applied on extra passes - was loaded-but-dead pre-#19)
+//   B. LLAMA_LOOPED_DISABLE_LORA=1 reproduces the mixer-only (zero-LoRA)
+//      fixture bits exactly (kill-switch attaches no ctx: today's graph)
+//   C. T=1 is LoRA-free by reference semantics (core p>=1 only, coda T>1
+//      only): nonzero == zero at T=1, and the T=1 greedy tokens match stock
+//   D. T=3 differs from T=2 on the nonzero fixture (p_idx/rem_idx gate rows
+//      are actually selected per pass)
+//   E. the load-time proof line 'loop lora: core=24 coda=12 ...' is emitted
+//      (tiny geometry: 4 core slots x 6 families + 2 coda slots x 6)
+// The in-graph coverage kill-circuit (every loaded family must be applied)
+// is a GGML_ASSERT in the shared builders: a violation aborts these runs.
+
+#include "llama.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static int fails = 0;
+static int checks = 0;
+
+#define CHECK_BOOL(what, got, want)                                        \
+    do {                                                                   \
+        checks++;                                                          \
+        if ((got) != (want)) {                                             \
+            fails++;                                                       \
+            fprintf(stderr, "FAIL %s: got %d want %d\n", what,             \
+                    (int) (got), (int) (want));                            \
+        }                                                                  \
+    } while (0)
+
+static bool logits_equal(const float * a, const float * b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool logits_differ(const float * a, const float * b, int n) {
+    return !logits_equal(a, b, n);
+}
+
+static std::vector<std::string> g_logs;
+
+static void log_capture(enum ggml_log_level level, const char * text, void * user_data) {
+    (void) level;
+    (void) user_data;
+    g_logs.push_back(text);
+}
+
+struct run_result {
+    std::vector<float> logits;   // final-token logits of the prefill
+    std::vector<llama_token> gen; // greedy continuation
+};
+
+// one deterministic run: prefill PROMPT, capture logits, greedy-decode N more
+static run_result run_case(const char * model_path, int T, bool disable_lora, int n_gen) {
+    run_result out;
+
+    if (disable_lora) {
+        setenv("LLAMA_LOOPED_DISABLE_LORA", "1", 1);
+    } else {
+        unsetenv("LLAMA_LOOPED_DISABLE_LORA");
+    }
+
+    llama_model_params mparams = llama_model_default_params();
+    llama_model * model = llama_model_load_from_file(model_path, mparams);
+    if (model == nullptr) {
+        fprintf(stderr, "FAIL run_case: model load failed for %s\n", model_path);
+        fails++;
+        return out;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx     = 64;
+    cparams.n_batch   = 32;
+
+    char tbuf[16];
+    snprintf(tbuf, sizeof(tbuf), "%d", T);
+    setenv("LLAMA_LOOPED_PASSES", tbuf, 1);
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        fprintf(stderr, "FAIL run_case: ctx init failed for %s\n", model_path);
+        fails++;
+        llama_model_free(model);
+        return out;
+    }
+
+    const int n_prompt = 10;
+    llama_token prompt[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    llama_batch batch = llama_batch_get_one(prompt, n_prompt);
+    if (llama_decode(ctx, batch) != 0) {
+        fprintf(stderr, "FAIL run_case: prefill failed for %s T=%d\n", model_path, T);
+        fails++;
+    } else {
+        const int n_vocab = (int) llama_vocab_n_tokens(llama_model_get_vocab(model));
+        const float * lg = llama_get_logits(ctx);
+        out.logits.assign(lg, lg + n_vocab);
+    }
+
+    llama_token tok = out.logits.empty() ? 0 :
+        (llama_token) std::distance(out.logits.begin(),
+            std::max_element(out.logits.begin(), out.logits.end()));
+    for (int i = 0; i < n_gen && !out.logits.empty(); i++) {
+        out.gen.push_back(tok);
+        llama_batch step = llama_batch_get_one(&tok, 1);
+        if (llama_decode(ctx, step) != 0) {
+            fprintf(stderr, "FAIL run_case: decode step failed for %s T=%d\n", model_path, T);
+            fails++;
+            break;
+        }
+        const int n_vocab = (int) llama_vocab_n_tokens(llama_model_get_vocab(model));
+        const float * lg = llama_get_logits(ctx);
+        tok = (llama_token) std::distance(lg, std::max_element(lg, lg + n_vocab));
+    }
+
+    unsetenv("LLAMA_LOOPED_PASSES");
+    unsetenv("LLAMA_LOOPED_DISABLE_LORA");
+    llama_free(ctx);
+    llama_model_free(model);
+    return out;
+}
+
+int main(int argc, char ** argv) {
+    // dump mode: write one run's final prefill logits (raw f32 bits) to a
+    // file. Compiled against both the pre-#19 base build and the fix build to
+    // prove the kill-switch reproduces the old binary's bits exactly.
+    if (argc >= 5 && strcmp(argv[1], "--dump") == 0) {
+        llama_log_set(nullptr, nullptr);
+        run_result r = run_case(argv[3], atoi(argv[4]), argc > 5 && strcmp(argv[5], "DISABLE") == 0, 24);
+        if (r.logits.empty()) {
+            return 1;
+        }
+        FILE * f = fopen(argv[2], "wb");
+        if (!f) {
+            return 1;
+        }
+        fwrite(r.logits.data(), sizeof(float), r.logits.size(), f);
+        for (auto t : r.gen) {
+            fwrite(&t, sizeof(t), 1, f);
+        }
+        fclose(f);
+        return 0;
+    }
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s NONZERO.gguf MIXER.gguf ZERO.gguf STOCK.gguf\n", argv[0]);
+        return 2;
+    }
+    const char * nz    = argv[1];
+    const char * mixer = argv[2];
+    const char * zero  = argv[3];
+    const char * stock = argv[4];
+
+    llama_log_set(log_capture, nullptr);
+
+    // E: load-time proof line (captured during the first run's model load)
+    run_result nz_t2 = run_case(nz, 2, false, 8);
+    llama_log_set(nullptr, nullptr);
+    bool proof_line = false;
+    bool proof_counts = false;
+    for (const auto & l : g_logs) {
+        if (l.find("loop lora: core=24 coda=12 gated=yes disabled_env=0") != std::string::npos) {
+            proof_line = true;
+            proof_counts = true;
+        } else if (l.find("loop lora: core=") != std::string::npos) {
+            proof_line = true;
+        }
+    }
+    CHECK_BOOL("proof log line emitted", proof_line, true);
+    CHECK_BOOL("proof log core/coda counts (tiny fixture 24/12)", proof_counts, true);
+
+    run_result zero_t2  = run_case(zero, 2, false, 8);
+    run_result mix_t2   = run_case(mixer, 2, false, 8);   // nonzero mixer, zero lora
+    run_result nz_t2d   = run_case(nz, 2, true, 8);       // kill-switch
+    run_result nz_t1    = run_case(nz, 1, false, 8);
+    run_result zero_t1  = run_case(zero, 1, false, 8);
+    run_result stock_t1 = run_case(stock, 1, false, 8);
+    run_result nz_t3    = run_case(nz, 3, false, 8);
+    run_result nz_t3d   = run_case(nz, 3, true, 8);    // kill-switch at T=3
+    run_result zero_t3  = run_case(zero, 3, false, 8);
+
+    CHECK_BOOL("fixtures produced logits", !nz_t2.logits.empty() && !zero_t2.logits.empty(), true);
+
+    // A: core LoRA changes the extra-pass output (loaded AND applied).
+    // nz vs mixer: identical nonzero mixer values, lora-only delta -> isolates
+    // the LoRA contribution (A2); nz vs zero: the full old-vs-new behavior gap
+    CHECK_BOOL("A nonzero T=2 != zero T=2 (lora live)",
+            logits_differ(nz_t2.logits.data(), zero_t2.logits.data(), (int) nz_t2.logits.size()), true);
+    CHECK_BOOL("A2 nonzero T=2 != mixer-only T=2 (delta is the LoRA itself)",
+            logits_differ(nz_t2.logits.data(), mix_t2.logits.data(), (int) nz_t2.logits.size()), true);
+
+    // B: kill-switch == mixer-only (zero-LoRA) bits exactly: disabling the ctx
+    // must reproduce today's graph, adapters loaded and all
+    run_result mix_t3 = run_case(mixer, 3, false, 8);
+    CHECK_BOOL("B disabled_env T=2 == mixer-only T=2 bits",
+            logits_equal(nz_t2d.logits.data(), mix_t2.logits.data(), (int) nz_t2d.logits.size()), true);
+    CHECK_BOOL("B disabled_env gen tokens == mixer-only gen tokens",
+            nz_t2d.gen == mix_t2.gen, true);
+    CHECK_BOOL("B disabled_env T=3 == mixer-only T=3 bits",
+            logits_equal(nz_t3d.logits.data(), mix_t3.logits.data(), (int) nz_t3d.logits.size()), true);
+
+    // C: T=1 stays LoRA-free (reference windows: core p>=1, coda T>1)
+    CHECK_BOOL("C nonzero T=1 == zero T=1 bits",
+            logits_equal(nz_t1.logits.data(), zero_t1.logits.data(), (int) nz_t1.logits.size()), true);
+    // stock-vs-looped T=1 compares at greedy-token level (the looped graph
+    // defers the output-row crop after result_norm, so bit-identity is not
+    // the contract; the zero-adapter T=1==stock text parity is validated by
+    // run_validation.sh stage 5)
+    CHECK_BOOL("C nonzero T=1 greedy tokens == stock T=1",
+            nz_t1.gen == stock_t1.gen, true);
+
+    // D: per-pass gating selects different delta rows at T=2 vs T=3
+    CHECK_BOOL("D nonzero T=3 != nonzero T=2 (gate rows live)",
+            logits_differ(nz_t3.logits.data(), nz_t2.logits.data(), (int) nz_t3.logits.size()), true);
+    // and the zero fixture must also differ across T (gate row selection
+    // is a lora effect; on zero adapters T=2 == T=3 stays identity-ish)
+    CHECK_BOOL("D nonzero T=3 != zero T=3 (lora live at T=3 too)",
+            logits_differ(nz_t3.logits.data(), zero_t3.logits.data(), (int) nz_t3.logits.size()), true);
+
+    printf("issue #19 loop-lora gates: %d checks, %d failures\n", checks, fails);
+    return fails == 0 ? 0 : 1;
+}
