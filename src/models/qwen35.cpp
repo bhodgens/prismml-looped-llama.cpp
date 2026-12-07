@@ -690,7 +690,17 @@ public:
         if (params.ubatch.n_tokens != n_tokens || params.cparams.mtp_chain_n != steps.size()) {
             return false;
         }
-        const auto * kvc = static_cast<const llama_kv_cache_context *>(params.mctx);
+
+        // issue #14 (ws53 posmask pattern): the old code blind-static_cast'ed params.mctx (the TOP-LEVEL memory
+        // context) to llama_kv_cache_context* before reading n_kv. on a wrapper memory (hybrid/iswa - 64 bytes)
+        // that is type confusion: the read lands past the allocation -> wild-pointer SIGSEGV. resolve through the
+        // top-level role recorded when this input was attached (type-safe dynamic_cast + role accessors), and
+        // anchor on the long-lived cache identity: any mismatch returns false (rebuild), never a mis-typed deref.
+        const auto * kvc = llama_graph_mtp_chain_resolve(role_top, kv_anchor, params.mctx);
+        if (kvc == nullptr) {
+            return false;
+        }
+
         for (const auto & st : steps) {
             if (kvc->get_n_kv_prefix((uint32_t) (st.r0 + st.nr)) != st.n_kv) {
                 return false;
@@ -698,6 +708,11 @@ public:
         }
         return true;
     }
+
+    // recorded at attach time (build_chain): the top-level memory-context role to resolve params.mctx through in
+    // can_reuse, and the identity of the llama_kv_cache the per-step n_kv views were baked against
+    llm_graph_posmask_role role_top = llm_graph_posmask_role::KV;
+    const llama_kv_cache * kv_anchor = nullptr;
 
     const uint32_t n_pos_per_embd;
 };
@@ -1013,6 +1028,11 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
     const uint32_t n_pos = hparams.n_pos_per_embd();
     auto chain_inp = std::make_unique<llm_graph_input_mtp_chain>(n_pos);
+    // issue #14: record the top-level memory-context role (the draft ctx is a plain llama_kv_cache via
+    // mtp_on_hybrid_qwen; the main qwen35 ctx is llama_memory_hybrid — can_reuse resolves params.mctx
+    // through this role instead of blind-casting it) and the cache identity the views were baked against
+    chain_inp->role_top  = llama_graph_mtp_chain_top_role(mctx);
+    chain_inp->kv_anchor = kvc ? kvc->get_kv() : nullptr;
     chain_inp->n_tokens = n_tokens;
     int64_t n_gather = 0;
     for (int64_t s = 0; s < n_steps; ++s) {

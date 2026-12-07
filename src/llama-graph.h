@@ -456,6 +456,22 @@ bool posmask_ubatch_text_only(const llama_ubatch & ubatch);
 const llama_kv_cache_context * llama_graph_posmask_resolve_mctx(
         llm_graph_posmask_role role, const llama_memory_context_i * top);
 
+// mtp-chain (issue #14 hardening, same pattern as the ws53 posmask fix): classify a
+// TOP-LEVEL memory context to the role whose llama_graph_posmask_resolve_mctx returns
+// its plain-kv attention sub-context (the kind a chained-MTP draft graph bakes its
+// per-step KV views against). non-wrappers and unknown types fall back to KV - the
+// resolver's dynamic_cast then still enforces the real type at reuse time.
+// exported for unit tests; recorded at attach time in llm_graph_input_mtp_chain.
+llm_graph_posmask_role llama_graph_mtp_chain_top_role(const llama_memory_context_i * top);
+
+// mtp-chain (issue #14): resolve the recorded top-level role against the reuse candidate's
+// top-level context and enforce the long-lived cache identity anchor. returns the usable
+// plain-kv context, or nullptr on any type/role/status/identity mismatch - the caller must
+// treat nullptr as "no reuse" and rebuild, never dereference it. exported for unit tests.
+const llama_kv_cache_context * llama_graph_mtp_chain_resolve(
+        llm_graph_posmask_role role, const llama_kv_cache * kv_anchor,
+        const llama_memory_context_i * top);
+
 // posmask (plans/posmask C3): eligibility predicate, exported for tests (leaf 00T).
 // normative form in plans/posmask/master.md as amended by C6 (no model-level
 // use_mrope() decline; the ubatch dims check lives in the graph builders).

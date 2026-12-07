@@ -136,6 +136,46 @@ const llama_kv_cache_context * llama_graph_posmask_resolve_mctx(
     return nullptr;
 }
 
+// issue #14 (mtp-chain hardening, ws53 pattern): classify a TOP-LEVEL memory context
+// to the role whose llama_graph_posmask_resolve_mctx yields its plain-kv attention
+// sub-context. llama_kv_context types that are not wrappers fall through to KV (the
+// resolver's dynamic_cast still enforces the real type at reuse time, so an unknown
+// wrapper resolving as KV simply declines reuse instead of type-confusing a cast).
+// llama_kv_cache_msa_context also falls to KV: the posmask resolver has no msa role,
+// so a mismatched top-level resolves to nullptr -> no reuse -> rebuild.
+llm_graph_posmask_role llama_graph_mtp_chain_top_role(const llama_memory_context_i * top) {
+    if (top == nullptr) {
+        return llm_graph_posmask_role::KV;
+    }
+
+    if (dynamic_cast<const llama_memory_hybrid_iswa_context *>(top) != nullptr) {
+        return llm_graph_posmask_role::HYBRID_ISWA_BASE; // attn (iswa) -> base == plain kv
+    }
+    if (dynamic_cast<const llama_memory_hybrid_context *>(top) != nullptr) {
+        return llm_graph_posmask_role::HYBRID_ATTN;      // attn == plain kv
+    }
+    if (dynamic_cast<const llama_kv_cache_iswa_context *>(top) != nullptr) {
+        return llm_graph_posmask_role::ISWA_BASE;
+    }
+
+    return llm_graph_posmask_role::KV;
+}
+
+// issue #14: full resolve for llm_graph_input_mtp_chain::can_reuse - role-routed type-safe
+// resolution of the top-level context plus the long-lived cache identity anchor. nullptr
+// means "do not reuse, rebuild"; callers must never dereference the nullptr.
+const llama_kv_cache_context * llama_graph_mtp_chain_resolve(
+        llm_graph_posmask_role role, const llama_kv_cache * kv_anchor,
+        const llama_memory_context_i * top) {
+    const auto * kvc = llama_graph_posmask_resolve_mctx(role, top);
+
+    if (kvc == nullptr || kvc->get_kv() != kv_anchor) {
+        return nullptr;
+    }
+
+    return kvc;
+}
+
 bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
     // ws53: resolve through the recorded role instead of casting the top-level
     const auto * mctx_cur = llama_graph_posmask_resolve_mctx(role, params.mctx);

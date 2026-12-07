@@ -33,6 +33,7 @@
 #include "../src/llama-memory.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-model.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -213,12 +214,160 @@ static void test_can_reuse_wrapper_toplevel(void) {
     expect(inp_kv.can_reuse(p), false, "kv-role input, hybrid-iswa top-level: no reuse, no deref");
 }
 
+//
+// ---- issue #14: the same pattern applied to llm_graph_input_mtp_chain::can_reuse ----
+//
+// The chain input's old can_reuse blind-static_cast'ed params.mctx (the TOP-LEVEL memory
+// context) to llama_kv_cache_context* and called get_n_kv_prefix on it — the exact ws53
+// crash class. The hardened code records the top-level role at attach time and resolves
+// through llama_graph_mtp_chain_top_role + llama_graph_mtp_chain_resolve (status guard +
+// dynamic_cast + role accessors + llama_kv_cache identity anchor), declining (false =>
+// rebuild) on any mismatch. The input class itself lives in src/models/qwen35.cpp, so
+// these cases test the exported resolution the new can_reuse delegates to, plus a real
+// CPU llama_kv_cache so the n_kv-prefix read the resolution unlocks is exercised.
+
+// case 4: top-level role classification — each wrapper maps to the role whose resolver
+// yields its plain-kv attention sub-context; plain/unknown/null maps to KV (the
+// resolver's dynamic_cast then still enforces the type at reuse time)
+static void test_mtp_chain_top_role(void) {
+    expect(llama_graph_mtp_chain_top_role(nullptr) == llm_graph_posmask_role::KV,
+           true, "top_role(null) -> KV");
+
+    const llama_kv_cache_context           kv_ok(LLAMA_MEMORY_STATUS_SUCCESS);
+    const llama_kv_cache_iswa_context      iswa_ok(LLAMA_MEMORY_STATUS_SUCCESS);
+    const llama_memory_hybrid_context      hyb_ok(LLAMA_MEMORY_STATUS_SUCCESS);
+    const llama_memory_hybrid_iswa_context hyb_iswa_ok(LLAMA_MEMORY_STATUS_SUCCESS);
+
+    expect(llama_graph_mtp_chain_top_role(&kv_ok) == llm_graph_posmask_role::KV,
+           true, "top_role(plain kv) -> KV");
+    expect(llama_graph_mtp_chain_top_role(&iswa_ok) == llm_graph_posmask_role::ISWA_BASE,
+           true, "top_role(iswa) -> ISWA_BASE");
+    expect(llama_graph_mtp_chain_top_role(&hyb_ok) == llm_graph_posmask_role::HYBRID_ATTN,
+           true, "top_role(hybrid) -> HYBRID_ATTN");
+    expect(llama_graph_mtp_chain_top_role(&hyb_iswa_ok) == llm_graph_posmask_role::HYBRID_ISWA_BASE,
+           true, "top_role(hybrid-iswa) -> HYBRID_ISWA_BASE");
+}
+
+// case 5: resolve() declines on null / failed-status / foreign-anchor tops, and the
+// ws53 scenario — a KV-role anchor resolution against wrapper top-levels must return
+// nullptr (no reuse) instead of reinterpreting the wrapper as a kv context
+static void test_mtp_chain_resolve_declines(void) {
+    const llama_kv_cache_context kv_ok(LLAMA_MEMORY_STATUS_SUCCESS);
+
+    // status-only fixtures carry kv == nullptr: a matching (null) anchor resolves to self
+    expect(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), &kv_ok) == &kv_ok,
+           true, "resolve(kv role, kv top, anchor match) -> same ctx");
+
+    const llama_kv_cache * foreign = reinterpret_cast<const llama_kv_cache *>(0xdeadbeef00ULL);
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, foreign, &kv_ok),
+                "resolve(kv top, FOREIGN cache identity) -> null");
+
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), nullptr),
+                "resolve(null top) -> null");
+
+    const llama_kv_cache_context           kv_fail(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    const llama_kv_cache_iswa_context      iswa_fail(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    const llama_memory_hybrid_context      hyb_fail(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    const llama_memory_hybrid_iswa_context hyb_iswa_fail(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), &kv_fail),
+                "resolve(failed kv top) -> null");
+
+    // the crash scenario per wrapper type: wrong-role / wrapper tops never produce a pointer
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), &hyb_fail),
+                "resolve(kv role, hybrid top) -> null (no blind cast)");
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), &iswa_fail),
+                "resolve(kv role, iswa top) -> null (no blind cast)");
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::KV, kv_ok.get_kv(), &hyb_iswa_fail),
+                "resolve(kv role, hybrid-iswa top) -> null (no blind cast)");
+    expect_null(llama_graph_mtp_chain_resolve(llm_graph_posmask_role::HYBRID_ATTN, kv_ok.get_kv(), &iswa_fail),
+                "resolve(hybrid role, iswa top) -> null");
+}
+
+// case 6: a REAL plain-kv cache — the resolution unlocks the get_n_kv_prefix read the
+// chain input bakes per step. correct role + anchor resolves; the resolved context
+// answers the prefix query the can_reuse loop makes; a foreign cache identity declines.
+// model stand-in per test-llama-posmask-eligibility.cpp: llama_model_base needs the
+// arch pure-virtuals overridden; no tensors loaded, CPU-only cache build.
+struct mtp_chain_fake_model : llama_model_base {
+    mtp_chain_fake_model() : llama_model_base(llama_model_default_params()) {}
+    void load_arch_hparams(llama_model_loader &) override {}
+    void load_arch_tensors(llama_model_loader &) override {}
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override { return nullptr; }
+};
+
+static void test_mtp_chain_resolve_real_cache(void) {
+    mtp_chain_fake_model model;
+
+    llama_hparams & hp = model.hparams;
+    hp.n_layer_all             = 1;
+    hp.n_layer_nextn           = 0;
+    hp.n_layer_kv_from_start   = -1;   // < 0: every layer has KV
+    hp.n_head_arr[0]           = 1;
+    hp.n_head_kv_arr[0]        = 1;
+    hp.n_embd_head_k_full      = 8;
+    hp.n_embd_head_v_full      = 8;
+
+    llama_kv_cache cache(model, hp,
+            /* type_k   */ GGML_TYPE_F32,
+            /* type_v   */ GGML_TYPE_F32,
+            /* v_trans  */ false,
+            /* offload  */ false,
+            /* unified  */ true,
+            /* kv_size  */ 512,
+            /* n_seq_max*/ 1,
+            /* n_pad    */ 1,
+            /* n_swa    */ 0,
+            /* swa_type */ LLAMA_SWA_TYPE_NONE,
+            /* other    */ nullptr,
+            /* filter   */ nullptr,
+            /* reuse    */ nullptr,
+            /* share    */ nullptr);
+
+    auto top = cache.init_full();
+    const auto * kvc =
+        top && top->get_status() == LLAMA_MEMORY_STATUS_SUCCESS
+            ? llama_graph_mtp_chain_resolve(llama_graph_mtp_chain_top_role(top.get()), &cache, top.get())
+            : nullptr;
+
+    // correct top-level type + role + identity anchor: resolves to the usable kv context
+    expect(kvc != nullptr, true, "resolve(real plain-kv top, recorded role) -> context");
+
+    if (kvc) {
+        // the check the hardened can_reuse loop performs per step: the empty cache
+        // reports the padding floor (max(n_pad, 256)), so a step baked at that length
+        // matches and a stale (wrong) baked length does not
+        const uint32_t n_kv_cur = kvc->get_n_kv_prefix(1);
+
+        expect(n_kv_cur == 256u, true, "get_n_kv_prefix on the real cache = padding floor");
+
+        // simulate the per-step comparison the input makes (matching / stale baked n_kv)
+        const uint32_t baked_ok   = n_kv_cur;
+        const uint32_t baked_stale = n_kv_cur + 256;
+        expect(baked_ok == kvc->get_n_kv_prefix(1), true, "chain step with matching n_kv -> reuse ok");
+        expect(baked_stale == kvc->get_n_kv_prefix(1), false, "chain step with stale n_kv -> no reuse");
+    }
+
+    // a different underlying cache with the same role: identity anchor declines
+    expect_null(llama_graph_mtp_chain_resolve(llama_graph_mtp_chain_top_role(top.get()),
+               reinterpret_cast<const llama_kv_cache *>(0x1ULL), top.get()),
+               "resolve(real top, FOREIGN cache identity) -> null");
+}
+
 int main(void) {
     printf("posmask reuse-lifetime regression tests (ws53)\n");
+
+    llama_backend_init();
 
     test_layout_geometry();
     test_resolver_null();
     test_can_reuse_wrapper_toplevel();
+
+    test_mtp_chain_top_role();
+    test_mtp_chain_resolve_declines();
+    test_mtp_chain_resolve_real_cache();
+
+    llama_backend_free();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
