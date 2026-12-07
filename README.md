@@ -14,17 +14,22 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-06): T>=2 looping ships, posmask on by default (CUDA+HIP).**
+> **Status (2026-12-07): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
+> live (#19 fixed, 8deeeddc5).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
 > Radeon R9700 (gfx1201) 57.3 -> **126 / 92 / 75** (MTP 2.1x, needs the PT-planar
 > kernels in this branch); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
 > (18 easy, 2 medium) n=20, executed-test grading: V100 vanilla 16/20, looped T=3+MTP
 > 17/20 on the fixed binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
-> 16/15 with MTP (ws57) - depth and MTP COST quality on AMD HIP; the earlier
-> "depth improves quality on AMD" rows were cross-build artifacts and are retired.
-> Caveat (issue #19): the loop LoRAs in the ship file are not yet applied by the graph; all
-> /20 quality rows are adapter-null and under re-verification.
+> 16/15 with MTP (ws57, adapter-null) - retired. n=75 easy quality ladder: the ws59
+> adapter-null control is FLAT across depth (69-70-69-68, all p >= 0.727); with the loop
+> LoRAs live (ws62, binary 8deeeddc5) every depth/LoRA comparison points positive - T=1 70,
+> T=2 72, T=3 72 vs LoRA-off anchors 68-70 (all /75; easy tier saturated at 96%, so no
+> single cell is significant; medium-40 (ws63) is running to decide significance).
+> Issue #19 (loop LoRAs loaded but not applied by the graph): FIXED, merged 8deeeddc5
+> (2026-12-07). All /20 quality rows are adapter-null and superseded by the ws59/ws62
+> n=75 tables.
 > T=1 equals stock at pass-set level everywhere; per-token byte identity holds on
 > CUDA/Metal, NOT on HIP (deterministic divergence ~token 20-60).
 > Key flags per platform: see

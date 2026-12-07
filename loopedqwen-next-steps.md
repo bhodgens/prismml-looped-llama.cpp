@@ -43,6 +43,22 @@ supersede it:
    stock 359, T1 358, T2 282, T3 234 (pp2048 ub2048).
    Reports: /Users/caimlas/loopedqwen-ws56-prefill.md, -ws56-amd.md
 7. HARNESS NOTE: the n=20 set is 18 easy + 2 medium (verified in dataset); v2 harness + easy75 set at tools/lcb-harness/ (grader 4 outcomes, sign-test compare); all /20 quality rows in this doc predate the label fix.
+8. QUALITY NARRATIVE CORRECTED (ws59 + ws62, 2026-12-07): "looping regresses quality" is
+   DEAD. ws59 (adapter-null control, n=75 easy): ladder 69/70/69/68, MTP -1/-2, every
+   transition p >= 0.727 - FLAT, not a regression verdict. #19 (loop LoRAs loaded but never
+   applied) was FIXED and merged (8deeeddc5); ws62 re-laddered n=75 with LoRAs live on
+   binary 8deeeddc5: T=1 70, T=2 72, T=3 72, T=3+MTP 70, LoRA-off anchors 68/69/70 (all
+   /75). Verdict (ws62 report, compact): "Not PASS ... Not FLAT either: this is the first
+   ladder in the campaign with EVERY directional comparison pointing the right way - depth
+   +2 with LoRAs live (adapter-null was -1 per step), LoRA activation +3/+4 at fixed depth
+   ... the dead adapters were actively suppressing trained quality ... the easy tier cannot
+   resolve it statistically - 72/75 = 96% pass is saturated." All deltas are still within
+   n=75 jitter (sign-test p = 0.219-0.688; no cell significant). ws58's seed-jitter +1-2 at
+   n=20 and ws57's "depth COSTS quality" read are both superseded by the n=75 tables.
+   DECISIVE NEXT: medium-40 ladder (ws63, RUNNING) on the unsaturated medium tier decides
+   significance. Ship default is LoRAs-live (kill-switch env LLAMA_LOOPED_DISABLE_LORA=1;
+   proof line at -v: "loop lora: core=96 coda=72 gated=yes disabled_env=0").
+   Reports: /Users/caimlas/loopedqwen-ws59-n75.md, /Users/caimlas/loopedqwen-ws62-reladder.md.
 Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
 and the defect-history sections remain accurate.
 

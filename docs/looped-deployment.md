@@ -14,8 +14,14 @@ pre-WS40: **V100 = T=2, `--flash-attn off`, NO MTP** (15/20 at 47.0 t/s, zero-ri
 (63.1 t/s) is conditional on the WS40 cross-request cascade fix; T=3 + MTP is dead until then.
 T=1 + MTP remains the fallback on the old flags. This doc is the operational layer, not the
 quality verdict.
-Caveat (issue #19): the loop LoRAs in the ship file are not yet applied by the graph; all
-/20 quality rows in this runbook are adapter-null and under re-verification. Speed/decode
+Caveat (issue #19): FIXED, merged 8deeeddc5 (2026-12-07) - the loop LoRAs are now applied.
+/20 quality rows in this runbook are adapter-null and SUPERSEDED: the current quality truth
+is the n=75 tables (ws59 adapter-null control, flat 69/70/69/68; ws62 LoRA-live ladder,
+T=1 70 / T=2 72 / T=3 72 vs LoRA-off anchors 68-70, easy tier saturated at 96%, medium-40
+(ws63) running for significance). Ship config is now LoRA-live; the escape hatch is
+`LLAMA_LOOPED_DISABLE_LORA=1` (kill-switch, bit-identity gate passed at n=75, ws62 W1 vs W2:
+0/75 flips). Proof line at `-v` load time: `loop lora: core=96 coda=72 gated=yes
+disabled_env=<0|1>`. Speed/decode
 numbers are unaffected (the LoRA path was absent from all timing baselines too).
 
 ---
