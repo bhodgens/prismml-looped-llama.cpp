@@ -462,6 +462,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   32768 > ~/git/kvq-eval/band/run-sim32c.log 2>&1; echo rc=\$? > ~/git/kvq-eval/band/STATUS32C" &'
   (bundle /tmp/kvq-plan6.bundle from the Mac worktree; expect 'differing-dump proof' in the log before
   trusting the dump as a band cell).
+- CA-24 (orchestrator, socrates pre-stage 2026-12-06, socrates ~/git/kvq-eval/ENV-SOCRATES.md): wave B/C
+  host pre-staged. HEAD eaff96287 clone at ~/git/kvq-eval (baseline/ dirs untouched), CUDA V100 build
+  PASS 843s -j8 (sm_70, all 6 kvq targets), built WITHOUT kvq CUDA kernels = pre-02a baseline banked for
+  02b regression diffs. ANOMALY found+fixed: test-kvq-codec case5 SEGFAULTED 3/3 on socrates gcc - the
+  pre-audit's 'MINOR UB (1 << -1) at the b=0 edge' (test-kvq-codec.cpp:311) was never fixed and paid out
+  on the second platform; guard commit fa0c4f905, 10/10 green. Lesson (now twice-confirmed): MINOR
+  UB-class audit findings must be fixed BEFORE cross-platform runs, not deferred. Host: 105 GB disk free
+  (95% used), 46 GiB RAM, 2x V100 (16+5 GiB held by pre-existing tenants, 0% util), load normal.
+  READY-FOR-02B: yes.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
