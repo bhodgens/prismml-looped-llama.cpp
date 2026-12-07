@@ -481,6 +481,28 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   and leaf 07's ship cells gain a third backend leg. Note the VRAM constraint: 11.9 GB fits the 7.4 GB
   model + ~2-3 GB KV/ctx - deep-context 128K+ cells stay on R9700 (borg) per #9 first-class rule; sm_86
   serves CORRECTNESS cells, not the perf bar.
+- CA-26 (orchestrator, leaf 02a full report 2026-12-06, commit 665c2fef3): F4 = EXECUTED ON REAL AMPERE
+  (RTX 3060 sm_86): 15 equivalence cases nmse 9.33e-08..7.25e-07 (bar 2e-5), 30/30 8-run bitwise
+  identity, 30/30 shuffled-page identity, LSE 3/3, SCORE_TOPK 2/2 (plain+striped, 100% multiset-agree),
+  streams fused-vs-single bitwise 2/2; V100 decline verified by full-suite execution (all cells decline
+  via supports_op, no abort, 4/4); spills: none except one kvq_precise<256,48> variant (4B). Contract
+  deltas landed with the commit: (a) CRITICAL in-scope fix - leaf 01's CPU oracle used FLAT row-major
+  indexing contradicting ggml strides (masked by n_tail=1 cells; multi-row failed at ~1e-1; the forward
+  had never been executed at runtime pre-02a) - now stride-correct, orchestrator-reviewed hunk-by-hunk,
+  all kvq ctest still green. (b) op_params [3] = page-pool capacity (kc ne[1]*ne[3]) - serves as layout
+  max for S>1; per-stream [5+s] falls back to [1]; leaf 03 stream ctor must fill [3]/[5..12] per C1b.
+  (c) C2 TAB LAYOUT DIVERGENCE: kernels want K inv plane TRANSPOSED (byte[field + D*dim]) + step/bits aux
+  in FIELD order; pack_table stores CODEC order - resolved via kvq_permute_tab adapter in
+  kvq-attn-launch.cuh (pool scratch, no per-launch malloc); LEAF 06 MUST REUSE the adapter. Orchestrator
+  ruling: keep the adapter; do NOT change leaf 01 codec/case6 to kernel layout (churn > benefit, C2 stays
+  normative as stored). (d) ggml_cuda_top_k_f32 added to top-k.cu via bitonic/radix ONLY (never CUB
+  DeviceTopK - unordered output violates determinism). (e) cp_async_commit_group local shim in
+  kvq-attn-launch.cuh (leaf 06 may hoist). (f) VALIDATOR CONFLICT (open): ggml_kvq_attn_validate asserts
+  [13..15]==0 but SCORE_TOPK kernel reads n_top/n_sink from [13]/[14] - fix = relax validator for TOPK
+  mode (1-line ggml.c) - ASSIGNED to integration step (src/ file outside both open lanes). (g) C1 shape
+  discipline for 02b/06: k/v are (D, n_tail, G, S) in our fork - the vendor test's [D,G,n_rows] permuted
+  view is NOT normative. (h) test-kvq-codec case5 segfault reproduced pre-existing on base at socrates -
+  ALREADY FIXED by fa0c4f905 (1<<-1 UB); 02a's clone lagged; no new work.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
