@@ -520,6 +520,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   coarse SIMT dominates and is several-fold slower than Ampere spans -> 07 docs/ship matrix record
   V100 as VRAM-tier-only leg; #9 bar stays borg R9700. LSE/SCORE_TOPK vendor-coverage-zero risk
   (R7) unchanged.
+- CA-28 (orchestrator, borg window 2026-12-07, MEASURED pinned H2D bandwidth - replaces CA-9/CA-18's
+  assumed ~22 GB/s): borg ~/git/kvq-eval/probes/h2d_bw.hip, hipHostRegister 256 MB, 8 x 256 MB
+  hipMemcpy H2D. R9700 (hip:0, with Strata resident): 7.2 GB/s. Strix (hip:1, integrated): 79.2 GB/s.
+  Consequences: (1) CA-9's bandwidth-non-binding claim HOLDS on Strix (demand 3.6-3.9 GB/s = 0.05x)
+  but SHRINKS on the R9700 bar host: demand/achievable = ~0.5x (was 0.16-0.26x) - prefetch overlap
+  headroom on R9700 is ~2x, not ~6x; leaf 05's NOT-NOW stands stronger on R9700, and 04's host-tier
+  pipelining claims must cite 7.2 GB/s for R9700 cells, never the old estimate. (2) Numbers are
+  single-stream staging with a tenant resident - 07 docs record them as measured-conditions values.
+  (3) D2H probe skipped (hipEvent path errored; H2D is the prefetch direction). Also this window:
+  borg ctest -L kvq = 5/5 green incl. the case8 fix on gcc/x86 (issue #25 verified closed); the 128K
+  floor chain (f16ref + q8kv + compare) relaunched at ~/git/kvq-eval/repo/band128 (STATUS128, waiter
+  armed) replacing the abandoned pre-fix PARTIAL dump; ws57 MTP arms grading SURVIVED the reboot:
+  shipT2mtp 16/20 (walls 4), shipT3mtp 15/20 (walls 5) - Strix full ws57 ladder now complete:
+  18/18/17/17 no-MTP, 16/15 MTP (already reflected in deck slide 5).
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
