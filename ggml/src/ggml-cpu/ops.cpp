@@ -11825,6 +11825,11 @@ static void ggml_kvq_attn_dequant_row_q8_0(const ggml_tensor * t, int64_t row_fl
     dequantize_row_q8_0(blocks, out, d);
 }
 
+// element (i1, i2, i3) as a flat row index under the tensor strides (row = i1 axis, nb1 = row size)
+static int64_t ggml_kvq_row_index(const ggml_tensor * t, int64_t i1, int64_t i2, int64_t i3) {
+    return (int64_t) (i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3])/t->nb[1];
+}
+
 // decode one packed K/V row into f32: x[i] = sum_c (u_c - 2^(b-1) + 0.5)*step_c*inv_c[i]*scale_c + mu[i]
 // with the i8 grid + per-component scale of llama_kvq_pack_table (inv[c][i]*scale_c summed against
 // the code, so the kernel multiply is (code + 0.5)*step*scale per component)
@@ -11927,10 +11932,11 @@ static void ggml_kvq_attn_f32(
                     for (int64_t r = 0; r < n_coarse; r++) {
                         const int64_t chunk = r/n_chunk_rows;
                         const int64_t rrow  = r % n_chunk_rows;
-                        const int64_t page  = ((const int32_t *) pt->data)[chunk*S + s];
-                        const int64_t kslot = (2*g + 0)*kc->ne[3] + page;   // tab slot i1 = 2*g (K)
-                        const int64_t widx  = ((rrow*G + g)*kc->ne[3] + page)*kc->ne[0]; // row start, kc [nwk, C, G, n_pages]
-                        ggml_kvq_attn_decode_row(tab, kslot, (const int32_t *) ((const char *) kc->data + widx*kc->nb[0]),
+                        const int64_t page  = ((const int32_t *) ((const char *) pt->data + chunk*pt->nb[0] + s*pt->nb[1]))[0];
+                        // tab [slot bytes, 2*G, n_pages]: slot i1 = 2*g (K) at page (i2)
+                        const int64_t kslot = ((2*g + 0)*tab->nb[1] + page*tab->nb[2])/tab->nb[1];
+                        const int64_t krow_i = (rrow*kc->nb[1] + g*kc->nb[2] + page*kc->nb[3])/kc->nb[1]; // kc [nwk, C, G, n_pages]
+                        ggml_kvq_attn_decode_row(tab, kslot, (const int32_t *) ((const char *) kc->data + krow_i*kc->nb[1]),
                             (int32_t) kc->ne[0], 1.0f, D, krow.data());
                         float dot = 0.0f;
                         for (int64_t i = 0; i < D; i++) {
@@ -11946,11 +11952,11 @@ static void ggml_kvq_attn_f32(
                 // rkv [D, cap, G, 2*S]: K of stream s at i3 = 2*s, V at i3 = 2*s + 1
                 if (rkv && cap > 0) {
                     for (int64_t c = 0; c < cap; c++) {
-                        const int64_t rr = ((const int32_t *) ridx->data)[(c*G + g)*S + s];
+                        const int64_t rr = ((const int32_t *) ((const char *) ridx->data + c*ridx->nb[0] + g*ridx->nb[1] + s*ridx->nb[2]))[0];
                         if (rr < 0 || rr >= n_coarse) {
                             continue; // empty slot
                         }
-                        const int64_t kflat = (c*rkv->ne[2] + g)*rkv->ne[3] + (2*s + 0);
+                        const int64_t kflat = ggml_kvq_row_index(rkv, c, g, 2*s + 0); // rkv [D, cap, G, 2*S]
                         ggml_kvq_attn_dequant_row_q8_0(rkv, kflat, krow.data(), D);
                         float dot = 0.0f;
                         for (int64_t i = 0; i < D; i++) {
@@ -11966,7 +11972,7 @@ static void ggml_kvq_attn_f32(
                 // tail rows (precise q8_0): tail row r is cache row n_coarse + r
                 for (int64_t r = 0; r < n_tail; r++) {
                     const int64_t kidx = n_coarse + r;
-                    const int64_t kflat = (r*G + g)*S + s; // k [D, n_tail, G, S]
+                    const int64_t kflat = ggml_kvq_row_index(k, r, g, s); // k [D, n_tail, G, S]
                     ggml_kvq_attn_dequant_row_q8_0(k, kflat, krow.data(), D);
                     float dot = 0.0f;
                     for (int64_t i = 0; i < D; i++) {
@@ -12006,12 +12012,12 @@ static void ggml_kvq_attn_f32(
                         }
                         const int64_t chunk = r/n_chunk_rows;
                         const int64_t rrow  = r % n_chunk_rows;
-                        const int64_t page  = ((const int32_t *) pt->data)[chunk*S + s];
-                        const int64_t vslot = (2*g + 1)*vc->ne[3] + page;   // tab slot i1 = 2*g + 1 (V)
+                        const int64_t page  = ((const int32_t *) ((const char *) pt->data + chunk*pt->nb[0] + s*pt->nb[1]))[0];
+                        const int64_t vslot = ((2*g + 1)*tab->nb[1] + page*tab->nb[2])/tab->nb[1]; // tab slot i1 = 2*g + 1 (V)
                         const bool no_vgain = (mode & GGML_KVQ_NO_VGAIN) != 0;
                         int32_t nwv = (int32_t) vc->ne[0] - (no_vgain ? 0 : 1);
-                        const int64_t widx  = ((rrow*G + g)*vc->ne[3] + page)*vc->ne[0]; // row start
-                        const int32_t * words = (const int32_t *) ((const char *) vc->data + widx*vc->nb[0]);
+                        const int64_t vrow_idx = (rrow*vc->nb[1] + g*vc->nb[2] + page*vc->nb[3])/vc->nb[1]; // row start
+                        const int32_t * words = (const int32_t *) ((const char *) vc->data + vrow_idx*vc->nb[1]);
                         const float gain = no_vgain ? 1.0f
                             : ggml_fp16_to_fp32((ggml_fp16_t) (words[nwv] & 0xffff));
                         ggml_kvq_attn_decode_row(tab, vslot, words, nwv, gain, D, vrow.data());
@@ -12024,11 +12030,11 @@ static void ggml_kvq_attn_f32(
 
                 if (rkv && cap > 0) {
                     for (int64_t c = 0; c < cap; c++) {
-                        const int64_t rr = ((const int32_t *) ridx->data)[(c*G + g)*S + s];
+                        const int64_t rr = ((const int32_t *) ((const char *) ridx->data + c*ridx->nb[0] + g*ridx->nb[1] + s*ridx->nb[2]))[0];
                         if (rr < 0 || rr >= n_coarse) {
                             continue;
                         }
-                        const int64_t vflat = (c*rkv->ne[2] + g)*rkv->ne[3] + (2*s + 1);
+                        const int64_t vflat = ggml_kvq_row_index(rkv, c, g, 2*s + 1);
                         ggml_kvq_attn_dequant_row_q8_0(rkv, vflat, vrow.data(), D);
                         const float w = wsum[rr]/den;
                         for (int64_t i = 0; i < D; i++) {
@@ -12038,7 +12044,7 @@ static void ggml_kvq_attn_f32(
                 }
 
                 for (int64_t r = 0; r < n_tail; r++) {
-                    const int64_t vflat = (r*G + g)*S + s;
+                    const int64_t vflat = ggml_kvq_row_index(v, r, g, s);
                     ggml_kvq_attn_dequant_row_q8_0(v, vflat, vrow.data(), D);
                     const float w = wsum[n_coarse + r]/den;
                     for (int64_t i = 0; i < D; i++) {

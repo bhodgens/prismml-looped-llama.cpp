@@ -470,6 +470,14 @@ endif()
 # KVQ_API_AVAILABLE flips and the stub TU compiles away; the codec symbols
 # come from the production TU (src/llama-kvq-codec.cpp, CA-4 orchestrator
 # append to LLAMA_CORE_SOURCES pending - linked directly here meanwhile).
+# kvq leaf 02a: fused attention vs the CPU reference oracle (F4 gate cells).
+# CPU cells run everywhere; CUDA cells run only when the device gate accepts
+# the node (sm_80+ from 02a, sm_70 after 02b), declined cells print a line.
+llama_build_and_test(test-kvq-attn.cpp ../src/llama-kvq-codec.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set_source_files_properties(test-kvq-attn.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
 llama_build_and_test(test-kvq-codec.cpp ../src/llama-kvq-codec.cpp
     LABEL kvq LINK ggml)
 target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)

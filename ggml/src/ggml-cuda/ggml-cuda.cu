@@ -28,6 +28,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/kvq-attn.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -2689,6 +2690,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_cuda_flash_attn_ext(ctx, dst);
+            break;
+        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a)
+            ggml_cuda_op_kvq_attn(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
@@ -8382,6 +8386,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a): sm_80+ gate + shape gates
+            return ggml_cuda_kvq_attn_supported(dev_ctx->device, op);
         case GGML_OP_KVQ_FIT:
             // plans/kvq (leaf 04): fit kernels land in 02a; CUDA must not claim
             // the op until then (a silent CPU offload of the fitter graphs is
@@ -8464,6 +8470,14 @@ static bool ggml_backend_cuda_device_supports_flash_attn_posmask(ggml_backend_de
 #endif // GGML_USE_HIP
 }
 
+// kvq capability (plans/kvq C6, leaf 02a): per-cc, so a device is only claimed by the
+// kernels that actually run on it (V100 stays false until 02b; the node-level probe in
+// 03's build path is the C3b guard, this marker is necessary but not sufficient).
+static bool ggml_backend_cuda_device_supports_kvq_attn(ggml_backend_dev_t dev) {
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return kvq_attn_supported_cc(ggml_cuda_info().devices[ctx->device].cc);
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -8481,7 +8495,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
     /* .supports_flash_attn_posmask = */ ggml_backend_cuda_device_supports_flash_attn_posmask,
-    /* .supports_kvq_attn       = */ NULL, // kvq kernels land in 02a/02b; CUDA must stay false until then
+    /* .supports_kvq_attn       = */ ggml_backend_cuda_device_supports_kvq_attn, // per-cc gate (02a sm_80+, 02b sm_70)
 };
 
 // backend reg
