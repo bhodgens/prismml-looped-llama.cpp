@@ -318,7 +318,7 @@ kvq precedent at :466-470.
 | 00T | REVIEWED - harness v3; sim fixes 08d153d54 + 34fe6faf6 + 9ea8423c4 (rewrite reaches attention, verified); C5b confirmation sim re-running on SOCRALES (borg parked) - lane deleg_9859bea7 | 256696a3a + 9ea8423c4 |
 | 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
 | 02a | REVIEWED + COMMITTED (665c2fef3 + validator fix f751ea2e7 + CA-26); F4 EXECUTED on sm_86 (RTX 3060): 15 cases nmse<=7.3e-7, bitwise determinism, LSE/TOPK/streams green; V100 decline proven by execution | 665c2fef3 |
-| 02b | IN_PROGRESS - dispatched 2026-12-06; V100 available for F5 runtime cells | |
+| 02b | REVIEWED + COMMITTED (f74e4ffd8); F5 V100 runtime green: 17 cases NMSE<=7.3e-7, 30/30 bitwise + page identity; 2 determinism bugs found+fixed; coarse dominates (V100 = VRAM-tier perf leg) | f74e4ffd8 |
 | 03 | REVIEWED + COMMITTED (d977d5c57); eligibility 12/12; T>=2 + MTP refusals in; default-off unchanged; kvq ctest 3/3 | d977d5c57 |
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
 | 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
@@ -503,6 +503,23 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   discipline for 02b/06: k/v are (D, n_tail, G, S) in our fork - the vendor test's [D,G,n_rows] permuted
   view is NOT normative. (h) test-kvq-codec case5 segfault reproduced pre-existing on base at socrates -
   ALREADY FIXED by fa0c4f905 (1<<-1 UB); 02a's clone lagged; no new work.
+- CA-27 (orchestrator, leaf 02b return 2026-12-07, commit f74e4ffd8): F5 GREEN on V100 runtime (17 cases
+  NMSE 9.3e-08..7.3e-07 bar 2e-5; 30/30 8-run bitwise + shuffled-page identity; LSE/TOPK/streams
+  executed via arch-neutral 02a kernels on SIMT partials). Two determinism bugs found+fixed during
+  validation: (1) SIMT staging left the vendor edge rows (i=-1 leading word, past-last word)
+  UNINITIALIZED - Ampere masks this via cp.async zfill, SIMT must zero-fill - first V100 run showed
+  D=256 nmse 1.0 with repeats differ 8; (2) D=256/D=128 q8 rows are not the 16B-multiple the cp path
+  assumed - uniform uint2 8B staging fixed it. INTEGRATION-REVIEW ITEMS from 02b's reports: (a) host
+  op-body is a deliberate COPY of 02a's static ggml_cuda_op_kvq_attn_d with the launch seam swapped
+  (serialization rule kept 02b out of 02a's files) - op_params/slot-map changes must touch BOTH places;
+  (b) the two sm70 extern decls want hoisting into kvq-attn.cuh beside the seam decl; (c) 02a's
+  kvq_attn_supported_cc 'until 02b' comment is stale (truth = the OR arms in ggml-cuda.cu); (d) seam
+  cleanup split cc-gate from shape-gate in 02a's supported function; (e) test-kvq-codec case8
+  gram float-accum tolerance FAILs on socrates gcc (PRE-EXISTING at clean HEAD 9a86b50fa, diff-stash
+  proven; Mac passes) - candidate GitHub issue or tolerance amendment; (f) V100 perf disposition:
+  coarse SIMT dominates and is several-fold slower than Ampere spans -> 07 docs/ship matrix record
+  V100 as VRAM-tier-only leg; #9 bar stays borg R9700. LSE/SCORE_TOPK vendor-coverage-zero risk
+  (R7) unchanged.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
