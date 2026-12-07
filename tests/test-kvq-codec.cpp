@@ -310,9 +310,11 @@ static void test_pack_edges(const char * name) {
         std::vector<int8_t> ref_codes(KVQ_TEST_D);
         {
             std::mt19937 rng(b*77 + 5);
-            std::uniform_int_distribution<int> cd(-(1 << (b - 1)), (1 << (b - 1)) - 1); // code range
-            for (int c = 0; c < KVQ_TEST_D; c++) {
-                ref_codes[c] = (int8_t) cd(rng);
+            if (b > 0) { // 1 << -1 is UB at the 0-bit edge; b=0 codes are unused below
+                std::uniform_int_distribution<int> cd(-(1 << (b - 1)), (1 << (b - 1)) - 1); // code range
+                for (int c = 0; c < KVQ_TEST_D; c++) {
+                    ref_codes[c] = (int8_t) cd(rng);
+                }
             }
         }
         std::vector<int32_t> rows((size_t) nw);
