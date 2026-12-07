@@ -394,10 +394,12 @@ struct kv_store {
     std::vector<std::vector<double>> qgram;          // [slot][chunk][g][D*D]
     std::vector<int> prev_nkv;                       // per slot
     std::vector<int> rewritten_upto;                 // per slot (pass 2)
+    std::vector<std::vector<ggml_fp16_t>> k_orig;    // [slot*n_heads+g][pos*D] pre-fit snapshot
 };
 
 static kv_store g_cap;
 static int g_pass1_slots = 0; // FA nodes per ubatch, counted in capture pass 1
+static std::map<int, int> g_layer_slot; // cache layer -> capture slot (recorded in pass 1)
 static std::vector<int> g_sim_written_upto; // per slot: rows already rewritten in pass 2
 static int g_real_tokens = 0; // prompt tokens actually decoded (pads are skipped)
 
@@ -470,6 +472,12 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
     }
     const int slot = g_stats.fa_seen % g_pass1_slots;
     g_stats.fa_seen++;
+    {
+        int layer = -1;
+        if (sscanf(k->view_src ? k->view_src->name : "", "cache_k_l%d", &layer) == 1 && layer >= 0) {
+            g_layer_slot[layer] = slot;
+        }
+    }
     // rows this ubatch wrote (cpy_k already done at ask=false): [p0, min(n_kv, p0 + L))
     // the looped graph fires several FA nodes per ubatch (layer x pass); each one
     // owns its own cache slot and all slots advance in lockstep, so append at
@@ -534,6 +542,7 @@ struct dump_params {
     int    random_tokens     = 0;
     int    ubatch            = 0;
     bool   sim               = false;
+    std::string sim_pass1_out; // sim mode: pass-1 dump path (differing-dump proof)
 };
 
 static bool load_tokens(const dump_params & dp, const llama_vocab * vocab, std::vector<llama_token> & toks) {
@@ -733,45 +742,56 @@ static void fit_offline(int chunk_rows) {
 
 // ---------------------------------------------------------------------------
 // sim mode: pass 1 capture (exact reference dump), offline codec fit,
-// pass 2 replay with reconstructed history rows written pre-eval at ask=true
-// (only chunks fully below the current ubatch start are rewritten, so cpy_k/cpy_v
-// nodes in the same sched range - which write rows >= ubatch start - never
-// touch them, and each row is quantized exactly once)
+// pass 2 replay with reconstructed history rows written into the cache between
+// the ubatch's cpy_k/cpy_v fills and the FA read (see sim2_cb), so the fills
+// cannot restore the exact rows and every later FA attends over the rewrite
 // ---------------------------------------------------------------------------
 
-// pass-2 replay callback: at ask=true of an FA node, overwrite completed history
-// chunks with the reconstructed rows; return false so FA folds into the batch
+// pass-2 replay callback. The rewrite must land on the cache buffer AFTER the
+// ubatch's cpy_k/cpy_v fills and BEFORE the FA node reads them. Probe evidence on
+// the looped graph: the sched walk batches [fills ... FA] into one compute range,
+// so a write issued at FA ask=true runs before the fills and is restored by them
+// (pass-2 dump byte-identical to pass-1). Claiming the K/V PERMUTE nodes (the FA
+// inputs, evaluated between the fills and FA) splits the range
+// [.. fills .. perm] -> write at post-eval (synced) -> [FA reads rewrite]. The
+// permute tensor is a view over the persistent cache buffer, so writes through it
+// are visible to the following FA compute.
 static bool sim2_cb(ggml_tensor * t, bool ask, void *) {
+    const bool is_k = t->op == GGML_OP_PERMUTE && strstr(t->name, "cache_k_l") == t->name;
+    const bool is_v = t->op == GGML_OP_PERMUTE && strstr(t->name, "cache_v_l") == t->name;
+    if (!ask) {
+        if (is_k || is_v) {
+            int layer = -1;
+            if (sscanf(t->name, is_k ? "cache_k_l%d" : "cache_v_l%d", &layer) != 1 || layer < 0) {
+                return true;
+            }
+            const int slot = g_layer_slot.count(layer) ? g_layer_slot[layer] : (layer % g_pass1_slots);
+            const int upto = std::min(g_cap.rewritten_upto[slot], (int) t->ne[1]);
+            const int p = g_cfg.sinks;
+            if (p < upto) {
+                auto & rows = is_k ? g_cap.k : g_cap.v;
+                for (int64_t g = 0; g < g_cap.n_heads; g++) {
+                    write_rows_range(t, rows[(size_t) slot*g_cap.n_heads + g], p, upto, (int) g, g_cap.D);
+                }
+                if (is_k && upto > g_sim_written_upto[slot]) {
+                    g_stats.rows_rewritten += upto - std::max(g_sim_written_upto[slot], p);
+                    g_sim_written_upto[slot] = upto;
+                }
+            }
+        }
+        return true; // keep the sched node walk alive (CA-21)
+    }
+    if (is_k || is_v) {
+        return true; // split the compute range here; rewrite lands at post-eval
+    }
     if (t->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;
     }
-    if (!ask) {
-        return true; // keep the sched node walk alive for the next FA ask
-    }
-    ggml_tensor * k = t->src[1]; // [D, n_kv, G] f16 view, post-permute
-    ggml_tensor * v = t->src[2]; // [D, n_kv, G] f16 view, post-permute
-    const int64_t n_kv = k->ne[1];
-    const int slot = g_stats.fa_seen % g_pass1_slots;
     g_stats.fa_seen++;
-    // rows below rewritten_upto were reconstructed offline; write them once
-    const int upto = std::min(g_cap.rewritten_upto[slot], (int) n_kv);
-    if (upto > g_sim_written_upto[slot]) {
-        for (int64_t g = 0; g < g_cap.n_heads; g++) {
-            auto & krows = g_cap.k[(size_t) slot*g_cap.n_heads + g];
-            auto & vrows = g_cap.v[(size_t) slot*g_cap.n_heads + g];
-            int p = std::max<int64_t>(g_sim_written_upto[slot], g_cfg.sinks);
-            if (p < upto) {
-                write_rows_range(k, krows, p, upto, (int) g, g_cap.D);
-                write_rows_range(v, vrows, p, upto, (int) g, g_cap.D);
-                g_stats.rows_rewritten += (int)(upto - p);
-            }
-        }
-        g_sim_written_upto[slot] = upto;
-    }
-    return false;
+    return true; // claim FA post-eval, keeping the walk alive (CA-21)
 }
 
-static int run_sim(const dump_params & dp) {
+static int run_sim(dump_params dp) {
     llama_model_params mparams = llama_model_default_params();
     llama_model_ptr model(llama_model_load_from_file(dp.model, mparams));
     if (!model) {
@@ -824,7 +844,11 @@ static int run_sim(const dump_params & dp) {
         llama_memory_clear(llama_get_memory(ctx1), true);
     }
     g_stats.fa_seen = 0;
-    FILE * out1 = fopen(dp.out, "w");
+    static std::string s_pass1_out; // outlives dp2.out pointer
+    s_pass1_out = std::string(dp.out) + ".pass1";
+    dump_params dp2 = dp; // pass 1 writes to a side file
+    dp2.out = s_pass1_out.c_str();
+    FILE * out1 = fopen(dp2.out, "w");
     if (!out1) {
         fprintf(stderr, "cannot open %s\n", dp.out);
         return 2;
@@ -834,10 +858,13 @@ static int run_sim(const dump_params & dp) {
     if (!ok1) {
         return 2;
     }
+    dp.sim_pass1_out = s_pass1_out;
     const int pass1_fa = g_stats.fa_seen;
     printf("pass 1 done: %d FA post-eval observations, %d positions captured\n", pass1_fa, g_cap.n_pos);
 
     // ---- offline codec fit over captured rows ----
+    // diagnostic snapshot of the pre-fit rows (differing-dump proof reference)
+    g_cap.k_orig = g_cap.k;
     fit_offline(g_cfg.chunk);
     if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
         fprintf(stderr, "sim: activation proof FAILED (chunks_fitted=%d, rt_mag=%g)\n",
@@ -860,6 +887,7 @@ static int run_sim(const dump_params & dp) {
     // ---- pass 2: replay with reconstructed history ----
     g_sim_written_upto.assign(g_pass1_slots, 0);
     g_cap.rewritten_upto.assign(g_pass1_slots, (g_cap.n_pos/g_cfg.chunk)*g_cfg.chunk);
+    g_stats.fa_seen = 0;
     llama_context * ctx2 = make_ctx(model.get(), dp, sim2_cb);
     if (!ctx2) {
         fprintf(stderr, "pass 2: failed to create context\n");
@@ -874,11 +902,55 @@ static int run_sim(const dump_params & dp) {
     fclose(out2);
     printf("pass 2 done: %d rows rewritten, %d FA intercepts\n", g_stats.rows_rewritten, g_stats.fa_seen);
 
-    // activation proof gate: history rows must have been rewritten and a flip-level
-    // signal must exist if the codec quantized anything
+    // activation proof gate: history rows must have been rewritten, the rewritten
+    // rows must differ from the originals (codec actually quantized), and the
+    // dump must differ from pass 1 (the rewrite is visible to attention).
     if (g_stats.rows_rewritten == 0) {
         fprintf(stderr, "sim: activation proof FAILED (0 rows rewritten)\n");
         return 2;
+    }
+    {
+        int rows_differing = 0, rows_total = 0;
+        for (size_t i = 0; i < g_cap.k_orig.size() && i < g_cap.k.size(); i++) {
+            const size_t n = std::min(g_cap.k_orig[i].size(), g_cap.k[i].size());
+            for (size_t j = 0; j < n; j += g_cap.D) {
+                rows_total++;
+                if (memcmp(&g_cap.k_orig[i][j], &g_cap.k[i][j], (size_t) g_cap.D*sizeof(ggml_fp16_t)) != 0) {
+                    rows_differing++;
+                }
+            }
+        }
+        if (rows_differing == 0) {
+            fprintf(stderr, "sim: activation proof FAILED (%d rows rewritten but none differ from capture)\n", g_stats.rows_rewritten);
+            return 2;
+        }
+        printf("activation: %d/%d rows differ from capture\n", rows_differing, rows_total);
+    }
+    {
+        // differing-dump proof: pass 2 ran with --out = dp.out; compare against pass 1
+        FILE * a = fopen(dp.sim_pass1_out.c_str(), "rb");
+        FILE * b = fopen(dp.out, "rb");
+        if (!a || !b) {
+            fprintf(stderr, "sim: cannot reopen dumps for differing-dump proof\n");
+            if (a) fclose(a);
+            if (b) fclose(b);
+            return 2;
+        }
+        bool differ = false;
+        int c;
+        while ((c = fgetc(a)) != EOF) {
+            if (c != fgetc(b)) { differ = true; break; }
+        }
+        if (!differ && fgetc(b) != EOF) {
+            differ = true;
+        }
+        fclose(a);
+        fclose(b);
+        if (!differ) {
+            fprintf(stderr, "sim: activation proof FAILED (pass-2 dump identical to pass-1 - rewrite did not reach attention)\n");
+            return 2;
+        }
+        printf("differing-dump proof: pass-2 dump differs from pass-1 - rewrite reaches attention\n");
     }
     return ok2 ? 0 : 2;
 }
