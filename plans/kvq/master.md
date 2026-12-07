@@ -317,7 +317,7 @@ kvq precedent at :466-470.
 |---|---|---|
 | 00T | REVIEWED - harness v3 + probe fix 08d153d54; C5b PROVISIONAL pasted (floor-anchored); sim cells pending crash fix (00T follow-up lane); OQ5 answered: vendor CPU ref vs CUDA = statistical only | 256696a3a + 08d153d54 |
 | 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
-| 02a | PENDING (blocked by 01 + C5b) | |
+| 02a | IN_PROGRESS - dispatched 2026-12-06 on qwen3.8-flash; socrates pre-staging running in parallel (isolated ~/git/kvq-eval/repo-02b) | |
 | 02b | PENDING (blocked by 02a + C5b) | |
 | 03 | REVIEWED + COMMITTED (d977d5c57); eligibility 12/12; T>=2 + MTP refusals in; default-off unchanged; kvq ctest 3/3 | d977d5c57 |
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
