@@ -440,6 +440,38 @@ llama_build(test-export-graph-ops.cpp)
 # Not wired into ctest: currently fails to link by design.
 llama_build(test-looped-config.cpp)
 
+# issue #19: loop LoRA application - nonzero fixture build + bit-comparison
+# tests. The fixture files are regenerated at build time from the checked-in
+# generators; the test drives the llama API directly (no CLI subprocess).
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if (Python3_Interpreter_FOUND)
+    set(LOOPTINY "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped.gguf")
+    set(LOOPNZ   "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped-nonzero.gguf")
+    set(LOOPMIX  "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped-mixer.gguf")
+    set(STOCKT   "${CMAKE_CURRENT_BINARY_DIR}/tiny-stock.gguf")
+    set(TINYGEN  "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/make_tiny_gguf.py")
+    set(NZPATCH  "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/patch_nonzero_lora.py")
+    add_custom_command(
+        OUTPUT "${LOOPTINY}" "${STOCKT}"
+        COMMAND Python3::Interpreter "${TINYGEN}" --out "${CMAKE_CURRENT_BINARY_DIR}/tiny.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LOOPNZ}"
+        COMMAND Python3::Interpreter "${NZPATCH}" "${LOOPTINY}" "${LOOPNZ}"
+        DEPENDS "${NZPATCH}" "${LOOPTINY}"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LOOPMIX}"
+        COMMAND Python3::Interpreter "${NZPATCH}" "${LOOPTINY}" "${LOOPMIX}" --no-lora
+        DEPENDS "${NZPATCH}" "${LOOPTINY}"
+        VERBATIM)
+    add_custom_target(looped-lora-fixtures DEPENDS "${LOOPTINY}" "${LOOPNZ}" "${LOOPMIX}" "${STOCKT}")
+    llama_build_and_test(test-looped-lora.cpp LABEL behavior ARGS
+        "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}")
+    add_dependencies(test-looped-lora looped-lora-fixtures)
+endif()
+
 # posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
 # stubs (tests/posmask-stubs/) so the binaries run and assert RED while the
 # C1/C2/C3 APIs are unimplemented; leaf 01 flips POSMASK_API_AVAILABLE and

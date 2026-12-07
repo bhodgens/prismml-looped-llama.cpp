@@ -319,7 +319,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    // qwen35_looped issue #19: linear_attn.in_proj_qkv overlay (null ctx elsewhere)
+    ggml_tensor * qkv_mixed = loop_lora_apply("in_proj_qkv",
+            build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s), input, il);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
@@ -357,6 +359,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
             n_embd_head,     n_head_kv,
             n_embd_head,     n_head_kv,
             il, false);
+    // qwen35_looped issue #19: self_attn q/k/v overlays. The fused q slice
+    // (head*2 per head) IS the reference q_proj output: the q-gate doubling is
+    // inside q_proj, so Qcur_full needs no per-slice handling here.
+    Qcur_full = loop_lora_apply("q_proj", Qcur_full, cur, il);
+    Kcur      = loop_lora_apply("k_proj", Kcur,      cur, il);
+    Vcur      = loop_lora_apply("v_proj", Vcur,      cur, il);
     cb(Qcur_full, "Qcur_full", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
@@ -415,7 +423,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    // qwen35_looped issue #19: self_attn.o_proj overlay (gate applied after, per reference)
+    cur = loop_lora_apply("o_proj",
+            build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s), cur, il);
     cb(cur, "attn_output", il);
 
     return cur;
@@ -444,7 +454,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    // qwen35_looped issue #19: linear_attn.in_proj_b overlay (ssm_beta)
+    ggml_tensor * beta = loop_lora_apply("in_proj_b",
+            build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s), cur, il);
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
@@ -453,7 +465,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    // qwen35_looped issue #19: linear_attn.in_proj_a overlay (ssm_alpha)
+    ggml_tensor * alpha = loop_lora_apply("in_proj_a",
+            build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s), cur, il);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
@@ -610,7 +624,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     // Output projection
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    // qwen35_looped issue #19: linear_attn.out_proj overlay (ssm_out)
+    cur = loop_lora_apply("out_proj",
+            build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s), final_output, il);
     cb(cur, "linear_attn_out", il);
 
     return cur;

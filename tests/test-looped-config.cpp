@@ -43,6 +43,7 @@ void     looped_extrapolate(float * out, const float * m_last, const float * ref
 void     looped_cross_pass_mixer(float * out, const float * xf, const float * dk, const float * g, const float * delta, int n);
 float    looped_inv_rms(const float * v, int n);
 bool     looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all);
+float    looped_lora_scale(int rank, int d_in, int d_out, float alpha);
 
 static int fails = 0;
 static int checks = 0;
@@ -329,6 +330,17 @@ static void test_ngl_short(void) {
     CHECK_BOOL("ngl_short(-1,113)",  looped_ngl_short(-1, 113),  false);
 }
 
+// issue #19: LoRA scale contract (looped_qwen38.py:362-366).
+static void test_lora_scale(void) {
+    // alpha > 0: scale = alpha / eff_rank, eff_rank = min(rank, d_in, d_out)
+    CHECK_F32("scale(16,64,128,a32)", looped_lora_scale(16, 64, 128, 32.0f), 2.0f);
+    CHECK_F32("scale(8,64,4,a32) rank-clamped", looped_lora_scale(8, 64, 4, 32.0f), 8.0f);
+    // alpha <= 0 with a live rank: unscaled v1 LoRA -> 1.0
+    CHECK_F32("scale(16,64,128,a0)", looped_lora_scale(16, 64, 128, 0.0f), 1.0f);
+    // no rank: delta contributes nothing
+    CHECK_F32("scale(0,64,128,a32)", looped_lora_scale(0, 64, 128, 32.0f), 0.0f);
+}
+
 int main(int argc, char ** argv) {
     // silence unused warnings; the binary takes no arguments
     (void) argc;
@@ -344,6 +356,7 @@ int main(int argc, char ** argv) {
     test_cross_pass_mixer();
     test_inv_rms();
     test_ngl_short();
+    test_lora_scale();
 
     printf("%d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;

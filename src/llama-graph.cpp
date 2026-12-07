@@ -17,6 +17,9 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+// qwen35_looped issue #19: loop_lora_ctx / loop_proj_bit definitions
+#include "models/qwen35-looped.h"
+
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -1994,6 +1997,96 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+// qwen35_looped issue #19: GGUF lora family name -> coverage bit (0 = unknown,
+// never required, never asserted)
+int loop_proj_bit_of(const char * proj) {
+    if (strcmp(proj, "q_proj")      == 0) return LOOP_PROJ_Q;
+    if (strcmp(proj, "k_proj")      == 0) return LOOP_PROJ_K;
+    if (strcmp(proj, "v_proj")      == 0) return LOOP_PROJ_V;
+    if (strcmp(proj, "o_proj")      == 0) return LOOP_PROJ_O;
+    if (strcmp(proj, "in_proj_qkv") == 0) return LOOP_PROJ_IN_QKV;
+    if (strcmp(proj, "in_proj_a")   == 0) return LOOP_PROJ_IN_A;
+    if (strcmp(proj, "in_proj_b")   == 0) return LOOP_PROJ_IN_B;
+    if (strcmp(proj, "out_proj")    == 0) return LOOP_PROJ_OUT;
+    if (strcmp(proj, "up_proj")     == 0) return LOOP_PROJ_UP;
+    if (strcmp(proj, "down_proj")   == 0) return LOOP_PROJ_DOWN;
+    return 0;
+}
+
+// qwen35_looped issue #19: apply the loop overlay LoRA at a projection site.
+// Reference looped_qwen38.py LoRALinear.__call__ 397-425 (eval path 415-425):
+//   h = a @ x; if gated: h *= 1 + pass_delta[p] + rem_delta[r]; y += scale * (b @ h)
+// Slot clamp 384-388: cap = min(rows-1, max(0, max_slot)); idx = clamp(0, cap).
+// Gated only when p_idx/rem_idx >= 0 (core extra passes); coda runs ungated.
+// Null ctx (every non-looped graph, pass 0, coda at T=1, kill-switch env)
+// returns y untouched: zero graph changes, zero extra nodes.
+ggml_tensor * llm_graph_context::loop_lora_apply(const char * proj, ggml_tensor * y, ggml_tensor * x, int il) const {
+    if (loop_lora == nullptr || loop_lora->by_proj == nullptr) {
+        return y;
+    }
+
+    const auto & by_proj = *loop_lora->by_proj;
+    const auto it = by_proj.find(proj);
+    if (it == by_proj.end()) {
+        return y;
+    }
+
+    const loop_proj_lora & l = it->second;
+    if (l.a == nullptr || l.b == nullptr) {
+        // the family was loaded into the map without a/b - a load bug, not a
+        // dead adapter; the coverage circuit in the looped graph catches it
+        return y;
+    }
+
+    // a: {n_in, rank}, b: {rank, n_out} (ggml ne). A registered family whose
+    // shapes do not fit this site would silently change nothing - abort
+    // instead (issue #19 loaded-but-dead kill-circuit).
+    GGML_ASSERT(x->ne[0] == l.a->ne[0] && "loop lora: n_in mismatch");
+    GGML_ASSERT(y->ne[0] == l.b->ne[1] && "loop lora: n_out mismatch");
+    GGML_ASSERT(l.a->ne[1] == l.b->ne[0] && "loop lora: rank mismatch");
+
+    ggml_tensor * h = ggml_mul_mat(ctx0, l.a, x);
+
+    const bool gated = loop_lora->p_idx >= 0 && loop_lora->rem_idx >= 0
+        && l.pass_delta != nullptr && l.rem_delta != nullptr;
+    if (gated) {
+        const int cap_pd = std::min((int) l.pass_delta->ne[1] - 1, std::max(0, loop_lora->max_slot));
+        const int cap_rd = std::min((int) l.rem_delta->ne[1]  - 1, std::max(0, loop_lora->max_slot));
+        const int pi = std::max(0, std::min(loop_lora->p_idx, cap_pd));
+        const int ri = std::max(0, std::min(loop_lora->rem_idx, cap_rd));
+
+        ggml_tensor * pd = ggml_view_1d(ctx0, l.pass_delta, l.pass_delta->ne[0], pi * l.pass_delta->nb[1]);
+        ggml_tensor * rd = ggml_view_1d(ctx0, l.rem_delta,  l.rem_delta->ne[0],  ri * l.rem_delta->nb[1]);
+        if (pd->type != h->type) {
+            pd = ggml_cast(ctx0, pd, h->type);
+        }
+        if (rd->type != h->type) {
+            rd = ggml_cast(ctx0, rd, h->type);
+        }
+        ggml_tensor * one = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, h->type, 1), 1.0f);
+        ggml_tensor * gate = ggml_add(ctx0, pd, ggml_add(ctx0, rd, one));
+        h = ggml_mul(ctx0, h, gate);
+        if (loop_lora->gated_counter) {
+            (*loop_lora->gated_counter)++;
+        }
+    }
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, l.b, h);
+    if (l.scale != 1.0f) {
+        delta = ggml_scale(ctx0, delta, l.scale);
+    }
+    cb(delta, "loop_lora_delta", il);
+
+    if (loop_lora->counter) {
+        (*loop_lora->counter)++;
+    }
+    if (const int bit = loop_proj_bit_of(proj)) {
+        loop_lora->applied_bits |= bit;
+    }
+
+    return ggml_add(ctx0, y, delta);
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {
@@ -2286,7 +2379,10 @@ ggml_tensor * llm_graph_context::build_ffn(
     GGML_ASSERT(!gate_s || !gate || gate->type != GGML_TYPE_NVFP4 || !has_lora(gate));
     GGML_ASSERT(!down_s || !down || down->type != GGML_TYPE_NVFP4 || !has_lora(down));
 
+    ggml_tensor * x_up = cur;
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
+    // qwen35_looped issue #19: mlp.up_proj overlay (null ctx on every other graph)
+    tmp = loop_lora_apply("up_proj", tmp, x_up, il);
     cb(tmp, "ffn_up", il);
 
     if (up_b) {
@@ -2444,7 +2540,10 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        ggml_tensor * x_down = cur;
         cur = build_lora_mm(down, cur);
+        // qwen35_looped issue #19: mlp.down_proj overlay
+        cur = loop_lora_apply("down_proj", cur, x_down, il);
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
             // GLM4, GLM4_MOE, and JAIS2 seem to have numerical issues with half-precision accumulators
             ggml_prec_set_acc(cur, GGML_PREC_F32);

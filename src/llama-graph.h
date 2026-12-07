@@ -21,6 +21,10 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+
+// qwen35_looped issue #19: loop overlay LoRA injection context (defined in
+// models/qwen35-looped.h); the graph only holds a pointer, set by the looped graph
+struct loop_lora_ctx;
 struct llama_prec_policy;
 struct llama_hadamard;
 struct llama_model;
@@ -1345,6 +1349,20 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr) const;
+
+    // qwen35_looped issue #19: apply the loop overlay LoRA for a projection.
+    // y = base output, x = projection input. No-op (returns y unchanged) when
+    // loop_lora is null (every non-looped graph) or the projection is not in
+    // the active target map; a loaded family with mismatched shapes aborts
+    // (loaded-but-dead is the bug #19 closes). Semantics follow the reference
+    // (looped_qwen38.py LoRALinear.__call__): h = A x; h *= 1 + pass_delta[p] +
+    // rem_delta[r] (core only); y += scale * B h with scale = alpha/rank.
+    // self_attn q/k/v are hooked at the separated Qcur/Kcur/Vcur outputs of
+    // build_qkv, so no fused-slice variant is needed here.
+    ggml_tensor * loop_lora_apply(const char * proj, ggml_tensor * y, ggml_tensor * x, int il) const;
+
+    // set per layer-run by the looped graph; null on all other graphs
+    ::loop_lora_ctx * loop_lora = nullptr;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
     // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
