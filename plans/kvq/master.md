@@ -471,6 +471,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   UB-class audit findings must be fixed BEFORE cross-platform runs, not deferred. Host: 105 GB disk free
   (95% used), 46 GiB RAM, 2x V100 (16+5 GiB held by pre-existing tenants, 0% util), load normal.
   READY-FOR-02B: yes.
+- CA-25 (orchestrator, leaf 02a return 2026-12-06): FLEET FACT CORRECTION vs findings s3 - socrates has a
+  THIRD GPU: RTX 3060 12GB at compute capability 8.6 (sm_86), discovered by leaf 02a during runtime
+  verification (device enumeration: 'NVIDIA GeForce RTX 3060, compute capability 8.6, VRAM 11906 MiB').
+  The plan's premise 'vendor sm_80+ kernels cannot run on any fleet GPU' is WRONG: the vendor kernel
+  path (cp.async + mma.sync m16n8k16) DOES run on sm_86 (Ampere family). Leaf 02a's test-kvq-attn
+  exercised real sm_80-path CUDA cells on it (5/5 Passed incl. fused-stream bitwise cells). Consequence:
+  F4 runtime verification = AVAILABLE (sm_86), C5b sim-vs-CUDA cross-checks become possible pre-06,
+  and leaf 07's ship cells gain a third backend leg. Note the VRAM constraint: 11.9 GB fits the 7.4 GB
+  model + ~2-3 GB KV/ctx - deep-context 128K+ cells stay on R9700 (borg) per #9 first-class rule; sm_86
+  serves CORRECTNESS cells, not the perf bar.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
