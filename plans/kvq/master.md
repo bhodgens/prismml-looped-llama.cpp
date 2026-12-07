@@ -442,9 +442,26 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   reports 5 FA nodes/ubatch (was 1), observations scale with ubatches x passes, activation counters
   green, sim-vs-f16ref KLD 1.6e-07 (nonzero, near-tie as expected at 1b/2b on 64 tokens). Borg
   32K re-run CONFIRMS: 'sim: 24 FA nodes per ubatch' (16 full-attn layers x pass structure + sinks).
-  A gcc build break en route (missing <stdexcept> in llama-kvq-pool.cpp) fixed e46da226b. The
-  model-band-vacuous state is OVER: the re-run (ctx32768.kvqsim2.ndjson, STATUS32B) will produce the
-  first real whole-model sim KLD/top-1 for C5b confirmation.
+  A gcc build break en route (missing <stdexcept> in llama-kvq-pool.cpp) fixed e46da226b. NOTE (CA-23
+  supersedes this line's final clause): the re-run's dumps were STILL vacuous - see CA-23.
+- CA-23 (orchestrator, rewrite-visibility resolution 2026-12-06, fix 9ea8423c4): the kvqsim2 run
+  (STATUS32B rc=0, 384 chunks, 3.1M rows rewritten, OQ1 0.9638, OQ2 [0.35,3.94]) STILL produced a
+  byte-identical pass-2 dump - a THIRD vacuity, caught by the new permanent gate. Root cause (probe-
+  proven): sched node-walk batches cpy_k/cpy_v SET_ROWS fills THROUGH the FA node into ONE compute
+  range (ggml-backend.cpp:2016-2045); an ask-time rewrite is re-materialized over by the fills of the
+  same range before FA computes. View-chain probe disproved scratch-view theory (FA src root pointer =
+  persistent cache across ubatches); slot math verified correct. Fix: sim2_cb claims the cache_k_l/
+  cache_v_l PERMUTE nodes between fills and FA to split the range, writes at their synced post-eval.
+  Two permanent gates added to --sim: rows-must-differ-from-capture, pass1-vs-pass2 differing-dump
+  proof (exit 2 on identical). Validated by orchestrator: tiny fixture exit 0 both gates green, kvq
+  ctest 4/4. THE kvqsim2 32K DATA IS VOID (pre-fix binary); relaunch after borg reboot with the fixed
+  harness: ssh borg 'cd ~/git/kvq-eval/repo && git fetch /tmp/kvq-plan6.bundle plan/kvq && git merge
+  FETCH_HEAD && cmake --build build-cpu --target test-kvq-fidelity -j8 && nohup bash -c
+  "LLAMA_LOOPED_PASSES=3 ./build-cpu/bin/test-kvq-fidelity --sim --model ~/models/looped-omega0-socrates.gguf
+  --random-tokens 32768 --out ~/git/kvq-eval/band/ctx32768.kvqsim3.ndjson --chunk 8192 --max-positions
+  32768 > ~/git/kvq-eval/band/run-sim32c.log 2>&1; echo rc=\$? > ~/git/kvq-eval/band/STATUS32C" &'
+  (bundle /tmp/kvq-plan6.bundle from the Mac worktree; expect 'differing-dump proof' in the log before
+  trusting the dump as a band cell).
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
