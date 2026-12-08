@@ -409,7 +409,8 @@ def main():
         "greedy_gen": N_GEN,
         "tiny_fixture": {"n_phys": 8, "core": [2, 6], "t_max": T_MAX,
                          "n_embd": N, "omega_t2": 0.25, "omega_t3": 0.15,
-                         "lora_rank": 16, "lora_alpha": 32.0},
+                         "lora_rank": 16, "lora_alpha": 32.0,
+                         "ssm_head_dim": 16},
         "pin_cases": [{"name": n, "T": T, "thinking": th} for n, T, d, th in PIN_CASES],
     }, indent=1) + "\n")
 

@@ -40,7 +40,7 @@ VOCAB = 128
 CTX = 64
 N_EMBD_HEAD = 8         # attention head dim (q/k); q width = head*2 per q gate
 FULL_ATTN_INTERVAL = 4  # layers 3 and 7 are full attention
-SSM_D_STATE = 8         # head dim for GDN (key/value dim per head)
+SSM_D_STATE = 16        # head dim for GDN; CUDA dispatch covers S_v in {16,32,64,128} (issue #29)
 SSM_N_GROUP = 2         # k heads
 SSM_DT_RANK = 4         # v heads
 SSM_D_CONV = 4
@@ -128,9 +128,9 @@ def build(flavor, out_path, seed, mrope=False, mtp=False):
     add("output_norm.weight", np.ones((N_EMBD,), dtype=np.float32))
 
     # per-layer weights; GDN conv/dt/a/beta/alpha shapes follow qwen35.cpp
-    key_dim = SSM_D_STATE * SSM_N_GROUP            # 16
-    val_dim = SSM_D_STATE * SSM_DT_RANK            # 32
-    conv_dim = key_dim * 2 + val_dim               # 64
+    key_dim = SSM_D_STATE * SSM_N_GROUP            # 32
+    val_dim = SSM_D_STATE * SSM_DT_RANK            # 64
+    conv_dim = key_dim * 2 + val_dim               # 128
     qkv_full = N_EMBD_HEAD * N_HEAD * 2            # attention qkv width w/ q gate
     for il in range(N_PHYS):
         p = f"blk.{il}."
