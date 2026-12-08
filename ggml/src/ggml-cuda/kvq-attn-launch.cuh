@@ -12,6 +12,7 @@
 #pragma once
 
 #include "kvq-attn.cuh" // common.cuh + the per-cc capability gate (kvq_attn_supported_cc)
+#include "cp-async.cuh" // CP_ASYNC_AVAILABLE (NVIDIA-only, common.cuh:332) for the commit-group shim
 
 #include <algorithm>
 
@@ -161,6 +162,29 @@ static __device__ __forceinline__ float kvq_exp2(const float x) {
     return x == -INFINITY ? 0.0f : exp2f(x);
 }
 
+// HIP (leaf 06): the fork treats __byte_perm as NVIDIA-side-only (mmq-load-tiles.cuh:52-83 guards
+// it with ggml_hip_perm, mmq.cuh:1571 excludes its funnelshift user from HIP) - hip-feasibility.md
+// R5's "native under clang-HIP" cites that NVIDIA-only file, so do not rely on it. Selector
+// semantics match: both decode 4 nibble-selectors (0-3 -> 1st byte operand, 4-7 -> 2nd).
+static __device__ __forceinline__ uint32_t kvq_byte_perm(const uint32_t a, const uint32_t b, const uint32_t sel) {
+#if defined(GGML_USE_HIP)
+    return ggml_hip_perm(b, a, sel);
+#else
+    return __byte_perm(a, b, sel);
+#endif // defined(GGML_USE_HIP)
+}
+
+// (b:a) >> sh truncated to 32 bits (CUDA __funnelshift_r / shf.r.clamp semantics: sh clamps to 32);
+// all kvq shift amounts are <= 8 by construction (packed 8-bit field widths)
+static __device__ __forceinline__ uint32_t kvq_funnelshift_r(const uint32_t a, const uint32_t b, const uint32_t sh) {
+#if defined(GGML_USE_HIP)
+    const uint32_t s = sh > 32 ? 32 : sh;
+    return s == 0 ? a : (s == 32 ? b : ((a >> s) | (b << (32 - s))));
+#else
+    return __funnelshift_r(a, b, sh);
+#endif // defined(GGML_USE_HIP)
+}
+
 // a field u is extracted one bit early (the staging has a leading word) into bits 1.. of a 16-bit lane,
 // 0x6001 | u << 1 is the f16 value 512 + u + 0.5, minus sub = 512 + 2^(bits-1) (512.5 for 0 bits) gives code + 0.5 exactly
 static __device__ __forceinline__ uint32_t kvq_to_half2(const uint32_t y, const uint32_t sub) {
@@ -170,16 +194,28 @@ static __device__ __forceinline__ uint32_t kvq_to_half2(const uint32_t y, const 
 
 // code + 0.5 of a component pair from the 32 bits at its offset
 static __device__ __forceinline__ uint32_t kvq_pair(const uint32_t lo, const uint32_t hi, const uint4 m) {
-    const uint32_t x = __funnelshift_r(lo, hi, m.y);
-    const uint32_t y = (__byte_perm(x, x >> (m.y >> 8), 0x5410) & m.z) | 0x60016001u;
+    const uint32_t x = kvq_funnelshift_r(lo, hi, m.y);
+    const uint32_t y = (kvq_byte_perm(x, x >> (m.y >> 8), 0x5410) & m.z) | 0x60016001u;
     return kvq_to_half2(y, m.w);
 }
 
 // code + 0.5 of one component in two rows (lo/hi words of both rows), sh = shift, mk = masks
 static __device__ __forceinline__ uint32_t kvq_rows(const uint2 lo, const uint2 hi, const uint32_t sh, const uint32_t mk, const uint32_t sub) {
-    const uint32_t ua = __funnelshift_r(lo.x, hi.x, sh);
-    const uint32_t ub = __funnelshift_r(lo.y, hi.y, sh);
-    return kvq_to_half2((__byte_perm(ua, ub, 0x5410) & mk) | 0x60016001u, sub);
+    const uint32_t ua = kvq_funnelshift_r(lo.x, hi.x, sh);
+    const uint32_t ub = kvq_funnelshift_r(lo.y, hi.y, sh);
+    return kvq_to_half2((kvq_byte_perm(ua, ub, 0x5410) & mk) | 0x60016001u, sub);
+}
+
+// full-warp xor shuffle: CUDA's 3-arg form is fine, but the fork's hip.h macro takes the width
+// argument (3-arg call sites are NVIDIA-only, see top-k-select.cuh); width = WARP_SIZE = 32 =
+// the RDNA wave32 lane groups this code assumes, so both forms move the same lanes
+template <typename T>
+static __device__ __forceinline__ T kvq_shfl_xor_full(const T x, const int offset) {
+#if defined(GGML_USE_HIP)
+    return __shfl_xor_sync(0xFFFFFFFF, x, offset, WARP_SIZE);
+#else
+    return __shfl_xor_sync(0xFFFFFFFF, x, offset);
+#endif // defined(GGML_USE_HIP)
 }
 
 // max over the rows of a tile per column of this lane, written to s_red [WARPS][N] by lanes 0..3
@@ -192,9 +228,9 @@ static __device__ __forceinline__ void kvq_tile_max(const float (&x)[NT][4], flo
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             float mx = fmaxf(x[j][c], x[j][c + 2]);
-            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, 4));
-            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, 8));
-            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, 16));
+            mx = fmaxf(mx, kvq_shfl_xor_full(mx, 4));
+            mx = fmaxf(mx, kvq_shfl_xor_full(mx, 8));
+            mx = fmaxf(mx, kvq_shfl_xor_full(mx, 16));
             if (lane < 4) {
                 s_red[w*N + 8*j + 2*lane + c] = mx;
             }
@@ -244,9 +280,9 @@ static __device__ __forceinline__ void kvq_write_mz(const float (&m)[NT][2], con
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
             float s = z[j][c];
-            s += __shfl_xor_sync(0xFFFFFFFF, s, 4);
-            s += __shfl_xor_sync(0xFFFFFFFF, s, 8);
-            s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+            s += kvq_shfl_xor_full(s, 4);
+            s += kvq_shfl_xor_full(s, 8);
+            s += kvq_shfl_xor_full(s, 16);
             if (lane < 4) {
                 s_red[w*N + 8*j + 2*t4 + c] = s;
             }

@@ -884,14 +884,66 @@ static void test_streams(ggml_backend_t gpu) {
     }
 }
 
+// the device line for the log: type + the kvq capability marker state (leaf 06 hip-cell wiring:
+// a HIP device is listed even while it declines, so a borg run shows WHICH targets the gate
+// accepted; the F9 evidence table keys on these lines)
+static void kvq_report_devices() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        printf("  device %s (%s): kvq %s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                ggml_backend_dev_supports_kvq_attn(dev) ? "supported" : "declined");
+    }
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
     GGML_ASSERT(cpu);
+    // leaf 06 (HIP cells): device selection for the GPU cells. borg has a dGPU + an iGPU (R9700 +
+    // Strix): by_type(GPU) only ever reaches dGPUs (the iGPU is type IGPU), so add name/index env
+    // picks (KVQ_DEVICE_NAME, else KVQ_DEVICE_INDEX over GPU/IGPU devices, else first GPU, else
+    // first iGPU) without changing the default CUDA behavior
+    ggml_backend_t gpu = nullptr;
+    const char * want = getenv("KVQ_DEVICE_NAME");
+    const char * want_idx = getenv("KVQ_DEVICE_INDEX");
+    if (want) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(want);
+        if (!dev) {
+            printf("KVQ_DEVICE_NAME=%s not found\n", want);
+            return 1;
+        }
+        gpu = ggml_backend_dev_init(dev, nullptr);
+    } else if (want_idx) {
+        int n = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+            if (n++ == atoi(want_idx)) {
+                gpu = ggml_backend_dev_init(dev, nullptr);
+                break;
+            }
+        }
+        if (!gpu) {
+            printf("KVQ_DEVICE_INDEX=%s out of range (%d GPU/IGPU devices)\n", want_idx, n);
+            return 1;
+        }
+    } else {
+        gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+        if (!gpu) {
+            gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr); // HIP-only host: Strix alone
+        }
+    }
     printf("backends: %s%s%s\n", ggml_backend_name(cpu), gpu ? ", " : "", gpu ? ggml_backend_name(gpu) : "");
+    kvq_report_devices();
     if (gpu && !ggml_backend_dev_supports_kvq_attn(ggml_backend_get_device(gpu))) {
-        printf("note: the GPU declines kvq (capability gate: sm_80+ for 02a, sm_70 waits for 02b); GPU cells print declined\n");
+        printf("note: the GPU declines kvq (capability gate: sm_80+ for 02a, sm_70 for 02b, HIP declined until leaf 06's F9 cells go green per gfx target); GPU cells print declined\n");
     }
 
     const bool skip256 = getenv("KVQ_SKIP_D256") != nullptr;

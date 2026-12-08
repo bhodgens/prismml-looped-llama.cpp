@@ -15,16 +15,31 @@
 // Ampere and newer: the cp.async + mma path of kvq-attn.cu (02a). Volta (sm_70): the SIMT path of
 // kvq-coarse-sm70.cu - flip the sm_70 branch when 02b lands green, never before (a true marker with
 // an aborting kernel offloads kvq to the CPU reference = the posmask C3b silent-wrong-answer class).
-// HIP (borg) declines here until leaf 06 ports the kernels (amd_wmma_available path).
+// HIP (leaf 06): the mma path stays NVIDIA-only (its bodies are PTX asm: mma.sync/ldmatrix/cp.async);
+// the HIP arm of the op gate is the SIMT fallback seam (kvq_attn_simt_ready_cc in kvq-coarse-sm70.cu),
+// default-off until the F9 cells go green per gfx target on borg (C3b decline doctrine).
+
+// the HIP analog of ampere_mma_available (CA-8 gap 2): mirrors the AMD_WMMA_AVAILABLE gating of
+// common.cuh:310 (RDNA3 covers gfx110x + the gfx115x APUs incl. borg's gfx1151, RDNA4 covers gfx120x).
+// NOT wired into kvq_attn_supported_cc: the WMMA fragment maps the three kernels would need are the
+// R1 TODO (hand-derived per-arch register maps, hip-feasibility.md sections 1/3) - until they land
+// and validate, the only HIP-executable path is the SIMT fallback.
+[[maybe_unused]] static bool kvq_attn_amd_wmma_available_cc(const int cc) {
+    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+}
+
 static bool kvq_attn_supported_cc(const int cc) {
+    if (GGML_CUDA_CC_IS_AMD(cc)) {
+        return false; // leaf 06: the mma kernels decline; HIP executes through the SIMT seam gate
+    }
     if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
-        return false; // HIP/MUSA: leaves 06/07
+        return false; // MUSA: leaf 07
     }
     const int arch = ggml_cuda_highest_compiled_arch(cc);
     if (arch >= GGML_CUDA_CC_AMPERE) {
         return ampere_mma_available(cc); // sm_80+: the 02a kernels
     }
-    return false; // sm_70 and older: until 02b fills ggml_cuda_op_kvq_attn_sm70
+    return false; // sm_70: the 02b SIMT path, gated separately (kvq_attn_simt_ready_cc) - CA-27(c)
 }
 
 void ggml_cuda_op_kvq_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

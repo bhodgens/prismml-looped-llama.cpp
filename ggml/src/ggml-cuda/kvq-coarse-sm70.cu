@@ -33,7 +33,20 @@
 
 // the SIMT sm_70 kernels: no arch-specific instruction, Volta through Turing (sm_80+ runs the 02a
 // mma kernels; the host dispatch picks the path with the same cc range as kvq_attn_simt_ready_cc).
+// HIP (leaf 06): the same arch-neutral bodies compile for RDNA3/RDNA4 (wave32 lane math) and are
+// the fallback/decline path of the mma kernels. The device code is always compiled (build-green);
+// the HOST gate stays false until the F9 cells go green per gfx target on borg (C3b) - flip by
+// defining GGML_HIP_KVQ_SIMT_PROVEN (one line, kvq_attn_simt_ready_cc below; CA-12 verified the
+// staging/gather pattern this path uses on both archs).
+#if defined(GGML_USE_HIP)
+#if defined(RDNA3) || defined(RDNA4)
+#define KVQ_SIMT_AVAILABLE 1
+#else
+#define KVQ_SIMT_AVAILABLE 0
+#endif
+#else
 #define KVQ_SIMT_AVAILABLE (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ <= GGML_CUDA_CC_TURING)
+#endif
 
 // code + 0.5 of one component pair as f32 lanes (the SIMT twin of kvq_pair, same exact f16 values)
 static __device__ __forceinline__ float2 kvq_pair_f32(const uint32_t lo, const uint32_t hi, const uint4 m) {
@@ -364,7 +377,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
                     for (int c = 0; c < DPB; ++c) {
                         if (p != 0.0f && sub*DPB + c < nst_v) {
                             const uint32_t * pa = sv + (vf[c].x & 0xFFFF) + rr;
-                            const uint32_t x = __funnelshift_r(pa[0], pa[KVQ_LDR], vf[c].x >> 16);
+                            const uint32_t x = kvq_funnelshift_r(pa[0], pa[KVQ_LDR], vf[c].x >> 16);
                             const uint32_t y = ((x & ((vf[c].x >> 24)*0x2u)) | 0x6001u); // lane 0 only (row rr)
                             const uint32_t h = kvq_to_half2(y, vf[c].y & 0xFFFFu);
                             acc[c] += p*__half2float(*(const half *) &h);
@@ -434,7 +447,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
             const int64_t row = (a.mask_tail_only ? 0 : a.ncs) + r0 + e / a.L;
             live = live || __half2float(a.mask[row + (int64_t) (e % a.L)*a.mask_nb1]) != -INFINITY;
         }
-        if (!__syncthreads_or(live)) {
+        if (!__syncthreads_or(live)) { // HIP: proven in the fork (mmf.cuh:165 compiles under AMD_WMMA_AVAILABLE, CA-12 smoke)
             const int64_t ip = (int64_t) g*a.n_part + part0 + bx;
             if (tid < N) {
                 a.pm[ip*N + tid] = -INFINITY;
@@ -707,9 +720,14 @@ static void kvq_launch_simt(const kvq_args & a, const bool attn, const bool scor
         CUDA_CHECK(cudaEventCreate(&ev_tp1[id]));
     }
     bool tm = kvq_simt_timing_enabled();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cap); // the event readback below cannot run inside a graph capture
     tm = tm && cap == cudaStreamCaptureStatusNone;
+#else
+    // hip.h does not alias the capture-status API; the timing dump is a dev tool, off on HIP
+    tm = false;
+#endif
     CUDA_CHECK(cudaEventRecord(ev_fork[id], stream));
     CUDA_CHECK(cudaStreamWaitEvent(side, ev_fork[id], 0));
 
@@ -1012,8 +1030,22 @@ static void ggml_cuda_op_kvq_attn_sm70_d(ggml_backend_cuda_context & ctx, ggml_t
 }
 
 // the cc range of the SIMT path: NVIDIA Volta/Turing with a matching compiled arch (the kernels
-// exist in the cubin with device code); cc >= 800 stays on the 02a mma path
+// exist in the cubin with device code); cc >= 800 stays on the 02a mma path.
+// HIP (leaf 06): RDNA3/RDNA4 compile the SIMT device code (wave32 math holds; staging pattern
+// CA-12 probe-verified on gfx1201/gfx1151), but the gate stays false until the F9 matrix runs
+// green per gfx target on borg - then define GGML_HIP_KVQ_SIMT_PROVEN in this file (C3b: no
+// marker true before the kernels are proven; the WMMA mma port is a separate per-target flip,
+// see the HIP port state note in kvq-attn.cu)
 static bool kvq_attn_simt_ready_cc(const int cc) {
+    if (GGML_CUDA_CC_IS_AMD(cc)) {
+#ifdef GGML_HIP_KVQ_SIMT_PROVEN
+        const int arch = ggml_cuda_highest_compiled_arch(cc);
+        return (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
+               (GGML_CUDA_CC_IS_RDNA3(arch) || GGML_CUDA_CC_IS_RDNA4(arch));
+#else
+        return false; // until the F9 cells go green per gfx target (plans/kvq leaf 06)
+#endif // GGML_HIP_KVQ_SIMT_PROVEN
+    }
     if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
         return false;
     }
@@ -1068,7 +1100,11 @@ bool ggml_cuda_kvq_attn_sm70_ready(int device) {
 }
 
 void ggml_cuda_op_kvq_attn_sm70(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(kvq_attn_simt_ready_cc(ggml_cuda_info().devices[ctx.device].cc));
+    // GGML_ABORT not GGML_ASSERT: an NDEBUG release build must not launch unproven kernels
+    // (the C3b class); only reachable when a graph forces a node the supports_op gate declined
+    if (!kvq_attn_simt_ready_cc(ggml_cuda_info().devices[ctx.device].cc)) {
+        GGML_ABORT("kvq_attn: no SIMT kernel enabled for this device (HIP: awaiting leaf 06 F9 proof)");
+    }
     switch (dst->src[0]->ne[0]) {
         case 128: ggml_cuda_op_kvq_attn_sm70_d<128>(ctx, dst); break;
         case 256: ggml_cuda_op_kvq_attn_sm70_d<256>(ctx, dst); break;

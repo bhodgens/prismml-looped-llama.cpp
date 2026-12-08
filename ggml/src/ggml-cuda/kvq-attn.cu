@@ -63,12 +63,33 @@ static __device__ __forceinline__ void kvq_cp8(void * dst, const void * src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" : : "r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src));
 }
 
-// cp.async.commit_group is not in our cp-async.cuh (CA-8 gap, leaf 06 may hoist it); the kernels
-// only pair it with cp_async_wait_all, so a local shim keeps the staging code 1:1 with the vendor
+// cp.async.commit_group is not in our cp-async.cuh (CA-8 gap) - leaf 06 hoisted it there as
+// cp_async_commit_group: real PTX under CP_ASYNC_AVAILABLE, a documented no-op under SIMT
+// staging (copies are synchronous, so there is no group to commit); see cp-async.cuh
 static __device__ __forceinline__ void kvq_commit_group() {
-    asm volatile("cp.async.commit_group;");
+    cp_async_commit_group();
 }
 #endif // AMPERE_MMA_AVAILABLE
+
+// HIP port state (plans/kvq leaf 06):
+//  - AMPERE_MMA_AVAILABLE never opens under HIP (common.cuh:326), so the three kernels below
+//    (kvq_coarse, kvq_precise, kvq_precise_m) compile to NO_DEVICE_CODE stubs on AMD: this
+//    file's host path still builds through the hipcc glob, kvq_attn_supported_cc declines every
+//    AMD cc, and HIP executes through the SIMT seam in kvq-coarse-sm70.cu (GGML_HIP_KVQ_SIMT,
+//    default OFF until the F9 cells go green per gfx target on borg - C3b decline doctrine).
+//  - cp.async (kvq_cp4/kvq_cp8) has no RDNA analog (CP_ASYNC_AVAILABLE is NVIDIA-only,
+//    common.cuh:332; CA-12 verified on silicon): the SIMT seam stages synchronously instead.
+//  - WMMA variant of the three mma kernels: NOT ported here - deliberately. mma.sync m16n8k16
+//    maps to __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(_gfx12) (mma.cuh:1461 RDNA4 / :1468
+//    RDNA3), but kvq_mma and kvq_ldsm_x4/_trans above hand-index the fragments, so each arch
+//    needs its own register-map derivation (CA-8 gap 3 / hip-feasibility.md R1: silent-
+//    corruption class; the RDNA3 builtin FAILS to compile for gfx1201 - ifdef pairs are
+//    load-bearing, CA-12). Sequence when the window opens: borg probe list from
+//    hip-feasibility.md section 3 (toolchain, device props, RDNA3/RDNA4 WMMA probes + negative
+//    control, LDS-gather allclose) -> fragment unit probe -> kvq_precise end-to-end -> the
+//    other two reusing the derived map. LDS gather replaces ldmatrix per mma.cuh:838-990
+//    (DATA_LAYOUT_I_MAJOR, MIRRORED on RDNA3). Reuse kvq_permute_tab (CA-26), do NOT change
+//    the C2 pack layout (Notes in plans/kvq/06-hip-kvq-port.md).
 
 // coarse rows, N of the NA = a.N columns from n0; grid (n_cbpc*n_grp, n_chunk, G), block x takes rows x / n_grp and the columns from
 // n0 + (x % n_grp)*N (NA > N: column groups, fewer registers per thread)

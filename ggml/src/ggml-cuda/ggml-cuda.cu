@@ -8393,7 +8393,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
-        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a): sm_80+ gate + shape gates; (leaf 02b): sm_70 SIMT
+        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a): sm_80+ gate + shape gates; (leaf 02b): sm_70 SIMT;
+            // (leaf 06): both arms decline every AMD cc until the F9 cells go green on borg
+            // (kvq_attn_supported_cc: HIP off; kvq_attn_simt_ready_cc: GGML_HIP_KVQ_SIMT_PROVEN unset)
             return ggml_cuda_kvq_attn_supported(dev_ctx->device, op) ||
                    ggml_cuda_kvq_attn_supported_sm70(dev_ctx->device, op);
         case GGML_OP_KVQ_FIT:
