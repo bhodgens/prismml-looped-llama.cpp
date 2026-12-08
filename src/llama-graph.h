@@ -433,6 +433,8 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
                                   const llama_model & model,
                                   ggml_backend_dev_t dev);
 
+class llama_kvq_store;
+
 // kvq (plans/kvq C4): eligibility predicate, exported for tests (F6 table).
 // engages only when ALL true: --kvq on, env unset (LLAMA_KVQ_DISABLE), FA on,
 // causal, n_seq_max == 1 (OQ4 hard-refuse), VRAM tier, head_dim in {128, 256},
@@ -967,6 +969,10 @@ struct llm_graph_params {
     const llama_hadamard * hdmd = nullptr;
     ggml_tensor * mtp_chain_embd = nullptr;
 
+    // kvq (CA-29): the host-tier store, null unless the packed path engaged
+    llama_kvq_store * kvq_store = nullptr;
+    uint32_t          kvq_epoch = 0; // packed-ubatch epoch (graph reuse gate)
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1038,6 +1044,12 @@ struct llm_graph_params {
 
         // ARC-LAB: a chained MTP draft graph only for the same step count (its input checks the per-step KV lengths)
         if (cparams.mtp_chain_n != other.cparams.mtp_chain_n) {
+            return false;
+        }
+
+        // kvq (CA-29): a packed graph bakes per-ubatch tail views into its kvq
+        // nodes; rebuild whenever the packed epoch (or the store) changes
+        if (kvq_store != other.kvq_store || kvq_epoch != other.kvq_epoch) {
             return false;
         }
 
@@ -1257,6 +1269,10 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     ggml_tensor * mtp_chain_embd;
 
+    llama_kvq_store * const kvq_store; // kvq (CA-29): null unless the packed path engaged (const ptr, mutable target)
+    mutable bool kvq_store_declined = false; // CA-29: once the probe declines, the graph stays dense
+    mutable bool kvq_store_engaged = false;  // CA-29: first-accept log (once per graph)
+
     const llama_prec_policy * prec_policy;
 
     const llama_dspark_ctx * dspark_ctx;
@@ -1276,6 +1292,9 @@ struct llm_graph_context {
     ggml_cgraph  * gf   = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
+
+    // kvq (CA-29): dense fallback after the C6 probe declined the packed node
+    llama_kvq_store * kvq_active() const { return kvq_store_declined ? nullptr : kvq_store; }
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;

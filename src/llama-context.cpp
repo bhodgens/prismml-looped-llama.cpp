@@ -9,6 +9,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache.h"
+#include "llama-kvq-store.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory.h"
@@ -619,6 +620,8 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
         }
 
+        kvq_store_init();
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -787,12 +790,112 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+bool llama_context::sched_copy_kvq(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    // kvq (CA-29): the KIND_* trigger tensors (host-weight inputs); false for
+    // everything else, the normal weight-copy path runs
+    return lctx->kvq_store && lctx->kvq_store->copy(backend, src, dst, graph);
+}
+
+void llama_context::kvq_store_init() {
+    // CA-29 registration: build the two-tier store when --kvq passed eligibility
+    // on the attention cache device; every miss is one log line + dense path (G9)
+    kvq_store.reset();
+    kvq_kv = nullptr;
+
+    if (!cparams.kvq.enabled || !memory || model.hparams.no_alloc) {
+        return; // no_alloc: the fit-params probe builds throwaway contexts
+    }
+
+    llama_kv_cache * kv = nullptr;
+    if (auto * k = dynamic_cast<llama_kv_cache *>(memory.get())) {
+        kv = k;
+    } else if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        kv = hyb->get_mem_attn();
+    } else {
+        LLAMA_LOG_WARN("%s: kvq: the memory type has no plain attention cache, staying dense\n", __func__);
+        return;
+    }
+    if (kv == nullptr) {
+        return;
+    }
+
+    ggml_tensor * k0 = kv->get_k_storage(kv->get_layer_ids().empty() ? 0 : (int32_t) kv->get_layer_ids()[0]);
+    if (k0 == nullptr || k0->buffer == nullptr) {
+        LLAMA_LOG_WARN("%s: kvq: the attention cache is unallocated, staying dense\n", __func__);
+        return;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k0->buffer));
+    if (!llama_graph_kvq_eligible(cparams, model, dev)) {
+        LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense\n", __func__);
+        return;
+    }
+
+    // the host tier needs an exactly-q8_0 cache with the ring row layout
+    if (kv->type_k() != GGML_TYPE_Q8_0 || kv->type_v() != GGML_TYPE_Q8_0) {
+        LLAMA_LOG_WARN("%s: kvq: the cache is %s/%s, the packed path needs q8_0, staying dense\n",
+                __func__, ggml_type_name(kv->type_k()), ggml_type_name(kv->type_v()));
+        return;
+    }
+
+    const int32_t D = model.hparams.n_embd_head_k();
+    try {
+        kvq_store.reset(new llama_kvq_store(*kv, D, (int32_t) kv->get_size(),
+                cparams.kvq.chunk_rows, cparams.kvq.bits_k, cparams.kvq.bits_v,
+                cparams.kvq.resident_cap, cparams.kvq.n_sink, -1));
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: kvq: store refused: %s, staying dense\n", __func__, e.what());
+        kvq_store.reset();
+        return;
+    }
+
+    kvq_store->set_backend(backend_ptrs);
+
+    if (!kvq_store->enable(cparams.kvq, *kv)) {
+        LLAMA_LOG_WARN("%s: kvq: enable refused the config, staying dense\n", __func__);
+        kvq_store.reset();
+        return;
+    }
+
+    if (cparams.kvq.tier == LLAMA_KVQ_TIER_HOST) {
+        // re-home the cells into the pinned host ring (CA-16 layout contract)
+        try {
+            kv->set_ring(true);
+            kv->move_bufs(kvq_store->host_buft());
+            if (!kvq_store->rebind_cache(*kv)) {
+                LLAMA_LOG_WARN("%s: kvq: the ring rebinding failed, staying dense\n", __func__);
+                kvq_store.reset();
+                return;
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("%s: kvq: move_bufs failed: %s, staying dense\n", __func__, e.what());
+            kvq_store.reset();
+            return;
+        }
+    }
+
+    // the store points into the cache tensors: it must die before them
+    kvq_kv = kv;
+    LLAMA_LOG_INFO("%s: kvq: store enabled, tier=%s, pages=%d, device=%s\n", __func__,
+            cparams.kvq.tier == LLAMA_KVQ_TIER_HOST ? "host" : "vram",
+            (int) kvq_store->n_chunks(),
+            ggml_backend_dev_name(dev));
+}
+
 void llama_context::sched_new(size_t max_nodes, bool parallel) {
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, parallel, cparams.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    // kvq (CA-29/CA-3): the early copy callback fires the store's KIND_* triggers;
+    // NULL while the store is off, so the scheduler path is untouched (default-off)
+    if (kvq_store) {
+        ggml_backend_sched_set_copy_callback_early(sched.get(), sched_copy_kvq, this);
+    }
 }
 
 void llama_context::sched_reserve() {
@@ -980,11 +1083,20 @@ void llama_context::synchronize() {
     // and the device's one in-order queue is shared by all contexts. With nothing queued by this context since its
     // last synchronize, its results are already complete: skip the device wait.
     if ((llama_sync_trim() & 1) && !sync_pending && !cparams.pipeline_parallel) {
+        // kvq (CA-29): the store's copy/base streams are outside the sched
+        if (kvq_store) {
+            kvq_store->synchronize();
+        }
         return;
     }
     sync_pending = false;
 
     ggml_backend_sched_synchronize(sched.get());
+
+    // kvq (CA-29): the KIND_JOIN callbacks queued work on the copy + base streams
+    if (kvq_store) {
+        kvq_store->synchronize();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1908,6 +2020,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    // kvq (CA-29): host bookkeeping before each graph; the packed path engages
+    // only for ubatches poll() accepted (decode shapes; prefills stay dense)
+    if (kvq_store) {
+        kvq_gstore = kvq_store->packable(ubatch) && kvq_kv
+            ? (kvq_store->poll(ubatch, *kvq_kv) ? kvq_store.get() : nullptr)
+            : nullptr;
     }
 
     auto * res = get_gf_res_prev();
@@ -3220,11 +3340,17 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
+    // kvq (CA-29): the reserve graph is a dummy topology - never a packed one
+    const auto * kvq_store_save = kvq_gstore;
+    kvq_gstore = nullptr;
+
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    kvq_gstore = const_cast<llama_kvq_store *>(kvq_store_save);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd.rot.empty() || !hdmd.inv.empty())) {
@@ -3277,6 +3403,8 @@ llm_graph_params llama_context::graph_params(
         /*.dspark_ctx_width   =*/ dspark_ctx.n_embd_cap,
         /*.hdmd        =*/ (hdmd.rot.empty() && hdmd.inv.empty()) ? nullptr : &hdmd,
         /*.mtp_chain_embd =*/ mtp_chain_embd,
+        /*.kvq_store   =*/ kvq_gstore,
+        /*.kvq_epoch   =*/ kvq_gstore ? kvq_gstore->packed_epoch() : 0,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),

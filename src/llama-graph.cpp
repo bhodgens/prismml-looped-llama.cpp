@@ -13,6 +13,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-kvq-store.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
@@ -79,8 +80,8 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
         return false;
     }
 
-    // stage-1 is VRAM-only (04 owns the host tier)
-    if (cparams.kvq.tier != LLAMA_KVQ_TIER_VRAM) {
+    // CA-29: the store integration landed both tiers (03 VRAM, 04 host)
+    if (cparams.kvq.tier != LLAMA_KVQ_TIER_VRAM && cparams.kvq.tier != LLAMA_KVQ_TIER_HOST) {
         return false;
     }
 
@@ -1854,6 +1855,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     mtp_chain_embd   (params.mtp_chain_embd),
+    kvq_store        (params.kvq_store),
     prec_policy      (params.prec_policy),
     dspark_ctx       (params.dspark_ctx),
     dspark_has_context(params.dspark_has_context),
@@ -3313,31 +3315,55 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // kvq (CA-7 surprise 3): the cb_eval backup sched (llama-context.cpp) registers
     // no copy callback, so kvq fit/trigger nodes never fire in eval graphs - fine,
     // kvq graphs are not eval graphs; documented here, no guard in this leaf.
-    // kvq (C4/C6): stage-1 builds NO kvq node - the store (04) owns the device-side
-    // code tensors. Eligibility is still evaluated here so the F6/elig logging and
-    // the T>=2/MTP refusals hold with only flags present; when the predicate says
-    // eligible but the op is not yet backed on the device, the dense FA below runs
-    // (the kvq-store branch is a no-op stub until leaf 04).
-    // kvq (CA-7 surprise 3): the cb_eval backup sched (llama-context.cpp) registers
-    // no copy callback, so kvq fit/trigger nodes never fire in eval graphs - fine,
-    // kvq graphs are not eval graphs; documented here, no guard in this leaf.
-    // kvq (C4/C6): stage-1 builds NO kvq node - the store (04) owns the device-side
-    // code tensors, so the kvq-store branch here is a no-op stub. When eligible but
-    // the op is unbacked (02a/02b/06 pending), the dense FA below runs byte-identical
-    // to today's cache path.
-    if (pm_dev != nullptr) {
-        const auto * mctx_hyb = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
-        const auto * mctx_kv  = dynamic_cast<const llama_kv_cache_context *>(mctx);
-        const llama_model * m_kvq = nullptr;
-        if (mctx_hyb != nullptr) {
-            m_kvq = &mctx_hyb->get_attn()->get_model();
-        } else if (mctx_kv != nullptr) {
-            m_kvq = &mctx_kv->get_model();
-        }
-        if (m_kvq != nullptr && llama_graph_kvq_eligible(cparams, *m_kvq, pm_dev)) {
-            // store integration point (leaf 04): build ggml_kvq_attn over the store's
-            // packed codes + tail views, then probe the FINAL node with
-            // ggml_backend_dev_supports_op (C3b lesson) and rebuild dense on decline
+    // kvq (C4/C6/CA-29): the store was registered by llama_context (eligibility
+    // proven there, only for a packed decode ubatch). Build the packed attention
+    // and probe the FINAL node on the store device (C3b lesson: the dispatch gate
+    // can decline shapes the device-level check cannot see). Declined -> dense FA
+    // below for this graph (kvq_active() returns null from then on).
+    // gate: FA-only, single stream, cache-layout v, no kq_b/v_mla/sinks/soft-cap/
+    // posmask - those features have no kvq contract yet (CA-2 keeps posmask
+    // orthogonal, dense wins)
+    if (kvq_active() != nullptr && use_flash_attn && !use_posmask && !v_trans &&
+            kq_b == nullptr && v_mla == nullptr && sinks == nullptr &&
+            k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+            n_stream == 1 && !hparams.attn_soft_cap && !cparams.training) {
+        // q was permuted to [D, L, n_head, S] for FA; the kvq op wants head at
+        // nb1, tokens at nb2 - undo it (the permute is self-inverse)
+        ggml_tensor * q_kvq = ggml_permute(ctx0, q, 0, 2, 1, 3);
+
+        const auto nd = kvq_store->build_decode_graph(ctx0, sched, il, { q_kvq, k, v, kq_mask, kq_scale });
+
+        if (nd.attn != nullptr) {
+            ggml_backend_dev_t kvq_dev = kvq_store->device();
+            ggml_backend_t     kvq_be  = kvq_store->backend();
+            if (kvq_be != nullptr && ggml_backend_dev_supports_op(kvq_dev, nd.attn)) {
+                if (nd.trig) {
+                    ggml_build_forward_expand(gf, nd.trig);
+                }
+                if (nd.scatter) {
+                    ggml_build_forward_expand(gf, nd.scatter);
+                }
+                // C3b: never schedulable to CPU at runtime (the CPU ref forward
+                // is test-only) - pin the final node to the store device
+                ggml_backend_sched_set_tensor_backend(sched, nd.attn, kvq_be);
+                ggml_build_forward_expand(gf, nd.attn);
+                ggml_set_name(nd.attn, "attn_kvq");
+                if (!kvq_store_engaged) {
+                    kvq_store_engaged = true;
+                    LLAMA_LOG_INFO("%s: kvq: packed attn node built on %s (layer %d)\n",
+                            __func__, ggml_backend_dev_name(kvq_dev), il);
+                }
+
+                cur = ggml_reshape_2d(ctx0, nd.attn, nd.attn->ne[0]*nd.attn->ne[1], nd.attn->ne[2]*nd.attn->ne[3]);
+                ggml_build_forward_expand(gf, cur);
+                return cur;
+            }
+
+            if (!kvq_store_declined) {
+                kvq_store_declined = true;
+                LLAMA_LOG_WARN("%s: kvq: the probe declined the packed attn node of layer %d on %s, the graph runs dense\n",
+                        __func__, il, ggml_backend_dev_name(kvq_dev));
+            }
         }
     }
     if (use_flash_attn) {

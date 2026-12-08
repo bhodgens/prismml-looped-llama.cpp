@@ -431,10 +431,13 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         layer & l = layers[i];
         l.il      = (int32_t) ids[i];
         l.k_cache = kv.get_k_storage(l.il);
-        l.v_cache = kv.get_k_storage(l.il); // overwritten below; get_v_storage is a friend-free accessor gap
+        l.v_cache = kv.get_v_storage(l.il);
         l.li      = i;
         if (l.k_cache->type != GGML_TYPE_Q8_0 || l.k_cache->ne[0] % D != 0) {
             throw std::runtime_error("packed two-tier mode needs a q8_0 K cache matching head size");
+        }
+        if (l.v_cache->type != GGML_TYPE_Q8_0) {
+            throw std::runtime_error("packed two-tier mode needs a q8_0 V cache");
         }
         const ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(l.k_cache->buffer);
         if (buft != nullptr && b != buft) {
@@ -442,10 +445,6 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         }
         buft = b;
         layer_of_il[l.il] = i;
-    }
-    // v_cache (get_k_storage is the only storage accessor our kv exposes)
-    for (size_t i = 0; i < ids.size(); ++i) {
-        layers[i].v_cache = kv.get_k_storage(layers[i].il);
     }
     G   = (int32_t) (layers[0].k_cache->ne[0]/D);
     dev = ggml_backend_buft_get_device(buft);
@@ -554,12 +553,29 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     bias = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_F32, n_rows);
     ggml_set_name(bias, "kvq_bias");
 
+    // one device page table per sequence (the op's pt input); zero-filled by
+    // the buf_dev clear: an unset chunk points at page 0, whose device code
+    // rows exist, so a stale read can never fault (never OOB like -1 would)
+    for (auto & q : seqs) {
+        q.pt = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I32, n_chunk);
+        ggml_set_name(q.pt, "kvq_pt");
+    }
+
     buf_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev.get(), buft));
     if (!buf_dev) {
         throw std::runtime_error("failed to allocate the packed two-tier device buffer");
     }
     ggml_backend_buffer_clear(buf_dev.get(), 0);
     ggml_backend_buffer_set_usage(buf_dev.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // the triggers are host weights, so the scheduler starts a split at their
+    // reader and fires the early copy callback (CA-3)
+    buf_host.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_host.get(), ggml_backend_cpu_buffer_type()));
+    if (!buf_host) {
+        throw std::runtime_error("failed to allocate the packed two-tier triggers");
+    }
+    ggml_backend_buffer_clear(buf_host.get(), 0);
+    ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     // the host copy and the precise store are the pages of the pool, one per chunk
     {
@@ -707,6 +723,52 @@ void llama_kvq_store::synchronize() {
     }
 }
 
+bool llama_kvq_store::rebind_cache(const llama_kv_cache & kv) {
+    for (auto & l : layers) {
+        l.k_cache = kv.get_k_storage(l.il);
+        l.v_cache = kv.get_v_storage(l.il);
+        const ggml_backend_buffer_t b = l.k_cache->buffer;
+        if (b == nullptr || ggml_backend_buffer_get_type(b) != buft_host || !ggml_backend_buffer_is_host(b)) {
+            LLAMA_LOG_ERROR("%s: layer %d cache is not on the pinned host ring after move_bufs\n", __func__, l.il);
+            return false;
+        }
+        if (l.k_cache->type != GGML_TYPE_Q8_0 || l.v_cache->type != GGML_TYPE_Q8_0 ||
+                l.k_cache->nb[1] != (size_t) G*ROW || l.v_cache->nb[1] != (size_t) G*ROW) {
+            LLAMA_LOG_ERROR("%s: layer %d cache layout does not match the ring contract\n", __func__, l.il);
+            return false;
+        }
+    }
+    ring = true;
+    LLAMA_LOG_INFO("%s: host ring bound, %lld cells of %.2f MiB per stream\n",
+            __func__, (long long) n_cell, (double) n_cell*G*ROW*2/1048576.0);
+    return true;
+}
+
+bool llama_kvq_store::packable(const llama_ubatch & b) const {
+    // one sequence, one consecutive run of positions (the poll contract); the
+    // scratch prefill path is inert until 05, so ubatches beyond the decode
+    // window stay dense
+    const int32_t n = b.n_tokens;
+    if (!is_enabled || n < 1 || n > 64) {
+        return false;
+    }
+    int32_t seq = -1;
+    int32_t p0 = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        if (b.n_seq_id[i] != 1) {
+            return false;
+        }
+        const int32_t s = b.seq_id[i][0];
+        if (seq < 0) {
+            seq = s;
+            p0 = b.pos[i];
+        } else if (s != seq || b.pos[i] != p0 + i) {
+            return false;
+        }
+    }
+    return seq >= 0 && (int32_t) seq < n_seq() && (int64_t) p0 + n <= (int64_t) n_rows_;
+}
+
 bool llama_kvq_store::enable(const llama_kvq_params & p, const llama_kv_cache & kv) {
     // the vendor constraint table (llama-memory-hybrid-kvq.cpp:978-1003); every
     // refusal is one log line and false, the caller degrades (G9, never crash)
@@ -847,6 +909,14 @@ bool llama_kvq_store::enable(const llama_kvq_params & p, const llama_kv_cache & 
     ggml_backend_buffer_clear(buf_codes.get(), 0);
     ggml_backend_buffer_set_usage(buf_codes.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+    // CA-29: the device ridx starts as all-empty (-1) - the resident override is
+    // off until the join uploads fill it (the host ring path)
+    {
+        std::vector<int32_t> empty((size_t) G*cap_tot*n_str, -1);
+        ggml_backend_tensor_set(layers[0].t.ridx, empty.data(), 0, ggml_nbytes(layers[0].t.ridx));
+        std::fill(h_ridx, h_ridx + (size_t) G*cap_tot*n_str, (int32_t) -1);
+    }
+
     is_enabled = true;
 
     // the pinned-RAM budget print (review-checklist requirement)
@@ -867,6 +937,11 @@ bool llama_kvq_store::enable(const llama_kvq_params & p, const llama_kv_cache & 
             __func__, pages->max_host_bytes()/1073741824.0, pages->keep_host_bytes()/1073741824.0);
     LLAMA_LOG_INFO("%s: max_batch = %d, prefetch_n = %d, resident = %d, lead = %d\n",
             __func__, p.max_batch, p.prefetch_n, cap, p.lead);
+    // CA-29 activation proof (leaf 07 greps this line): one line per enable
+    LLAMA_LOG_INFO("kvq: store enabled, tier=%s, pages=%lld, pinned=%lld MiB\n",
+            p.tier == LLAMA_KVQ_TIER_HOST ? "host" : "vram",
+            (long long) pages->n_pages(),
+            (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
     return true;
 }
 
@@ -992,7 +1067,9 @@ void llama_kvq_store::issue_tail(layer & l, ggml_backend_event_t ev, ggml_backen
     if (ev) {
         ggml_backend_event_wait(stream, ev);
     }
-    if (stream != backend_cp.get()) {
+    if (stream != backend_cp.get() && !ring) {
+        // the readback of the previous user of the buffer (ring mode: no
+        // read_ring runs, ev_rb is never recorded, the main-stream order is enough)
         ggml_backend_event_wait(stream, layers[l.tb_prev].ev_rb.get());
     }
     const tail_buf & tb = tbufs[l.tbuf];
@@ -1118,32 +1195,37 @@ void llama_kvq_store::use_streams(const int32_t * ids, int32_t n) {
     }
 }
 
-void llama_kvq_store::poll(const llama_batch & b, llama_kv_cache & kv) {
-    // G7: the C7 signature takes the public llama_batch; the host bookkeeping
-    // needs the ubatch positions, converted here (one consecutive run, one seq)
-    GGML_ASSERT(is_enabled && "kvq poll before enable");
+bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
+    GGML_UNUSED(kv);
+    // host-side bookkeeping before each packed graph (C7, CA-29): one sequence,
+    // one consecutive run of positions; any miss keeps the graph dense (G9)
+    if (!is_enabled) {
+        is_packed = false;
+        return false;
+    }
     const int32_t n = b.n_tokens;
-    GGML_ASSERT(n >= 1 && n <= 64);
-    GGML_ASSERT(n < kv.get_size());
 
-    // one sequence per packed ubatch (the C4 stage gate); positions one run
     int32_t seq_id = -1;
+    int32_t p0 = 0;
     for (int32_t i = 0; i < n; ++i) {
-        GGML_ASSERT(b.n_seq_id[i] == 1 && "the two-tier cache needs a ubatch of one sequence");
+        if (b.n_seq_id[i] != 1) {
+            is_packed = false;
+            return false;
+        }
+        const int32_t s = b.seq_id[i][0];
         if (seq_id < 0) {
-            seq_id = b.seq_id[i][0];
-        } else {
-            GGML_ASSERT(b.seq_id[i][0] == seq_id);
+            seq_id = s;
+            p0 = b.pos[i];
+        } else if (s != seq_id || b.pos[i] != p0 + i) {
+            is_packed = false;
+            return false;
         }
     }
-    int32_t p0 = b.pos[0];
-    int32_t p1 = b.pos[0];
-    for (int32_t i = 0; i < n; ++i) {
-        p0 = std::min(p0, b.pos[i]);
-        p1 = std::max(p1, b.pos[i]);
+    const int32_t p1 = p0 + n;
+    if (seq_id < 0 || seq_id >= n_seq() || n > 64 || p1 > n_rows_) {
+        is_packed = false;
+        return false;
     }
-    p1++;
-    GGML_ASSERT(p1 - p0 == n && "the two-tier cache needs a ubatch of consecutive positions");
 
     use_seq(seq_id);
     flush_ubatch();
@@ -1153,11 +1235,23 @@ void llama_kvq_store::poll(const llama_batch & b, llama_kv_cache & kv) {
     seq_state & q = seqs[seq_id];
     ub_lo[0] = p0;
     ub_hi[0] = p1;
-    sync_ring(seq_id, p0);
-    q.rg_ok = p1;
-    q.st_ok = std::min(q.st_ok, p0);
-    tb_lo[0].store(q.n_host);
-    tb_hi[0].store(p1);
+    if (ring) {
+        // CA-29 minimal wiring: the graph's cpy_k/cpy_v CPU nodes write the new
+        // rows straight into the pinned ring (the cache buffer IS the ring after
+        // move_bufs); the host store stays empty (n_coarse = n_host = 0) until
+        // 05's fitter packs chunks, so no sync_ring/sync_store and no pages.
+        // The join callback uploads the whole ring window per layer per round.
+        q.rg_ok = p1;
+        q.st_ok = p1;
+        tb_lo[0].store(0);
+        tb_hi[0].store(p1);
+        for (auto & l : layers) {
+            l.tb_rec = false; // one tail upload per graph, fired by the join trigger
+        }
+    }
+    is_packed = true;
+    epoch++;
+    return true;
 }
 
 // more requested rows than slots: the n_u rows with the largest max score over the positions stay requested, ties by row
@@ -1329,6 +1423,12 @@ void llama_kvq_store::gather(layer & l, int64_t n_rows_st) {
 
 // the ridx of layer l of every stream of the ubatch to the pinned block
 void llama_kvq_store::fill_ridx(layer & l) {
+    if (!ring) {
+        // the minimal CA-29 wiring: no host ring, no residency - the attention
+        // runs over the tail views only, every resident slot reads as empty
+        std::fill(h_ridx, h_ridx + (size_t) G*cap_tot*n_str, (int32_t) -1);
+        return;
+    }
     for (int32_t s = 0; s < ub_n; ++s) {
         const layer_seq & q = ls(ub_seq[s], l);
         memcpy(h_ridx + (size_t) s*G*cap_tot, q.ridx.data(), q.ridx.size()*sizeof(int32_t));
@@ -1393,6 +1493,22 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     const int kind = it->second.second;
 
     if (kind == KIND_JOIN) {
+        if (ring) {
+            // CA-29 minimal wiring: residency is off (the device ridx stays -1),
+            // the graph wrote the new rows into the pinned ring cells (the cache
+            // IS the ring after move_bufs). Upload this layer's ring window to
+            // its device tail buffer ON THE MAIN STREAM: stream order puts it
+            // after the CPU cell-writes (earlier split) and after the previous
+            // user of the rotating buffer read it, then before the attention.
+            ggml_backend_event_record(l.ev_sel.get(), backend);
+            if (!l.tb_rec) {
+                ggml_backend_event_record(l.ev_cpy.get(), backend);
+                issue_tail(l, l.ev_cpy.get(), backend);
+                l.tb_rec = true; // one upload per graph; poll re-arms per ubatch
+            }
+            return true;
+        }
+
         // the main stream is after the new rows of the layer in its tail buffer
         ggml_backend_event_record(l.ev_cpy.get(), backend);
         if (l.pending) {
@@ -1428,6 +1544,8 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
             ggml_backend_event_wait(backend_cp.get(), l.ev_base.get());
             l.base_rec = false;
         }
+        // non-ring (vendor-shape residency): unreachable in the CA-29 wiring,
+        // kept compiling as the 05 target (full prefetch + join uploads)
         layer & ln = layers[(it->second.first + 1) % layers.size()];
         if (!ln.tb_rec) {
             issue_tail(ln, nullptr, backend_cp.get());
@@ -1589,9 +1707,15 @@ void llama_kvq_store::release_all() {
 }
 
 void llama_kvq_store::pt_up(int32_t seq) {
-    // the minimal leaf-04 build keeps the page table host-side only; the device
-    // page-table upload joins the 02a attention wiring (the op reads pt from
-    // the graph inputs then)
+    // the device page table: chunks without a page point at page 0 (zero-filled,
+    // never OOB); the coarse region is empty until 05's fitter, so the kernel
+    // never reads these entries in the CA-29 wiring
+    seq_state & q = seqs[seq];
+    std::vector<int32_t> tab(n_chunk, 0);
+    for (int32_t c = 0; c < q.n_page && c < n_chunk; ++c) {
+        tab[c] = std::max(0, q.page_tab[c]);
+    }
+    ggml_backend_tensor_set(q.pt, tab.data(), 0, (size_t) n_chunk*sizeof(int32_t));
 }
 
 llama_kvq_store::layer_seq & llama_kvq_store::ls(const layer & l) {
@@ -1602,12 +1726,49 @@ llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {
     return seqs[s].lay[l.li];
 }
 
-void llama_kvq_store::build_decode_graph(ggml_context * ctx, ggml_cgraph * gf, int il) {
-    // per-layer wiring (C7): the prefetch fetch of layer il - lead, then the
-    // join of il. The score/top-k node itself is built by the model graph
-    // (02a's kvq op); this entry point is the store-side anchor the orchestrator
-    // wires at llama-graph.cpp:3337. Untyped here: without a score node from
-    // the model there is nothing to fetch - asserted, not skipped silently.
-    GGML_ASSERT(is_enabled && "kvq build_decode_graph before enable");
-    GGML_ABORT("kvq build_decode_graph wiring lands with the 02a score node (leaf 04 ships the store surface)");
+llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched,
+        int il, const attn_inputs & in) {
+    // per-layer wiring (C7, CA-29): the join trigger + scatter of il, then the
+    // packed attention node over the store tensors. The prefetch fetch needs
+    // the score node of 05's fitter path; without it the join runs the
+    // store's prefetch-less branch (ridx from mirrors, trash slot list).
+    decode_nodes out;
+    if (!is_enabled || !is_packed) {
+        return out;
+    }
+    const auto it = layer_of_il.find(il);
+    if (it == layer_of_il.end()) {
+        return out;
+    }
+    layer & l = layers[it->second];
+    const layer_tensors & t = l.t;
+
+    if (ring) {
+        if (backend_main == nullptr) {
+            return out; // no sched backend on the store device: dense
+        }
+        // the join trigger (the CA-3 early callback uploads the tail buffer)
+        out.trig = ggml_add(ctx, ggml_view_1d(ctx, bias, 1, 0), t.trig[KIND_JOIN]);
+        ggml_format_name(out.trig, "kvq_trig%d-%d", (int) KIND_JOIN, il);
+        ggml_backend_sched_set_tensor_backend(sched, out.trig, backend_main);
+    }
+
+    // the op tail [D, n_tail, G, 1]: the device tail buffer over the host ring
+    // (host tier), or the caller's post-permute cache view (dense-cache tier)
+    ggml_tensor * ktail = in.k;
+    ggml_tensor * vtail = in.v;
+    if (ring) {
+        const int64_t n_tail = std::min<int64_t>(ub_hi[cur], n_cell);
+        const tail_buf & tb = tbufs[l.tbuf];
+        ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, ggml_row_size(tb.k->type, D*G), ROW, tb.k->nb[1]*n_cell, 0);
+        vtail = ggml_view_4d(ctx, tb.v, D, n_tail, G, 1, ggml_row_size(tb.v->type, D*G), ROW, tb.v->nb[1]*n_cell, 0);
+    }
+
+    ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
+    ggml_tensor * pt    = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
+
+    out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
+            in.scale, 0, n_crow, GGML_KVQ_ATTN);
+    ggml_format_name(out.attn, "kvq_attn-%d", il);
+    return out;
 }

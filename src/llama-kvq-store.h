@@ -102,14 +102,49 @@ public:
     // waits for the main stream and the copy streams (decode thread)
     void synchronize();
 
-    // per-layer wiring: the prefetch fetch + join of slot il (C7 contract).
-    // build_decode_graph calls build_fetch(il - lead) and build_join(il); the
-    // scratch triggers are prefill-path only (inert until 02a, fork gap G3).
-    void build_decode_graph(ggml_context * ctx, ggml_cgraph * gf, int il);
+    // per-layer wiring of the packed attention (C7 contract, CA-29): the join
+    // trigger + scatter of il, then the ggml_kvq_attn node over the store
+    // tensors; nothing is expanded - the caller probes the attn node (C6) and
+    // expands trig, scatter, attn in that order only when the device accepts.
+    struct attn_inputs {
+        ggml_tensor * q;        // [D, n_head, L, S] f32, post-permute (build_attn_mha layout)
+        ggml_tensor * k;        // [D, n_tail, G, S] q8_0, post-permute cache view
+        ggml_tensor * v;        // [D, n_tail, G, S] q8_0, post-permute cache view
+        ggml_tensor * kq_mask;  // f16 [n_kv, L, 1, S] or nullptr
+        float         scale;
+    };
+    struct decode_nodes {
+        ggml_tensor * trig    = nullptr; // KIND_JOIN trigger add
+        ggml_tensor * scatter = nullptr; // resident rows from the join upload
+        ggml_tensor * attn    = nullptr; // the ggml_kvq_attn node
+    };
+    decode_nodes build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched, int il,
+                                    const attn_inputs & in);
 
-    // host-side bookkeeping before each graph of the packed path (C7 contract).
-    // Takes the public batch and converts to ubatch positions internally (G7).
-    void poll(const llama_batch & ubatch, llama_kv_cache & kv);
+    // CA-29 host tier: after move_bufs(host_buft()), rebind the layer cache
+    // views to the pinned ring; false when the layout contract is broken
+    bool rebind_cache(const llama_kv_cache & kv);
+
+    // CA-29: the store points at the ring cells (the cache buffer of the last
+    // apply) when the tier is host
+    bool ring_tier() const { return ring; }
+
+    bool has_layer(int32_t il) const { return layer_of_il.count(il) != 0; }
+
+    // poll() accepted the ubatch: the graph being built is a packed one
+    bool packed() const { return is_packed; }
+
+    // changes on every accepted poll: llm_graph_params::allow_reuse refuses
+    // reusing a graph across two different packed ubatches (CA-29; the tail
+    // views baked into the kvq nodes carry the positions of their ubatch)
+    uint32_t packed_epoch() const { return is_packed ? epoch : 0; }
+
+    ggml_backend_dev_t device()  const { return dev; }
+    ggml_backend_t     backend() const { return backend_main; }
+
+    // host-side bookkeeping before each packed graph (C7 contract, CA-29);
+    // true when the graph being built is a packed one
+    bool poll(const llama_ubatch & b, llama_kv_cache & kv);
 
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
     void set_n_coarse(int32_t seq, int32_t n);
@@ -138,6 +173,10 @@ public:
     void    release_from(int32_t seq, int32_t c0);
     void    release_all();
     int32_t n_page_chunks(int32_t seq) const { return seqs[seq].n_page; }
+
+    // the packed graph may run for this ubatch: enabled, one sequence, one
+    // consecutive run of positions within the coarse region
+    bool packable(const llama_ubatch & b) const;
 
     // host precise store: the K row then the V row (2*ROW bytes) of position
     // pos of kv head g of layer il, in the page of its chunk
@@ -201,6 +240,7 @@ private:
         std::vector<int32_t> page_tab; // chunk -> page, -1: none
         int32_t              n_page = 0;
         ggml_backend_buffer_ptr buf_mir; // pinned host mirrors of the resident rows
+        ggml_tensor * pt = nullptr;      // device i32 [n_chunk] page table (the op's pt input)
         std::vector<layer_seq> lay;      // per layer slot
     };
     std::vector<seq_state> seqs;
@@ -221,6 +261,9 @@ private:
     int32_t n_buf     = 0;
     int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
     bool    is_enabled = false;
+    bool    is_packed  = false; // poll ran for the graph being built (CA-29 build gate)
+    uint32_t epoch     = 0;     // bumps on every accepted poll (graph reuse gate)
+    bool    ring       = false; // CA-29: rebind_cache() ran, the cells are the pinned host ring
     bool    cut_warn  = false;
 
     llama_kvq_params params;
