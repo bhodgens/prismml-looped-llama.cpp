@@ -323,7 +323,7 @@ kvq precedent at :466-470.
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
 | 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
 | 06 | REVIEWED + COMMITTED (e0057f9cf + fc54ece69 + CA-29 cleanup 7ac6f0d37); F9 GREEN both gfx (nmse<=7.3e-07, 30/30 bitwise); PROVEN flip in-source, shipped-tree reverified; port-debt (decl hoist, cc/shape split, op-body dedupe, abort audit) done | 7ac6f0d37 |
-| 07 | PARTIAL - scripts/docs/NOTICE committed (540d6124d); store-enable wiring committed (2602a0ec8) incl. parity grep lines; ship-tier cells + parity P2-real-store cell await: C5b owner ruling, posmask-coexistence flag, tier-1 shape diagnosis | 540d6124d |
+| 07 | SCRIPTS COMPLETE (540d6124d + 6cf014073: parity P2 live real-store cell + P5 buffer-delta proof + README; --require-kvq hard gate). Remaining: ship-tier RUNS (await ruling) + tier-1 shape diagnosis + CA-2 numeric cell | 6cf014073 |
 | integration | WIRING COMMITTED (2602a0ec8): --kvq T=1 engages store on eligible GPU shapes, activation lines, C6 probe + dense fallback, get_v_storage; Phase I identity replay re-dispatched after lane failure | 2602a0ec8 |
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
 Gate rule: implementation children stay PENDING until 00T reaches TESTS_VALIDATED AND the C5b amendment
