@@ -1536,8 +1536,22 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 // state on the device. Bit 0: the chain graph applies to this context; bit 1: the head has a trimmed draft vocabulary,
 // so in-graph tokens can be looked up in a small device copy of their token_embd rows.
 int32_t llama_context::mtp_chain_support() const {
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN35 || model.hparams.n_layer_nextn != 1 ||
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.hparams.n_layer_nextn != 1 ||
         cparams.nextn_layer_offset != 0 || !cparams.flash_attn || !cparams.embeddings_nextn_masked) {
+        return 0;
+    }
+    // issue #24: the looped MTP graph delegates to this stock builder, so the chain graph would be
+    // built, but the loop KV slot aliasing and the #21 draft-hidden rework are not yet proven
+    // chain-neutral. Gate stays closed; make the silent perf divergence visible once.
+    if (model.arch == LLM_ARCH_QWEN35_LOOPED) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: MTP chain graphs disabled on looped arch (issue #24): non-chained draft path\n", __func__);
+        }
+        return 0;
+    }
+    if (model.arch != LLM_ARCH_QWEN35) {
         return 0;
     }
     // per-step K/V views and index slices assume one plain KV cache with a non-transposed V

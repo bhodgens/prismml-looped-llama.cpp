@@ -18,11 +18,16 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+// issue #23: frozen signature (test-looped-config.cpp pattern) - implemented
+// in src/models/qwen35-looped.cpp, the eps the overlay norm sites must use.
+extern const float LOOPED_OVERLAY_NORM_EPS;
 
 static int fails = 0;
 static int checks = 0;
@@ -228,6 +233,25 @@ int main(int argc, char ** argv) {
     // is a lora effect; on zero adapters T=2 == T=3 stays identity-ish)
     CHECK_BOOL("D nonzero T=3 != zero T=3 (lora live at T=3 too)",
             logits_differ(nz_t3.logits.data(), zero_t3.logits.data(), (int) nz_t3.logits.size()), true);
+
+    // issue #23: the three overlay weight-norm sites (ws norm_s/norm_a, mixer
+    // norm) normalize at 1e-5 like the reference (plugin.zig:668-669,699); the
+    // rms_match ratio floor stays 1e-6 (pinned by test-looped-config.cpp).
+    // Reverting the constant breaks the build (static_assert) and the value
+    // check; rerouting a site back to build_norm silences its probe line.
+    CHECK_BOOL("P23 overlay norm eps constant is 1e-5", LOOPED_OVERLAY_NORM_EPS == 1e-5f, true);
+    int overlay_sites = 0;
+    for (const auto & l : g_logs) {
+        for (int s = 0; s < 3; s++) {
+            char key[64];
+            snprintf(key, sizeof(key), "loop overlay norm site=%d eps=1e-05", s);
+            if (l.find(key) != std::string::npos) {
+                overlay_sites++;
+                break;
+            }
+        }
+    }
+    CHECK_BOOL("P23 all three overlay norm sites route via 1e-5", overlay_sites, 3);
 
     printf("issue #19 loop-lora gates: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
