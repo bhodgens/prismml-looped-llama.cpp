@@ -196,3 +196,12 @@ The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-or
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+### Method and code provenance
+
+- [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) tag `v3.1.2` - LoopedQwen v3.1 method and numerics (`looped_qwen38.py`, `loop_guards.py`, v3.1 adapter checkpoints), ported natively to `src/models/qwen35-looped.cpp` and `tools/loopedqwen-convert/`
+- LoopCD-Hidden contrastive decoding (Apple, arXiv:2610.02185) - implemented as the loopcd overlay in `src/models/qwen35-looped.cpp`; the inherited +3.2 pp figure comes from `docs/V31_AND_LOOPCD_REVIEW.md` in the reference repo
+- dspark block-diffusion drafter + Markov resample - upstream [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) commits `ba62b7023` (#55), `b28d513e4` (#57), `3560f10cc` (#59) by bri-prism, in `common/speculative.cpp` and `src/models/dspark.cpp`; related: DFlash (Chen et al. 2026), DSpark (Cheng/Feng/Huang et al. 2026)
+- [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench) @ `381aa0b93cc71119741f5ece970fc19e27c5b076` (release_latest, 1055 problems) - pinned in `tools/lcb-harness/`, whose `lcb_grade.py` reuses upstream's `lcb_runner` test harness
+- [JetBrains-Hardware/llama.cpp](https://github.com/JetBrains-Hardware/llama.cpp) branch `inkling2-mini-500k` - two-tier KV (`--kvq`) evaluation only, not ported; tracked in issue #9
+- MTP/nextn drafting - vendor Qwen3.8 MTP head (15 head tensors, `tools/loopedqwen-convert/transplant_vendor_head.py`) on llama.cpp/PrismML spec-decode machinery; foundational cites: Leviathan et al. 2023, Gloeckle et al. 2024
