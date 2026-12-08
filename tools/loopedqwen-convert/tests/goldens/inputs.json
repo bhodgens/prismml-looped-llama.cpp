@@ -1,0 +1,58 @@
+{
+ "purpose": "fixed engine inputs for layer-2 pins",
+ "prompt_tokens": [
+  1,
+  2,
+  3,
+  4
+ ],
+ "n_ctx": 64,
+ "n_batch": 32,
+ "n_gpu_layers": 0,
+ "greedy_gen": 8,
+ "tiny_fixture": {
+  "n_phys": 8,
+  "core": [
+   2,
+   6
+  ],
+  "t_max": 4,
+  "n_embd": 64,
+  "omega_t2": 0.25,
+  "omega_t3": 0.15,
+  "lora_rank": 16,
+  "lora_alpha": 32.0
+ },
+ "pin_cases": [
+  {
+   "name": "nz_t1",
+   "T": 1,
+   "thinking": true
+  },
+  {
+   "name": "nz_t2",
+   "T": 2,
+   "thinking": true
+  },
+  {
+   "name": "nz_t3",
+   "T": 3,
+   "thinking": true
+  },
+  {
+   "name": "nz_t3_nothink",
+   "T": 3,
+   "thinking": false
+  },
+  {
+   "name": "mix_t2",
+   "T": 2,
+   "thinking": true
+  },
+  {
+   "name": "loop_t2",
+   "T": 2,
+   "thinking": true
+  }
+ ]
+}

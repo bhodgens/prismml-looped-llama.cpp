@@ -470,6 +470,30 @@ if (Python3_Interpreter_FOUND)
     llama_build_and_test(test-looped-lora.cpp LABEL behavior ARGS
         "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}")
     add_dependencies(test-looped-lora looped-lora-fixtures)
+
+    # issue #20 (scoped): golden-output harness. Layer 1 = python oracle
+    # (make_goldens.py) vs the engine overlay helpers; layer 2 = bit-exact
+    # regression pins of the engine on these same fixtures. Goldens live in
+    # tools/loopedqwen-convert/tests/goldens/ (checked in); refresh flow in
+    # that dir's README.
+    set(GOLDENS_DIR "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/tests/goldens")
+    llama_build_and_test(test-looped-golden.cpp LABEL behavior ARGS
+        "--check" "${GOLDENS_DIR}/overlay_goldens.json" "${GOLDENS_DIR}/engine_pins.json"
+        "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}")
+    add_dependencies(test-looped-golden looped-lora-fixtures)
+    target_link_libraries(test-looped-golden PRIVATE vendor::nlohmann)
+
+    # regeneration helper (not a ctest): rebuild this target after #23 eps or
+    # any overlay-math change, then commit the goldens dir
+    add_custom_target(looped-goldens-refresh
+        COMMAND $<TARGET_FILE:test-looped-golden> --dump "${CMAKE_CURRENT_BINARY_DIR}/goldens-dump"
+            "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}"
+        COMMAND Python3::Interpreter "${GOLDENS_DIR}/make_goldens.py"
+            --pins-from "${CMAKE_CURRENT_BINARY_DIR}/goldens-dump"
+            --out "${GOLDENS_DIR}"
+        DEPENDS test-looped-golden looped-lora-fixtures
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM)
 endif()
 
 # posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
