@@ -21,7 +21,8 @@
   "omega_t2": 0.25,
   "omega_t3": 0.15,
   "lora_rank": 16,
-  "lora_alpha": 32.0
+  "lora_alpha": 32.0,
+  "ssm_head_dim": 16
  },
  "pin_cases": [
   {
