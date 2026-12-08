@@ -550,6 +550,19 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
       socrates, perf matrix per CA-17 scoping, C5b verdict paste. (8) Phase I gates: default-off
       identity vs /Users/caimlas/kvq-audit/baseline (per-backend rule CA-10), ctest kvq+posmask on all
       three hosts, merge plan/kvq -> looped-qwen35 (0 conflicts per CA-15), worktree closeout per skill.
+- CA-30 (orchestrator, C5b CONFIRMATION RESULT 2026-12-07, socrates sim32c rc=0): the whole-model
+  32K sim completed REAL (all gates green: 384 chunks fitted, roundtrip K 0.123/V 0.197 frob,
+  786336 rows rewritten, 1536 FA intercepts, 3145728/3145728 rows differ, differing-dump proof line
+  present). Band compare sim-vs-f16ref at 32768 positions: mean KLD 0.004235 (PASS, <=0.005),
+  top-1 0.9840 (FAIL, < 0.99), 525 flips, max pre-flip margin 11.60 (PASS, <=12.0; every flip inside
+  the near-tie envelope - margin gate never bound). FIRST NON-VACUOUS FIDELITY MEASUREMENT.
+  Context: q8 floor 0.9969 / 102 flips (same harness+tokens); vendor stock on THEIR model 0.978 /
+  ~2.2% flips (real prompts); this cell 0.984 on RANDOM tokens - the adversarial distribution (flat
+  K/V statistics) the codec handles worst. STOP branch (top-1 < 0.90) NOT met. 128K sim not yet run
+  (~30h capture+fit+replay). Band-fail as frozen is a tree-stopping condition per C5b/master - but
+  the value sits between floor and vendor point; whether an opt-in default-OFF mode may ship at
+  0.984 on a labeled band is an owner ruling (options: STOP-with-evidence / amend TOP1_MIN to
+  0.98 with this table as justification / await 128K cell).
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
