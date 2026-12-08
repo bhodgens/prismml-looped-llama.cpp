@@ -55,8 +55,9 @@ uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool terna
 }
 
 // rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n + eps).
-// eps 1e-6 is the value the graph passes to ggml_rms_norm; it floors the ratio
-// so an all-zero m stays finite.
+// eps 1e-6 floors the ratio so an all-zero m stays finite. This is the
+// rms_match ratio floor (plugin.zig:672,738; looped_qwen38.py:61) - issue #23
+// keeps it at 1e-6; only the overlay weight-norms moved to 1e-5.
 void looped_rms_match(float * out, const float * m, const float * ref, int n) {
     float ms = 0.0f;
     float rs = 0.0f;
@@ -114,6 +115,24 @@ float looped_lora_scale(int rank, int d_in, int d_out, float alpha) {
     }
     return alpha > 0.0f ? alpha / (float) eff_rank : 1.0f;
 }
+
+// issue #23: eps for the loop overlay weight-norms (ws norm_s, ws norm_a, core
+// mixer norm). Reference pins 1e-5 (loopedqwen plugins/looped_qwen38/plugin.zig:668-669,699);
+// the rms_match ratio floor stays 1e-6 (plugin.zig:672,738; looped_qwen38.py:61).
+// build_norm_overlay below is the only path allowed to consume this value.
+// The pin helper keeps the static_assert integral (C++17); flipping the
+// constant to anything but 1e-5 fails the build.
+constexpr float LOOPED_OVERLAY_NORM_EPS_VAL = 1e-5f;
+
+constexpr int looped_overlay_eps_pin() {
+    return LOOPED_OVERLAY_NORM_EPS_VAL == 1e-5f ? 1 : 0;
+}
+static_assert(looped_overlay_eps_pin() == 1,
+        "issue #23: overlay norm eps must stay 1e-5 (plugin.zig:668-669,699)");
+
+// header declares this extern; the definition here exports it so
+// tests/test-looped-lora.cpp can assert the value at runtime
+const float LOOPED_OVERLAY_NORM_EPS = LOOPED_OVERLAY_NORM_EPS_VAL;
 
 // ---------------------------------------------------------------------------
 // placeholder arch/tensor enum ids (orchestrator integration point)
@@ -837,6 +856,28 @@ static ggml_tensor * looped_overlay_f32(ggml_context * ctx0, ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
 }
 
+// issue #23: the three overlay weight-norms (ws norm_s / norm_a, mixer norm)
+// normalize at 1e-5 like the reference (plugin.zig:668-669,699); build_norm's
+// hparams.f_norm_rms_eps (1e-6) stays reserved for stock trunk/output norms.
+// static_assert pins the value; flipping the constant breaks the build.
+ggml_tensor * llama_model_qwen35_looped::graph::build_norm_overlay(ggml_tensor * cur, ggml_tensor * mw, int site) {
+    static_assert(looped_overlay_eps_pin() == 1, "issue #23 overlay norm eps");
+    // issue #23 probe: once-per-site line, so test-looped-lora can assert all
+    // three overlay sites (0=norm_s, 1=norm_a, 2=mixer) route through the 1e-5
+    // builder. Rerouting a site back to build_norm silences its line -> fails.
+    static bool logged[3] = { false, false, false };
+    if (site >= 0 && site < 3 && !logged[site]) {
+        logged[site] = true;
+        LLAMA_LOG_INFO("loop overlay norm site=%d eps=%.7g\n", site, (double) LOOPED_OVERLAY_NORM_EPS_VAL);
+    }
+    cur = ggml_rms_norm(ctx0, cur, LOOPED_OVERLAY_NORM_EPS_VAL);
+    if (mw) {
+        cb(cur, "norm", -1);
+        cur = ggml_mul(ctx0, cur, mw);
+    }
+    return cur;
+}
+
 // per-token rms_match: out = x * rms_eps(ref) / rms_eps(x). Built from
 // sum-of-squares so no channel is divided by itself; the direct div form is
 // 0/0 when a ref channel is exactly zero.
@@ -856,8 +897,8 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
         ggml_tensor * anchor, ggml_tensor * m_prev, int p_idx, int rem_idx) {
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
 
-    ggml_tensor * ns = build_norm(m_prev, looped_overlay_f32(ctx0, m.ws_norm_s), nullptr, LLM_NORM_RMS, -1);
-    ggml_tensor * na = build_norm(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * ns = build_norm_overlay(m_prev, looped_overlay_f32(ctx0, m.ws_norm_s), 0);
+    ggml_tensor * na = build_norm_overlay(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), 1);
 
     // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
     ggml_tensor * s_hat = build_rms_match(ns, anchor);
@@ -890,7 +931,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
     const auto & c = m.core[core_i];
 
-    ggml_tensor * u = build_norm(m_prev, looped_overlay_f32(ctx0, c.mix_norm), nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * u = build_norm_overlay(m_prev, looped_overlay_f32(ctx0, c.mix_norm), 2);
     ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_a, u); // [R, N]
     delta = ggml_mul_mat(ctx0, c.mix_b, delta);           // [S, N]
 

@@ -34,6 +34,13 @@ float    looped_inv_rms(const float * v, int n);
 bool     looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all);
 float    looped_lora_scale(int rank, int d_in, int d_out, float alpha);
 
+// issue #23: eps for the loop overlay weight-norms (ws_norm_s/ws_norm_a,
+// core mixer norm). Reference pins 1e-5 (loopedqwen plugin.zig:668-669,699).
+// The rms_match ratio floor stays 1e-6 (plugin.zig:672,738; looped_qwen38.py:61).
+// The graph's three overlay norm sites are required to pass this value; a
+// build-time assert in qwen35-looped.cpp and test-looped-lora.cpp pin it.
+extern const float LOOPED_OVERLAY_NORM_EPS;
+
 // issue #19: per-projection lora pack (C2 *.lora_a/.lora_b/.pass_delta/.rem_delta).
 // Hoisted to file scope so loop_lora_ctx can reference it before the model
 // struct; the class keeps a using-alias for the existing qualified spellings.
@@ -181,6 +188,9 @@ protected:
         ggml_tensor * build_cross_pass_mixer(ggml_tensor * cur, ggml_tensor * m_prev, int core_i, int p_idx, int rem_idx);
         ggml_tensor * build_loopcd_hidden(ggml_tensor * m_prev, ggml_tensor * m_ref, float omega);
         ggml_tensor * build_rms_match(ggml_tensor * x, ggml_tensor * ref);
+        // issue #23: overlay weight-norm at LOOPED_OVERLAY_NORM_EPS (1e-5), not
+        // the stock hparams rms eps; reference plugin.zig:668-669,699
+        ggml_tensor * build_norm_overlay(ggml_tensor * cur, ggml_tensor * mw, int site);
 
         int sections_m[4];
         ggml_tensor * inp_pos_m = nullptr;
