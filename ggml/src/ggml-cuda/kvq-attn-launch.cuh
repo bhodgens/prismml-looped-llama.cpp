@@ -168,17 +168,25 @@ static __device__ __forceinline__ float kvq_exp2(const float x) {
 // semantics match: both decode 4 nibble-selectors (0-3 -> 1st byte operand, 4-7 -> 2nd).
 static __device__ __forceinline__ uint32_t kvq_byte_perm(const uint32_t a, const uint32_t b, const uint32_t sel) {
 #if defined(GGML_USE_HIP)
-    return ggml_hip_perm(b, a, sel);
+    // CUDA __byte_perm indexes bytes with a 4-bit nibble per output byte (bits 4*i..4*i+3);
+    // v_perm_b32 uses a full byte per output byte (vecdotq call sites pass 0x07070707-style
+    // selectors). 0x5410 is nibbles 0,1,4,5 = the two halves of one 32-bit field: byte i of the
+    // AMD selector must carry the nibble, else the high output bytes read the wrong lanes.
+    const uint32_t amd = ((sel      ) & 7u)       | (((sel >>  4) & 7u) <<  8)
+                       | ((sel >>  8) & 7u) << 16 | (((sel >> 12) & 7u) << 24);
+    return ggml_hip_perm(b, a, amd);
 #else
     return __byte_perm(a, b, sel);
 #endif // defined(GGML_USE_HIP)
 }
 
-// (b:a) >> sh truncated to 32 bits (CUDA __funnelshift_r / shf.r.clamp semantics: sh clamps to 32);
+// (b:a) >> sh truncated to 32 bits (CUDA __funnelshift_r / shf.r.clamp semantics: the shift operand
+// is a byte value, clamped to 32; kvq call sites pack bits/selector info above bit 7 of the same
+// word, e.g. m.y = (o%32) | (b0 << 8), so the low byte must be masked before clamping);
 // all kvq shift amounts are <= 8 by construction (packed 8-bit field widths)
 static __device__ __forceinline__ uint32_t kvq_funnelshift_r(const uint32_t a, const uint32_t b, const uint32_t sh) {
 #if defined(GGML_USE_HIP)
-    const uint32_t s = sh > 32 ? 32 : sh;
+    const uint32_t s = (sh & 0xFFu) > 32 ? 32 : (sh & 0xFFu);
     return s == 0 ? a : (s == 32 ? b : ((a >> s) | (b << (32 - s))));
 #else
     return __funnelshift_r(a, b, sh);
@@ -956,12 +964,20 @@ static int kvq_rows_per_block(const int n_coarse, const int G, const int nsm) {
 
 template <auto kernel>
 static void kvq_set_smem() {
+#if defined(GGML_USE_HIP)
+    // HIP has no NVIDIA opt-in semantics: hipFuncSetAttribute(MaxDynamicSharedMemorySize, smpbo)
+    // returns invalid argument on RDNA (smpbo = the full 64 KB LDS, static __shared__ arrays leave
+    // no room). Same precedent as CUDA_SET_SHARED_MEMORY_LIMIT in common.cuh: no-op under HIP,
+    // the launches stay under the default per-block limit.
+    GGML_UNUSED(kernel);
+#else
     static bool done[GGML_CUDA_MAX_DEVICES] = { false };
     const int id = ggml_cuda_get_device();
     if (!done[id]) {
         CUDA_CHECK(cudaFuncSetAttribute((const void *) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ggml_cuda_info().devices[id].smpbo));
         done[id] = true;
     }
+#endif
 }
 
 template <int KVQ_D>

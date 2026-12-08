@@ -1031,11 +1031,12 @@ static void ggml_cuda_op_kvq_attn_sm70_d(ggml_backend_cuda_context & ctx, ggml_t
 
 // the cc range of the SIMT path: NVIDIA Volta/Turing with a matching compiled arch (the kernels
 // exist in the cubin with device code); cc >= 800 stays on the 02a mma path.
-// HIP (leaf 06): RDNA3/RDNA4 compile the SIMT device code (wave32 math holds; staging pattern
-// CA-12 probe-verified on gfx1201/gfx1151), but the gate stays false until the F9 matrix runs
-// green per gfx target on borg - then define GGML_HIP_KVQ_SIMT_PROVEN in this file (C3b: no
-// marker true before the kernels are proven; the WMMA mma port is a separate per-target flip,
-// see the HIP port state note in kvq-attn.cu)
+// HIP (leaf 06): RDNA3/RDNA4 SIMT kernels PROVEN green on borg 2026-12-07 (F9 rc=0 both targets:
+// gfx1201 + gfx1151, nmse <=7.3e-07 per cell, 30/30 repeats/shuffle bitwise per device, streams
+// fused-vs-single diffs 0; decline-proof unchanged; ctest -L kvq 5/5 on the HIP build). Flip done
+// in-source per the closeout note (CMAKE_HIP_FLAGS was fragile). The WMMA mma port remains a
+// separate per-target TODO (HIP port state note in kvq-attn.cu).
+#define GGML_HIP_KVQ_SIMT_PROVEN
 static bool kvq_attn_simt_ready_cc(const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
 #ifdef GGML_HIP_KVQ_SIMT_PROVEN
