@@ -142,7 +142,12 @@ if [ -n "$MTP_GGUF" ] && [ -s "$MTP_GGUF" ]; then
     if [ "$MRC1" -eq 0 ] && [ "$MRC0" -eq 0 ]; then
         normalize "$M1" > "$LOG_DIR/mtp_on.norm"
         normalize "$M0" > "$LOG_DIR/mtp_off.norm"
-        if diff -q "$LOG_DIR/mtp_on.norm" "$LOG_DIR/mtp_off.norm" > /dev/null; then
+        # anti-vacuity: the unified CLI chat path can exit with 0 generated
+        # tokens on tiny fixtures; an empty-vs-empty diff proves nothing.
+        GEN="$(sed -n '/^> /,$p' "$M0" | tail -n +2 | grep -vE '^\[|^$|Exiting' | wc -l | tr -d ' ')"
+        if [ "$GEN" -eq 0 ]; then
+            skip "MTP byte-equality vacuous on this fixture: llama-cli generated 0 tokens (chat-turn stop); losslessness is proven by tests/test-looped-mtp.cpp gate G at the API level"
+        elif diff -q "$LOG_DIR/mtp_on.norm" "$LOG_DIR/mtp_off.norm" > /dev/null; then
             pass "MTP byte-equality: drafting on == off"
         else
             fail "MTP byte-equality: drafting on != off"

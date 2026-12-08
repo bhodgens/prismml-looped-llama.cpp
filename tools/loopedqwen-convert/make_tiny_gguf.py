@@ -56,7 +56,7 @@ def seeded(seed):
     return rng, w
 
 
-def build(flavor, out_path, seed, mrope=False):
+def build(flavor, out_path, seed, mrope=False, mtp=False):
     rng, w = seeded(seed)
     arch = "qwen35" if flavor == "stock" else "qwen35_looped"
     ww = GGUFWriter(str(out_path), arch=arch)
@@ -159,6 +159,11 @@ def build(flavor, out_path, seed, mrope=False):
         add(p + "ffn_up.weight", w((N_FF, N_EMBD)))
 
     if flavor == "looped":
+        if mtp:
+            # issue #21 sidecar fixture: one MTP/nextn block at slot n_slots
+            # (matches convert_looped_qwen35.py nl = phys + (T_max-1)*span and
+            # the looped loader's creation at il = n_layer_all - 1)
+            ww.add_uint32(f"{K}.nextn_predict_layers", 1)
         # zero loop adapters: gate/mixer math is identity at any T
         # (spec section 1 zero-init: tanh(0)=0, gm=0 -> out == anchor)
         add("loop_ws.entry_a", np.zeros((16, 2 * N_EMBD), dtype=np.float32))
@@ -229,6 +234,51 @@ def build(flavor, out_path, seed, mrope=False):
                     add(base + "lora_a", np.zeros((R, d_in), dtype=np.float32))
                     add(base + "lora_b", np.zeros((d_out, R), dtype=np.float32))
 
+    if flavor == "stock" and mtp:
+        # stock qwen35 MTP block: n_layer() = block_count - nextn = N_PHYS - 1,
+        # so the MTP block IS blk.(N_PHYS-1) - the trunk loop already wrote its
+        # attn/ffn tensors (layer 7 is full-attn); add only the nextn.* trio.
+        # For the issue #21 graph_mtp bit-unchanged proof.
+        ww.add_uint32(f"{K}.nextn_predict_layers", 1)
+        p = f"blk.{N_PHYS - 1}.nextn."
+        add(p + "eh_proj.weight", w((N_EMBD, 2 * N_EMBD)))
+        add(p + "enorm.weight", np.ones((N_EMBD,), dtype=np.float32))
+        add(p + "hnorm.weight", np.ones((N_EMBD,), dtype=np.float32))
+
+    if flavor == "looped" and mtp:
+        # near-zero head columns beyond tokens 0/1: every argmax (target and
+        # draft) lands in {0,1}, so the acceptance leg is a fair coin per draft
+        # instead of 1/vocab on random weights - acceptance > 0 is then
+        # overwhelming, and losslessness still compares draft vs target argmax
+        outw = w((2, N_EMBD)) * 4.0
+        outw = np.vstack([outw, np.full((VOCAB - 2, N_EMBD), -0.5, dtype=np.float32)])
+        add("output.weight", outw)
+        # MTP/nextn block tensors at slot n_slots (15-tensor vendor head minus the
+        # optional shared_head_norm): what qwen35-looped.cpp load_arch_tensors
+        # creates when nextn_predict_layers is 1. Names follow the converter's
+        # MTP_MAP targets (attn_output -> wo reads blk.N.attn_output.weight).
+        nl = N_PHYS + (T_MAX - 1) * (CORE_END - CORE_START)
+        p = f"blk.{nl}."
+        add(p + "attn_norm.weight", np.ones((N_EMBD,), dtype=np.float32))
+        add(p + "post_attention_norm.weight", np.ones((N_EMBD,), dtype=np.float32))
+        add(p + "attn_q_norm.weight", np.ones((N_EMBD_HEAD,), dtype=np.float32))
+        add(p + "attn_k_norm.weight", np.ones((N_EMBD_HEAD,), dtype=np.float32))
+        # fused qkv like a full-attn trunk block (q w/ gate + k_gqa + v_gqa)
+        add(p + "attn_qkv.weight", w((qkv_full + 4 * N_EMBD_HEAD, N_EMBD)))
+        add(p + "attn_output.weight", w((N_EMBD, N_EMBD_HEAD * N_HEAD)))
+        add(p + "ffn_gate.weight", w((N_FF, N_EMBD)))
+        add(p + "ffn_down.weight", w((N_EMBD, N_FF)))
+        add(p + "ffn_up.weight", w((N_FF, N_EMBD)))
+        # pass-through eh_proj (numpy (n, 2n) -> GGUF ne [2n, n]): the draft head
+        # reproduces the target distribution of the staged hidden, so a correctly
+        # wired draft accepts. This is an oracle for the WIRING proof (leaf 04:
+        # acceptance > 0 on the tiny fixture), not a calibration claim.
+        add(p + "nextn.eh_proj.weight",
+            np.hstack([np.zeros((N_EMBD, N_EMBD), dtype=np.float32),
+                       np.eye(N_EMBD, dtype=np.float32)]))
+        add(p + "nextn.enorm.weight", np.ones((N_EMBD,), dtype=np.float32))
+        add(p + "nextn.hnorm.weight", np.ones((N_EMBD,), dtype=np.float32))
+
     ww.write_header_to_file()
     ww.write_kv_data_to_file()
     ww.write_tensors_to_file()
@@ -241,15 +291,18 @@ def main():
     ap.add_argument("--out", required=True, help="output GGUF path")
     ap.add_argument("--flavor", choices=["stock", "looped", "both"], default="both")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mtp", action="store_true",
+                    help="looped flavor: add nextn_predict_layers=1 + a 12-tensor "
+                         "MTP sidecar block at blk.<n_slots> (issue #21 fixture)")
     ap.add_argument("--mrope", action="store_true",
                     help="posmask C6 fixture: ship rope_sections [11, 11, 10, 0]")
     args = ap.parse_args()
 
     out = Path(args.out)
     if args.flavor in ("stock", "both"):
-        build("stock", out.with_name(out.stem + "-stock.gguf"), args.seed, args.mrope)
+        build("stock", out.with_name(out.stem + "-stock.gguf"), args.seed, args.mrope, args.mtp)
     if args.flavor in ("looped", "both"):
-        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed, args.mrope)
+        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed, args.mrope, args.mtp)
 
 
 if __name__ == "__main__":

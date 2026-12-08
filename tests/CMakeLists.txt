@@ -448,6 +448,8 @@ if (Python3_Interpreter_FOUND)
     set(LOOPTINY "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped.gguf")
     set(LOOPNZ   "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped-nonzero.gguf")
     set(LOOPMIX  "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped-mixer.gguf")
+    set(LOOPMTP  "${CMAKE_CURRENT_BINARY_DIR}/mtp-looped.gguf")
+    set(STOCKMTP "${CMAKE_CURRENT_BINARY_DIR}/stock-mtp-stock.gguf")
     set(STOCKT   "${CMAKE_CURRENT_BINARY_DIR}/tiny-stock.gguf")
     set(TINYGEN  "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/make_tiny_gguf.py")
     set(NZPATCH  "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/patch_nonzero_lora.py")
@@ -466,10 +468,28 @@ if (Python3_Interpreter_FOUND)
         COMMAND Python3::Interpreter "${NZPATCH}" "${LOOPTINY}" "${LOOPMIX}" --no-lora
         DEPENDS "${NZPATCH}" "${LOOPTINY}"
         VERBATIM)
-    add_custom_target(looped-lora-fixtures DEPENDS "${LOOPTINY}" "${LOOPNZ}" "${LOOPMIX}" "${STOCKT}")
+    # issue #21: looped fixture with the MTP sidecar (staged-hidden draft test)
+    add_custom_command(
+        OUTPUT "${LOOPMTP}"
+        COMMAND Python3::Interpreter "${TINYGEN}" --flavor looped --mtp
+            --out "${CMAKE_CURRENT_BINARY_DIR}/mtp.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    # issue #21: stock fixture with an MTP block (graph_mtp bit-unchanged proof)
+    add_custom_command(
+        OUTPUT "${STOCKMTP}"
+        COMMAND Python3::Interpreter "${TINYGEN}" --flavor stock --mtp
+            --out "${CMAKE_CURRENT_BINARY_DIR}/stock-mtp.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    add_custom_target(looped-lora-fixtures DEPENDS "${LOOPTINY}" "${LOOPNZ}" "${LOOPMIX}" "${LOOPMTP}" "${STOCKMTP}" "${STOCKT}")
     llama_build_and_test(test-looped-lora.cpp LABEL behavior ARGS
         "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}")
     add_dependencies(test-looped-lora looped-lora-fixtures)
+
+    # issue #21: staged-hidden MTP draft on the looped graph
+    llama_build_and_test(test-looped-mtp.cpp LABEL behavior ARGS "${LOOPMTP}")
+    add_dependencies(test-looped-mtp looped-lora-fixtures)
 
     # issue #20 (scoped): golden-output harness. Layer 1 = python oracle
     # (make_goldens.py) vs the engine overlay helpers; layer 2 = bit-exact

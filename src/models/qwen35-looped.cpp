@@ -565,7 +565,15 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        // MTP on the looped graph is leaf 04; delegate to the stock builder
+        // issue #21: staged-hidden draft - the head consumes the looped final hidden
+        // staged over embd_state, no nextn block re-run in the draft ctx.
+        // LLAMA_MTP_STAGED=0 falls back to the stock delegate (ws64 A/B knob).
+        // read per build, not static: the gate tests A/B both routes in-process
+        const char * se = getenv("LLAMA_MTP_STAGED");
+        const bool staged_off = se && atoi(se) == 0;
+        if (!staged_off) {
+            return std::make_unique<graph_mtp>(*this, params, /*from_staged_hidden=*/ true);
+        }
         return llama_model_qwen35::build_arch_graph(params);
     }
     return std::make_unique<graph>(*this, params);
