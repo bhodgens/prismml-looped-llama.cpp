@@ -424,7 +424,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   kvq-band-summary.txt); new deliverables (c5b-evidence.md, wave07-gate-sweep.md, phase1-dryrun-identity.md,
   band/) live at the recreated ~/kvq-audit path. Both locations cited where relevant.
   Also noted for filing: intermittent GPU llama-cli SIGSEGV-under-load flake (recurred in wave07, same
-  class as baseline anomaly; reruns byte-identical) - issue candidate.
+  class as baseline anomaly; reruns byte-identical) - issue candidate. (Filed as issue #31.)
+- CA-32 (orchestrator, borg HIP hold-lane 2026-12-08): TWO gate items CLOSED.
+  CA-2 RULING = EXCLUSION, structural, evidence-backed: with posmask ON (default) the kvq branch never
+  executes - yield site src/llama-graph.cpp:3326 ('!use_posmask' term); posmask OFF + -fa on -> 'kvq:
+  packed attn node built' on every decode step, both gfx targets, bitwise deterministic runs. SHIP MODE:
+  kvq runs are posmask-off-only; kvq-parity.sh's LLAMA_ATTN_POS_MASK_DISABLE=1 is now the RULING, not a
+  caveat. Future coexistence needs a C1 op-schema change (kvq has no kpos/qpos operand; posmask NULLs
+  the FA mask, ggml.c:5714-5718, while kvq kernels read only their own mask slot, kvq-coarse-sm70.cu:188)
+  or graph-side mask materialization when both are on - documented into C4 eligibility as CA-2's branch.
+  TIER-1 (VRAM) ON HIP = CLOSED, NO FIX NEEDED: the integration lane's decline was a stale-WIP-binary
+  artifact; on current code --kvq-tier 1 ENGAGES on HIP via the SIMT seam on both gfx (packed-node lines,
+  zero declines; device ridx init -1 + fill_ridx no-ring branch from the store rewire, store :1426-1431).
+  tier1 == tier2 == dense byte-identical outputs (sha 011be94058c5). Leaf 07 ship cells may choose either
+  tier on HIP; default stays tier 2 (llama-context.cpp:4756). mma/WMMA path remains NVIDIA-only.
+  Small-fixture caveat recorded: head-128 toy weights cannot exhibit numeric divergence (near-zero
+  output weights) - CA-2 rests on structural gate evidence + determinism, which is what the ruling needs.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
