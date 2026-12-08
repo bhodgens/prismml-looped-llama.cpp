@@ -28,6 +28,8 @@
     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
+// the cc arm of the op gate, split out of ggml_cuda_kvq_attn_supported (CA-29 item 2): what the
+// device architecture allows, independent of the tensor shapes (kvq_attn_shape_ok).
 static bool kvq_attn_supported_cc(const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         return false; // leaf 06: the mma kernels decline; HIP executes through the SIMT seam gate
@@ -42,6 +44,11 @@ static bool kvq_attn_supported_cc(const int cc) {
     return false; // sm_70: the 02b SIMT path, gated separately (kvq_attn_simt_ready_cc) - CA-27(c)
 }
 
+// the shape arm of the op gate (CA-29 item 2): the tensor constraints both paths share - the mma
+// kernels and the SIMT kernels decode/stage the same layouts, so the gates are identical. Defined
+// in kvq-attn.cu; the sm_70 gate (kvq-coarse-sm70.cu) calls this instead of mirroring it.
+bool kvq_attn_shape_ok(const ggml_tensor * op);
+
 void ggml_cuda_op_kvq_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_kvq_attn_supported(int device, const ggml_tensor * op);
@@ -50,3 +57,8 @@ bool ggml_cuda_kvq_attn_supported(int device, const ggml_tensor * op);
 // whose cc is not in the supported table above (the supports_op gate declines it first); until 02b
 // lands the stub aborts with a clear message instead of failing silently.
 void ggml_cuda_op_kvq_attn_sm70(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// the sm_70 arms of the op gate and the device marker, implemented in kvq-coarse-sm70.cu
+// (CA-29 item 1: hoisted here from ggml-cuda.cu, beside the seam decl above).
+bool ggml_cuda_kvq_attn_supported_sm70(int device, const ggml_tensor * op);
+bool ggml_cuda_kvq_attn_sm70_ready(int device);

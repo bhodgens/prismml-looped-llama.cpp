@@ -164,8 +164,10 @@ static __device__ __forceinline__ float kvq_exp2(const float x) {
 
 // HIP (leaf 06): the fork treats __byte_perm as NVIDIA-side-only (mmq-load-tiles.cuh:52-83 guards
 // it with ggml_hip_perm, mmq.cuh:1571 excludes its funnelshift user from HIP) - hip-feasibility.md
-// R5's "native under clang-HIP" cites that NVIDIA-only file, so do not rely on it. Selector
-// semantics match: both decode 4 nibble-selectors (0-3 -> 1st byte operand, 4-7 -> 2nd).
+// R5's "native under clang-HIP" cites that NVIDIA-only file, so do not rely on it. Re-derived vs the
+// PTX prmt/byteperm semantics: CUDA nibble k of sel (0-3 -> byte k of a, 4-7 -> byte k-4 of b) maps
+// 1:1 onto ggml_hip_perm(hi=b, lo=a) with the nibble widened to a selector byte (0-3 -> lo=a bytes,
+// 4-7 -> hi=b bytes); call sites pass 0x5410 = (a.lo16 | b.lo16<<16), equal on both arms.
 static __device__ __forceinline__ uint32_t kvq_byte_perm(const uint32_t a, const uint32_t b, const uint32_t sel) {
 #if defined(GGML_USE_HIP)
     // CUDA __byte_perm indexes bytes with a 4-bit nibble per output byte (bits 4*i..4*i+3);
@@ -180,10 +182,9 @@ static __device__ __forceinline__ uint32_t kvq_byte_perm(const uint32_t a, const
 #endif // defined(GGML_USE_HIP)
 }
 
-// (b:a) >> sh truncated to 32 bits (CUDA __funnelshift_r / shf.r.clamp semantics: the shift operand
-// is a byte value, clamped to 32; kvq call sites pack bits/selector info above bit 7 of the same
-// word, e.g. m.y = (o%32) | (b0 << 8), so the low byte must be masked before clamping);
-// all kvq shift amounts are <= 8 by construction (packed 8-bit field widths)
+// (b:a) >> sh truncated to 32 bits. CUDA __funnelshift_r = shf.r.wrap (shift & 31; the clamp form
+// is __funnelshift_rc, min(sh,32)); kvq call sites pack bits/sel info above bit 7 (m.y = (o%32) |
+// (b0 << 8)), all real shifts are 0..31, so mask-the-low-byte + clamp-to-32 equals the wrap arm.
 static __device__ __forceinline__ uint32_t kvq_funnelshift_r(const uint32_t a, const uint32_t b, const uint32_t sh) {
 #if defined(GGML_USE_HIP)
     const uint32_t s = (sh & 0xFFu) > 32 ? 32 : (sh & 0xFFu);
@@ -1106,3 +1107,205 @@ static void kvq_launch_topk_gather_final(const int32_t * final_pos, const int32_
             final_pos, cand_ids, cand_vals, dst_ids, dst_vals, n_cand_total, n_top, nrows_gl);
 }
 
+// -------------------------------------------------------------------------------------------------
+// the shared host op body (CA-29 item 3): 02a's ggml_cuda_op_kvq_attn_d, exported here as the
+// single copy both paths instantiate - the launch seam is a policy class (LAUNCHER::call<KVQ_D,
+// N, MS>, the mma launcher in kvq-attn.cu, the SIMT launcher in kvq-coarse-sm70.cu). The
+// duplicated copy in kvq-coarse-sm70.cu is deleted; the old mirror carried the same op_params
+// (C1b mapping), the same frozen slot map, and the same shape-independent logic.
+
+template <int KVQ_D, class LAUNCHER>
+static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // frozen C1b slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * kc   = dst->src[1];
+    const ggml_tensor * vc   = dst->src[2];
+    const ggml_tensor * tab  = dst->src[3];
+    const ggml_tensor * pt   = dst->src[4];
+    const ggml_tensor * k    = dst->src[5];
+    const ggml_tensor * v    = dst->src[6];
+    const ggml_tensor * rkv  = dst->src[7];
+    const ggml_tensor * ridx = dst->src[8];
+    const ggml_tensor * mask = dst->src[9];
+
+    const int  mode_raw = ggml_get_op_params_i32(dst, 2);
+    const bool no_vgain = (mode_raw & GGML_KVQ_NO_VGAIN) != 0;
+    const int  mode     = mode_raw & ~GGML_KVQ_NO_VGAIN;
+    const bool lse   = mode == GGML_KVQ_ATTN_LSE;
+    const bool attn  = mode == GGML_KVQ_ATTN || lse;
+    const bool topk  = mode == GGML_KVQ_SCORE_TOPK;
+    const bool score = mode == GGML_KVQ_SCORE || topk;
+    // C1b reserved slots carry the top-k scalars (the score-topk ctor lands with leaf 03)
+    const int  n_top  = topk ? ggml_get_op_params_i32(dst, 13) : 0;
+    const int  n_sink = topk ? ggml_get_op_params_i32(dst, 14) : 0;
+    GGML_ASSERT(attn != score);
+
+    cudaStream_t stream = ctx.stream();
+    cudaStream_t side   = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
+    ggml_cuda_pool & pool = ctx.pool();
+
+    kvq_args a = {};
+    a.G        = k ? (int) k->ne[2] : (int) kc->ne[2];
+    a.n_head   = (int) q->ne[1];
+    a.n_rep    = a.n_head / a.G;
+    a.L        = (int) q->ne[2];
+    a.cols     = a.n_rep*a.L;
+    a.N        = GGML_PAD(a.cols, 8);
+    // C1b mapping: [1] = the call's n_coarse (authoritative for S == 1; leaf 01's ctor
+    // writes the page-pool capacity into [3], NOT the vendor layout max, so [3] may only
+    // size scratch). [3] = layout max over the streams for the streams ctor (leaf 03),
+    // [5..12] = per-stream n_coarse, [4] = n_chunk_rows.
+    a.S        = (int) q->ne[3];
+    const int nc1       = kc ? ggml_get_op_params_i32(dst, 1) : 0;
+    const int layout_nc = kc && a.S > 1 ? ggml_get_op_params_i32(dst, 3) : nc1;
+    a.n_crow   = ggml_get_op_params_i32(dst, 4);
+    a.n_coarse = std::max(layout_nc, nc1);
+    a.n_chunk  = kc ? (a.n_coarse + a.n_crow - 1)/a.n_crow : 0;
+    if (kc) {
+        GGML_ASSERT((int64_t) a.n_chunk <= pt->ne[0]);
+    }
+    GGML_ASSERT(a.S >= 1 && a.S <= KVQ_MAX_STREAM);
+    if (lse) {
+        GGML_ASSERT(dst->ne[2] > q->ne[2]); // the lse plane starts at L*nb[2] (C1)
+    }
+    // layout: the largest numbers of the streams; each stream has its own coarse rows, rows per block, blocks per chunk
+    for (int s = 0; s < a.S; ++s) {
+        const int nc = a.S > 1 ? ggml_get_op_params_i32(dst, 5 + s) : 0;
+        a.nc_s[s] = kc ? (nc > 0 ? nc : nc1) : 0;
+        a.rows_s[s] = kvq_rows_per_block(a.nc_s[s], a.G, ggml_cuda_info().devices[ctx.device].nsm);
+        const int nck = (a.nc_s[s] + a.n_crow - 1)/a.n_crow;
+        a.rows_blk    = std::max(a.rows_blk, a.rows_s[s]);
+        a.n_cbpc      = std::max(a.n_cbpc, nck > 0 ? (std::min(a.n_crow, a.nc_s[s]) + a.rows_s[s] - 1)/a.rows_s[s] : 0);
+    }
+    a.n_tiles_blk = a.rows_blk/KVQ_T;
+    a.n_cblk   = a.n_chunk*a.n_cbpc;
+    a.n_tail   = k ? (int) k->ne[1] : 0;
+    a.cap      = attn && rkv ? (int) rkv->ne[1] : 0;
+    a.n_rblk   = (a.cap + KVQ_RROWS - 1)/KVQ_RROWS;
+    a.n_tblk   = (a.n_tail + KVQ_PROWS - 1)/KVQ_PROWS;
+    a.n_part   = a.n_cblk + a.n_rblk + a.n_tblk;
+    a.nwk      = kc ? (int) kc->ne[0] : 1;
+    a.nwv      = attn && kc ? (no_vgain ? (int) vc->ne[0] : (int) vc->ne[0] - 1) : 1;
+    a.no_vgain = no_vgain;
+    a.nrk      = a.nwk + 2;
+    a.nrv      = a.nwv + 2;
+    a.scale2   = ggml_get_op_params_f32(dst, 0)*KVQ_LOG2E;
+
+    a.q     = (const float *) q->data;
+    a.q_nb1 = q->nb[1]/sizeof(float);
+    a.q_nb2 = q->nb[2]/sizeof(float);
+    a.q_nb3 = q->nb[3]/sizeof(float);
+    if (kc) {
+        a.kc = (const char *) kc->data; a.kc_nb1 = kc->nb[1]; a.kc_nb2 = kc->nb[2]; a.kc_nb3 = kc->nb[3];
+        a.pt = (const int32_t *) pt->data;
+        a.pt_nb1 = pt->nb[1]/sizeof(int32_t);
+        if (attn) {
+            a.vc = (const char *) vc->data; a.vc_nb1 = vc->nb[1]; a.vc_nb2 = vc->nb[2]; a.vc_nb3 = vc->nb[3];
+        }
+    }
+    if (a.cap > 0) {
+        a.ridx = (const int32_t *) ridx->data;
+        a.ridx_nb1 = ridx->nb[1]/sizeof(int32_t);
+        a.ridx_nb2 = ridx->nb[2]/sizeof(int32_t);
+    }
+    if (mask) {
+        a.mask = (const half *) mask->data;
+        a.mask_nb1 = mask->nb[1]/sizeof(half);
+        a.mask_nb3 = mask->nb[3]/sizeof(half);
+        a.mask_tail_only = a.n_tail > 0 && mask->ne[0] == a.n_tail;
+    }
+
+    const int N  = a.N;
+    const int G  = a.G;
+    const int nc = std::max(1, a.n_chunk);
+    const size_t S = a.S; // one slice of every scratch buffer per stream (kvq_sview)
+
+    ggml_cuda_pool_alloc<float>    qtf_a(pool, (size_t) S*nc*G*N*KVQ_D);
+    ggml_cuda_pool_alloc<float>    kmax_a(pool, (size_t) S*nc*G*(KVQ_D/WARP_SIZE)*N);
+    ggml_cuda_pool_alloc<float>    kmu_a(pool, (size_t) S*nc*G*N);
+    ggml_cuda_pool_alloc<uint4>    kpair_a(pool, (size_t) S*nc*G*KVQ_D/2);
+    ggml_cuda_pool_alloc<uint2>    vfld_a(pool, (size_t) S*nc*G*KVQ_D);
+    ggml_cuda_pool_alloc<int>      nst_a(pool, (size_t) S*nc*G*2);
+    a.nres_words = (a.n_coarse + 31)/32;
+    ggml_cuda_pool_alloc<uint32_t> resmap_a(pool, std::max((size_t) 1, S*G*a.nres_words));
+    ggml_cuda_pool_alloc<float>    po_a(pool, attn ? (size_t) S*G*a.n_part*N*KVQ_D : 1);
+    ggml_cuda_pool_alloc<float>    pm_a(pool, (size_t) S*G*a.n_part*N);
+    ggml_cuda_pool_alloc<float>    pz_a(pool, (size_t) S*G*a.n_part*N);
+    ggml_cuda_pool_alloc<float>    pmc_a(pool, std::max((size_t) 1, S*G*a.n_cblk*N));
+    ggml_cuda_pool_alloc<float>    pzc_a(pool, std::max((size_t) 1, S*G*a.n_cblk*N));
+    ggml_cuda_pool_alloc<float>    cy_a(pool, attn ? (size_t) S*G*nc*N*KVQ_D : 1);
+    ggml_cuda_pool_alloc<float>    co_a(pool, attn ? (size_t) S*G*nc*N*KVQ_D : 1);
+    ggml_cuda_pool_alloc<float>    cm_a(pool, (size_t) S*G*nc*N);
+    ggml_cuda_pool_alloc<float>    cz_a(pool, (size_t) S*G*nc*N);
+    const int stripe_chunks = 12;
+    const int scp_rows = topk ? std::min(a.n_coarse, stripe_chunks*a.n_crow) : a.n_coarse;
+    const int scm_cblk = topk ? std::min(a.n_chunk, stripe_chunks)*a.n_cbpc : a.n_cblk;
+    a.scp_rows   = scp_rows;
+    a.scm_cblk   = scm_cblk;
+    a.score_rows = a.n_coarse;
+    a.n_sink     = n_sink;
+
+    ggml_cuda_pool_alloc<half>     scp_a(pool, score ? (size_t) S*G*scp_rows*N : 1);
+    ggml_cuda_pool_alloc<float>    scm_a(pool, score ? (size_t) S*G*scm_cblk*a.n_tiles_blk*a.cols : 1);
+    ggml_cuda_pool_alloc<float>    scs_a(pool, (size_t) S*G*2*N);
+    // kernel-layout tab scratch: kvq_permute_tab rewrites the pool's slots into the field-
+    // order/permuted layout the kernels index (02a adaptation, see kvq-attn-launch.cuh)
+    ggml_cuda_pool_alloc<int8_t>   tab_a(pool, kc ? (size_t) ggml_nbytes(tab) : 1);
+
+    a.qtf = qtf_a.get(); a.kmax = kmax_a.get(); a.kmu = kmu_a.get();
+    a.kpair = kpair_a.get(); a.vfld = vfld_a.get(); a.nst = nst_a.get();
+
+    if (kc) {
+        // a slot of the table tensor in the KERNEL layout: the permuted inverse table (D*D
+        // bytes, field-order rows, K transposed per theirs-ggml.h) then the aux floats
+        kvq_permute_tab<KVQ_D><<<dim3(tab->ne[1], tab->ne[2]), KVQ_D, 0, stream>>>(
+                (const int8_t *) tab->data, tab_a.get(), tab->nb[1], tab->nb[2]);
+        a.tinv = tab_a.get(); a.tinv_nb2 = tab->nb[1]; a.tinv_nb3 = tab->nb[2];
+        a.taux = (const float *) (tab_a.get() + KVQ_D*KVQ_D); a.taux_nb2 = tab->nb[1]/sizeof(float); a.taux_nb3 = tab->nb[2]/sizeof(float);
+    }
+    a.resmap = resmap_a.get();
+    a.po = po_a.get(); a.pm = pm_a.get(); a.pz = pz_a.get(); a.pmc = pmc_a.get(); a.pzc = pzc_a.get();
+    a.cy = cy_a.get(); a.co = co_a.get(); a.cm = cm_a.get(); a.cz = cz_a.get();
+    a.scp = scp_a.get(); a.scm = scm_a.get(); a.scs = scs_a.get();
+
+    float * dst_d = (float *) dst->data;
+    a.dst_attn  = attn ? dst_d : nullptr;
+    a.dst_lse   = lse ? (float *) ((char *) dst->data + a.L*dst->nb[2]) : nullptr;
+    a.dst_nb3   = dst->nb[3]/sizeof(float);
+    a.dst_score = (score && !topk) ? dst_d : nullptr;
+
+    kvq_src src_res = {};
+    if (a.cap > 0) {
+        src_res.k = (const char *) rkv->data; src_res.k_nb1 = rkv->nb[1]; src_res.k_nb2 = rkv->nb[2]; src_res.k_nb3 = 2*rkv->nb[3];
+        src_res.v = (const char *) rkv->data + rkv->nb[3]; src_res.v_nb1 = rkv->nb[1]; src_res.v_nb2 = rkv->nb[2]; src_res.v_nb3 = 2*rkv->nb[3];
+        src_res.n_rows = a.cap;
+        src_res.res = true;
+    }
+    kvq_src src_tail = {};
+    if (k) {
+        src_tail.k = (const char *) k->data; src_tail.k_nb1 = k->nb[1]; src_tail.k_nb2 = k->nb[2]; src_tail.k_nb3 = k->nb[3];
+        if (attn) {
+            src_tail.v = (const char *) v->data; src_tail.v_nb1 = v->nb[1]; src_tail.v_nb2 = v->nb[2]; src_tail.v_nb3 = v->nb[3];
+        }
+        src_tail.n_rows = a.n_tail;
+        src_tail.res = false;
+    }
+
+    // one stream: the numbers of the host are the logical numbers of the stream, the kernels use the arguments as they are
+    if (a.S == 1) {
+        a.s = 0; a.ncs = a.n_coarse; a.nck = a.n_chunk; a.cbpc = a.n_cbpc; a.rows = a.rows_blk; a.tiles = a.n_tiles_blk; a.cblk = a.n_cblk;
+    }
+#define KVQ_BODY_CASE(n) case n: if (a.S > 1) { LAUNCHER::template call<KVQ_D, n, true>(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side); } else { LAUNCHER::template call<KVQ_D, n, false>(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side); } break;
+    switch (N) {
+        KVQ_BODY_CASE( 8)
+        KVQ_BODY_CASE(16)
+        KVQ_BODY_CASE(24)
+        KVQ_BODY_CASE(32)
+        KVQ_BODY_CASE(40)
+        KVQ_BODY_CASE(48)
+        // C3b audit: unreachable when supports_op gated (kvq_attn_shape_ok bounds cols to <=48,
+        // N = PAD(cols,8)); only a graph-forced node the gate refused can abort here
+        default: GGML_ABORT("unsupported number of queries per kv head");
+    }
+#undef KVQ_BODY_CASE
+}

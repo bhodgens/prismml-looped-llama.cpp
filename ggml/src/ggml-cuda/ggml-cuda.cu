@@ -29,13 +29,6 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/kvq-attn.cuh"
-
-// plans/kvq leaf 02b (Volta SIMT path, kvq-coarse-sm70.cu): the sm_70 arms of the op gate and the
-// device marker. Declared here (not in kvq-attn.cuh) because that header is 02a-owned (the
-// serialization rule: 02b reports the header need - hoisting these two decls beside the existing
-// ggml_cuda_op_kvq_attn_sm70 seam decl is the natural cleanup when 02a's files next open).
-bool ggml_cuda_kvq_attn_supported_sm70(int device, const ggml_tensor * op);
-bool ggml_cuda_kvq_attn_sm70_ready(int device);
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -8394,8 +8387,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a): sm_80+ gate + shape gates; (leaf 02b): sm_70 SIMT;
-            // (leaf 06): both arms decline every AMD cc until the F9 cells go green on borg
-            // (kvq_attn_supported_cc: HIP off; kvq_attn_simt_ready_cc: GGML_HIP_KVQ_SIMT_PROVEN unset)
+            // (leaf 06): the mma arm (kvq_attn_supported_cc) declines every AMD cc; the SIMT arm
+            // (kvq_attn_simt_ready_cc) is PROVEN for RDNA3/4 (F9 green on borg, GGML_HIP_KVQ_SIMT_PROVEN)
             return ggml_cuda_kvq_attn_supported(dev_ctx->device, op) ||
                    ggml_cuda_kvq_attn_supported_sm70(dev_ctx->device, op);
         case GGML_OP_KVQ_FIT:

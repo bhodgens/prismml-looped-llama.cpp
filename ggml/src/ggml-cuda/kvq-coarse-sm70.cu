@@ -20,9 +20,9 @@
 // decode masks bit 0 away before OR-ing the f16 tag bits, so the untouched smem word never
 // reaches a result bit (same argument as the vendor cp4 staging, which reads past row 0 too).
 //
-// The host body mirrors 02a's ggml_cuda_op_kvq_attn_d/kvq_launch (both static in kvq-attn.cu, not
-// exposed; the serialization rule forbids editing 02a's files) with the launch seam swapped to the
-// SIMT kernels. Merge adaptations needed in 02a's files are reported, not made.
+// The host body was a copy of 02a's ggml_cuda_op_kvq_attn_d with the launch seam swapped to the
+// SIMT kernels; CA-29 item 3 deduped it: both paths now instantiate the shared kvq_op_body
+// (kvq-attn-launch.cuh) with a launcher policy struct (kvq_launcher_simt below).
 
 #include "kvq-attn.cuh"        // the C6 per-cc capability gate
 #include "kvq-attn-launch.cuh" // the 02a seam: kvq_args, decode + softmax helpers, arch-neutral kernels and launchers
@@ -635,7 +635,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
 }
 
 // -------------------------------------------------------------------------------------------------
-// host side: smem sizes, the SIMT launchers, the op body (mirror of 02a's, launch seam swapped)
+// host side: smem sizes, the SIMT launchers, the launch seam of the shared op body
 
 template <int KVQ_D, int NG>
 static size_t kvq_coarse_simt_smem(const kvq_args & a, const bool attn) {
@@ -840,194 +840,16 @@ static void kvq_launch_simt(const kvq_args & a, const bool attn, const bool scor
     }
 }
 
-template <int KVQ_D>
-static void ggml_cuda_op_kvq_attn_sm70_d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    // frozen C1b slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask
-    const ggml_tensor * q    = dst->src[0];
-    const ggml_tensor * kc   = dst->src[1];
-    const ggml_tensor * vc   = dst->src[2];
-    const ggml_tensor * tab  = dst->src[3];
-    const ggml_tensor * pt   = dst->src[4];
-    const ggml_tensor * k    = dst->src[5];
-    const ggml_tensor * v    = dst->src[6];
-    const ggml_tensor * rkv  = dst->src[7];
-    const ggml_tensor * ridx = dst->src[8];
-    const ggml_tensor * mask = dst->src[9];
-
-    const int  mode_raw = ggml_get_op_params_i32(dst, 2);
-    const bool no_vgain = (mode_raw & GGML_KVQ_NO_VGAIN) != 0;
-    const int  mode     = mode_raw & ~GGML_KVQ_NO_VGAIN;
-    const bool lse   = mode == GGML_KVQ_ATTN_LSE;
-    const bool attn  = mode == GGML_KVQ_ATTN || lse;
-    const bool topk  = mode == GGML_KVQ_SCORE_TOPK;
-    const bool score = mode == GGML_KVQ_SCORE || topk;
-    // C1b reserved slots carry the top-k scalars (the score-topk ctor lands with leaf 03)
-    const int  n_top  = topk ? ggml_get_op_params_i32(dst, 13) : 0;
-    const int  n_sink = topk ? ggml_get_op_params_i32(dst, 14) : 0;
-    GGML_ASSERT(attn != score);
-
-    cudaStream_t stream = ctx.stream();
-    cudaStream_t side   = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
-    ggml_cuda_pool & pool = ctx.pool();
-
-    kvq_args a = {};
-    a.G        = k ? (int) k->ne[2] : (int) kc->ne[2];
-    a.n_head   = (int) q->ne[1];
-    a.n_rep    = a.n_head / a.G;
-    a.L        = (int) q->ne[2];
-    a.cols     = a.n_rep*a.L;
-    a.N        = GGML_PAD(a.cols, 8);
-    // C1b mapping (identical to 02a): [1] call n_coarse, [3] layout max, [4] n_chunk_rows,
-    // [5..12] per-stream n_coarse
-    a.S        = (int) q->ne[3];
-    const int nc1       = kc ? ggml_get_op_params_i32(dst, 1) : 0;
-    const int layout_nc = kc && a.S > 1 ? ggml_get_op_params_i32(dst, 3) : nc1;
-    a.n_crow   = ggml_get_op_params_i32(dst, 4);
-    a.n_coarse = std::max(layout_nc, nc1);
-    a.n_chunk  = kc ? (a.n_coarse + a.n_crow - 1)/a.n_crow : 0;
-    if (kc) {
-        GGML_ASSERT((int64_t) a.n_chunk <= pt->ne[0]);
+// the launch-seam policy of the shared op body (kvq_op_body in kvq-attn-launch.cuh, CA-29 item 3):
+// instantiates the SIMT launcher for the (KVQ_D, N, MS) case set. 02b's full body copy is deleted -
+// op_params/slot-map changes now land in ONE place (the shared body), the seam here picks the kernels.
+struct kvq_launcher_simt {
+    template <int KVQ_D, int N, bool MS>
+    static void call(const kvq_args & a, const bool attn, const bool score, const bool topk, const int n_top, const int stripe_chunks,
+            const kvq_src & src_res, const kvq_src & src_tail, ggml_cuda_pool & pool, float * dst_d, cudaStream_t stream, cudaStream_t side) {
+        kvq_launch_simt<KVQ_D, N, MS>(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side);
     }
-    GGML_ASSERT(a.S >= 1 && a.S <= KVQ_MAX_STREAM);
-    if (lse) {
-        GGML_ASSERT(dst->ne[2] > q->ne[2]); // the lse plane starts at L*nb[2] (C1)
-    }
-    // layout: the largest numbers of the streams; each stream has its own rows/blocks
-    for (int s = 0; s < a.S; ++s) {
-        const int nc = a.S > 1 ? ggml_get_op_params_i32(dst, 5 + s) : 0;
-        a.nc_s[s] = kc ? (nc > 0 ? nc : nc1) : 0;
-        a.rows_s[s] = kvq_rows_per_block(a.nc_s[s], a.G, ggml_cuda_info().devices[ctx.device].nsm);
-        const int nck = (a.nc_s[s] + a.n_crow - 1)/a.n_crow;
-        a.rows_blk    = std::max(a.rows_blk, a.rows_s[s]);
-        a.n_cbpc      = std::max(a.n_cbpc, nck > 0 ? (std::min(a.n_crow, a.nc_s[s]) + a.rows_s[s] - 1)/a.rows_s[s] : 0);
-    }
-    a.n_tiles_blk = a.rows_blk/KVQ_T;
-    a.n_cblk   = a.n_chunk*a.n_cbpc;
-    a.n_tail   = k ? (int) k->ne[1] : 0;
-    a.cap      = attn && rkv ? (int) rkv->ne[1] : 0;
-    a.n_rblk   = (a.cap + KVQ_RROWS - 1)/KVQ_RROWS;
-    a.n_tblk   = (a.n_tail + KVQ_PROWS - 1)/KVQ_PROWS;
-    a.n_part   = a.n_cblk + a.n_rblk + a.n_tblk;
-    a.nwk      = kc ? (int) kc->ne[0] : 1;
-    a.nwv      = attn && kc ? (no_vgain ? (int) vc->ne[0] : (int) vc->ne[0] - 1) : 1;
-    a.no_vgain = no_vgain;
-    a.nrk      = a.nwk + 2;
-    a.nrv      = a.nwv + 2;
-    a.scale2   = ggml_get_op_params_f32(dst, 0)*KVQ_LOG2E;
-
-    a.q     = (const float *) q->data;
-    a.q_nb1 = q->nb[1]/sizeof(float);
-    a.q_nb2 = q->nb[2]/sizeof(float);
-    a.q_nb3 = q->nb[3]/sizeof(float);
-    if (kc) {
-        a.kc = (const char *) kc->data; a.kc_nb1 = kc->nb[1]; a.kc_nb2 = kc->nb[2]; a.kc_nb3 = kc->nb[3];
-        a.pt = (const int32_t *) pt->data;
-        a.pt_nb1 = pt->nb[1]/sizeof(int32_t);
-        if (attn) {
-            a.vc = (const char *) vc->data; a.vc_nb1 = vc->nb[1]; a.vc_nb2 = vc->nb[2]; a.vc_nb3 = vc->nb[3];
-        }
-    }
-    if (a.cap > 0) {
-        a.ridx = (const int32_t *) ridx->data;
-        a.ridx_nb1 = ridx->nb[1]/sizeof(int32_t);
-        a.ridx_nb2 = ridx->nb[2]/sizeof(int32_t);
-    }
-    if (mask) {
-        a.mask = (const half *) mask->data;
-        a.mask_nb1 = mask->nb[1]/sizeof(half);
-        a.mask_nb3 = mask->nb[3]/sizeof(half);
-        a.mask_tail_only = a.n_tail > 0 && mask->ne[0] == a.n_tail;
-    }
-
-    const int N  = a.N;
-    const int G  = a.G;
-    const int nc = std::max(1, a.n_chunk);
-    const size_t S = a.S; // one slice of every scratch buffer per stream (kvq_sview)
-
-    ggml_cuda_pool_alloc<float>    qtf_a(pool, (size_t) S*nc*G*N*KVQ_D);
-    ggml_cuda_pool_alloc<float>    kmax_a(pool, (size_t) S*nc*G*(KVQ_D/WARP_SIZE)*N);
-    ggml_cuda_pool_alloc<float>    kmu_a(pool, (size_t) S*nc*G*N);
-    ggml_cuda_pool_alloc<uint4>    kpair_a(pool, (size_t) S*nc*G*KVQ_D/2);
-    ggml_cuda_pool_alloc<uint2>    vfld_a(pool, (size_t) S*nc*G*KVQ_D);
-    ggml_cuda_pool_alloc<int>      nst_a(pool, (size_t) S*nc*G*2);
-    a.nres_words = (a.n_coarse + 31)/32;
-    ggml_cuda_pool_alloc<uint32_t> resmap_a(pool, std::max((size_t) 1, S*G*a.nres_words));
-    ggml_cuda_pool_alloc<float>    po_a(pool, attn ? (size_t) S*G*a.n_part*N*KVQ_D : 1);
-    ggml_cuda_pool_alloc<float>    pm_a(pool, (size_t) S*G*a.n_part*N);
-    ggml_cuda_pool_alloc<float>    pz_a(pool, (size_t) S*G*a.n_part*N);
-    ggml_cuda_pool_alloc<float>    pmc_a(pool, std::max((size_t) 1, S*G*a.n_cblk*N));
-    ggml_cuda_pool_alloc<float>    pzc_a(pool, std::max((size_t) 1, S*G*a.n_cblk*N));
-    ggml_cuda_pool_alloc<float>    cy_a(pool, attn ? (size_t) S*G*nc*N*KVQ_D : 1);
-    ggml_cuda_pool_alloc<float>    co_a(pool, attn ? (size_t) S*G*nc*N*KVQ_D : 1);
-    ggml_cuda_pool_alloc<float>    cm_a(pool, (size_t) S*G*nc*N);
-    ggml_cuda_pool_alloc<float>    cz_a(pool, (size_t) S*G*nc*N);
-    const int stripe_chunks = 12;
-    const int scp_rows = topk ? std::min(a.n_coarse, stripe_chunks*a.n_crow) : a.n_coarse;
-    const int scm_cblk = topk ? std::min(a.n_chunk, stripe_chunks)*a.n_cbpc : a.n_cblk;
-    a.scp_rows   = scp_rows;
-    a.scm_cblk   = scm_cblk;
-    a.score_rows = a.n_coarse;
-    a.n_sink     = n_sink;
-
-    ggml_cuda_pool_alloc<half>     scp_a(pool, score ? (size_t) S*G*scp_rows*N : 1);
-    ggml_cuda_pool_alloc<float>    scm_a(pool, score ? (size_t) S*G*scm_cblk*a.n_tiles_blk*a.cols : 1);
-    ggml_cuda_pool_alloc<float>    scs_a(pool, (size_t) S*G*2*N);
-    // kernel-layout tab scratch: kvq_permute_tab rewrites the pool's slots (the 02a adaptation)
-    ggml_cuda_pool_alloc<int8_t>   tab_a(pool, kc ? (size_t) ggml_nbytes(tab) : 1);
-
-    a.qtf = qtf_a.get(); a.kmax = kmax_a.get(); a.kmu = kmu_a.get();
-    a.kpair = kpair_a.get(); a.vfld = vfld_a.get(); a.nst = nst_a.get();
-
-    if (kc) {
-        kvq_permute_tab<KVQ_D><<<dim3(tab->ne[1], tab->ne[2]), KVQ_D, 0, stream>>>(
-                (const int8_t *) tab->data, tab_a.get(), tab->nb[1], tab->nb[2]);
-        a.tinv = tab_a.get(); a.tinv_nb2 = tab->nb[1]; a.tinv_nb3 = tab->nb[2];
-        a.taux = (const float *) (tab_a.get() + KVQ_D*KVQ_D); a.taux_nb2 = tab->nb[1]/sizeof(float); a.taux_nb3 = tab->nb[2]/sizeof(float);
-    }
-    a.resmap = resmap_a.get();
-    a.po = po_a.get(); a.pm = pm_a.get(); a.pz = pz_a.get(); a.pmc = pmc_a.get(); a.pzc = pzc_a.get();
-    a.cy = cy_a.get(); a.co = co_a.get(); a.cm = cm_a.get(); a.cz = cz_a.get();
-    a.scp = scp_a.get(); a.scm = scm_a.get(); a.scs = scs_a.get();
-
-    float * dst_d = (float *) dst->data;
-    a.dst_attn  = attn ? dst_d : nullptr;
-    a.dst_lse   = lse ? (float *) ((char *) dst->data + a.L*dst->nb[2]) : nullptr;
-    a.dst_nb3   = dst->nb[3]/sizeof(float);
-    a.dst_score = (score && !topk) ? dst_d : nullptr;
-
-    kvq_src src_res = {};
-    if (a.cap > 0) {
-        src_res.k = (const char *) rkv->data; src_res.k_nb1 = rkv->nb[1]; src_res.k_nb2 = rkv->nb[2]; src_res.k_nb3 = 2*rkv->nb[3];
-        src_res.v = (const char *) rkv->data + rkv->nb[3]; src_res.v_nb1 = rkv->nb[1]; src_res.v_nb2 = rkv->nb[2]; src_res.v_nb3 = 2*rkv->nb[3];
-        src_res.n_rows = a.cap;
-        src_res.res = true;
-    }
-    kvq_src src_tail = {};
-    if (k) {
-        src_tail.k = (const char *) k->data; src_tail.k_nb1 = k->nb[1]; src_tail.k_nb2 = k->nb[2]; src_tail.k_nb3 = k->nb[3];
-        if (attn) {
-            src_tail.v = (const char *) v->data; src_tail.v_nb1 = v->nb[1]; src_tail.v_nb2 = v->nb[2]; src_tail.v_nb3 = v->nb[3];
-        }
-        src_tail.n_rows = a.n_tail;
-        src_tail.res = false;
-    }
-
-    // one stream: the numbers of the host are the logical numbers of the stream
-    if (a.S == 1) {
-        a.s = 0; a.ncs = a.n_coarse; a.nck = a.n_chunk; a.cbpc = a.n_cbpc; a.rows = a.rows_blk; a.tiles = a.n_tiles_blk; a.cblk = a.n_cblk;
-    }
-#define KVQ_SIMT_CASE(n) case n: if (a.S > 1) { kvq_launch_simt<KVQ_D, n, true>(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side); } else { kvq_launch_simt<KVQ_D, n, false>(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side); } break;
-    switch (N) {
-        KVQ_SIMT_CASE( 8)
-        KVQ_SIMT_CASE(16)
-        KVQ_SIMT_CASE(24)
-        KVQ_SIMT_CASE(32)
-        KVQ_SIMT_CASE(40)
-        KVQ_SIMT_CASE(48)
-        default: GGML_ABORT("unsupported number of queries per kv head");
-    }
-#undef KVQ_SIMT_CASE
-}
+};
 
 // the cc range of the SIMT path: NVIDIA Volta/Turing with a matching compiled arch (the kernels
 // exist in the cubin with device code); cc >= 800 stays on the 02a mma path.
@@ -1054,46 +876,13 @@ static bool kvq_attn_simt_ready_cc(const int cc) {
     return arch >= GGML_CUDA_CC_VOLTA && arch <= GGML_CUDA_CC_TURING;
 }
 
-// the shape gates of ggml_cuda_kvq_attn_supported (kvq-attn.cu) MINUS its cc gate: the SIMT
-// kernels have the same shape/alignment requirements (D, G, L, word counts, q8_0 rows, strides -
-// the uint2 precise staging needs the same 16/8B alignment the vendor gate already bounds).
-// Kept as a mirror because that function checks cc first and declines; "split cc from shape" is
-// reported to 02a as the seam cleanup (the serialization rule: 02b does not edit kvq-attn.cu).
-static bool kvq_attn_simt_shape_ok(const ggml_tensor * op) {
-    const ggml_tensor * q    = op->src[0];
-    const ggml_tensor * kc   = op->src[1];
-    const ggml_tensor * vc   = op->src[2];
-    const ggml_tensor * k    = op->src[5];
-    const ggml_tensor * v    = op->src[6];
-    const ggml_tensor * rkv  = op->src[7];
-
-    const int64_t D = q->ne[0];
-    const int64_t G = k ? k->ne[2] : (kc ? kc->ne[2] : 0);
-    if ((D != 128 && D != 256) || G == 0 || q->ne[2] > 8 || (q->ne[1]/G)*q->ne[2] > 48) {
-        return false;
-    }
-    if (kc && (kc->ne[0] > 32 || kc->nb[1] % 4 != 0 || kc->nb[2] % 4 != 0 || kc->nb[3] % 4 != 0)) {
-        return false;
-    }
-    if (vc && (vc->ne[0] > 33 || vc->nb[1] % 4 != 0 || vc->nb[2] % 4 != 0 || vc->nb[3] % 4 != 0)) {
-        return false;
-    }
-    for (const ggml_tensor * t : { k, v, rkv }) {
-        if (t && t->type != GGML_TYPE_Q8_0) {
-            return false;
-        }
-    }
-    const size_t align = ((D/QK8_0)*sizeof(block_q8_0)) % 16 == 0 ? 16 : 8;
-    for (const ggml_tensor * t : { k, v, rkv }) {
-        if (t && (t->nb[1] % align != 0 || t->nb[2] % align != 0 || t->nb[3] % align != 0)) {
-            return false;
-        }
-    }
-    return true;
-}
+// the shape gates of the op gate are shared with the 02a path (CA-29 item 2): both gates now call
+// the SAME helper (kvq_attn_shape_ok, defined in kvq-attn.cu) - the SIMT kernels have the same
+// shape/alignment requirements (D, G, L, word counts, q8_0 rows, strides - the uint2 precise
+// staging needs the same 16/8B alignment the vendor gate already bounds); the old mirror is gone.
 
 bool ggml_cuda_kvq_attn_supported_sm70(int device, const ggml_tensor * op) {
-    return kvq_attn_simt_ready_cc(ggml_cuda_info().devices[device].cc) && kvq_attn_simt_shape_ok(op);
+    return kvq_attn_simt_ready_cc(ggml_cuda_info().devices[device].cc) && kvq_attn_shape_ok(op);
 }
 
 bool ggml_cuda_kvq_attn_sm70_ready(int device) {
@@ -1103,12 +892,17 @@ bool ggml_cuda_kvq_attn_sm70_ready(int device) {
 void ggml_cuda_op_kvq_attn_sm70(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // GGML_ABORT not GGML_ASSERT: an NDEBUG release build must not launch unproven kernels
     // (the C3b class); only reachable when a graph forces a node the supports_op gate declined
+    // C3b audit: unreachable when supports_op gated - both arms of the gate (kvq_attn_supported_cc:
+    // NVIDIA cc>=700 only; kvq_attn_simt_ready_cc: Volta-Turing / proven RDNA3/4) decline every cc
+    // this abort fires on; only a graph-forced node the gate refused can reach it
     if (!kvq_attn_simt_ready_cc(ggml_cuda_info().devices[ctx.device].cc)) {
         GGML_ABORT("kvq_attn: no SIMT kernel enabled for this device (HIP: awaiting leaf 06 F9 proof)");
     }
+    // C3b audit: unreachable when supports_op gated (kvq_attn_shape_ok bounds D to 128/256);
+    // only a graph-forced node with an unsupported head dim can abort here
     switch (dst->src[0]->ne[0]) {
-        case 128: ggml_cuda_op_kvq_attn_sm70_d<128>(ctx, dst); break;
-        case 256: ggml_cuda_op_kvq_attn_sm70_d<256>(ctx, dst); break;
+        case 128: kvq_op_body<128, kvq_launcher_simt>(ctx, dst); break;
+        case 256: kvq_op_body<256, kvq_launcher_simt>(ctx, dst); break;
         default: GGML_ABORT("unsupported head dimension in kvq_attn");
     }
 }
