@@ -1,0 +1,43 @@
+{
+ "files": {
+  "overlay_goldens.json": {
+   "sha256": "0415f448a415de5f6c492cb239d128541b03c03787d77c936ae92ea6a1b8907e",
+   "bytes": 1487766
+  },
+  "inputs.json": {
+   "sha256": "2bea1092835b8df154804cf008d0e6f621544a5c765a0feca157556031f8a09b",
+   "bytes": 733
+  },
+  "engine_pins.json": {
+   "sha256": "544cc3cba773c20d6bb26a30c14eef62b0f169c4a56e5c498659133947194b08",
+   "bytes": 2927
+  },
+  "rows/loop_t2.f32": {
+   "sha256": "0e6c631b5f1a99342166e01029f5d115b2b00a7536cda0db828aa14f63d01f23",
+   "bytes": 512
+  },
+  "rows/mix_t2.f32": {
+   "sha256": "74bfdda331ad7aeff5e623a9917abb4f7baf1b6755f1f9008eef3cb26dada953",
+   "bytes": 512
+  },
+  "rows/nz_t1.f32": {
+   "sha256": "d21485f4dbefe98b53ca5f2042b32beffc1ce17537be210cbc07b1731636ea55",
+   "bytes": 512
+  },
+  "rows/nz_t2.f32": {
+   "sha256": "ae6bf823bd63ef6c8d4c7b7ed9fb8814b5c44bc3415aa75379be2ec3e1af35bc",
+   "bytes": 512
+  },
+  "rows/nz_t3.f32": {
+   "sha256": "e899adaafdcce20b72fcc69e0d4bd23d278febb4b6b851a7ec0ab889d1a418d3",
+   "bytes": 512
+  },
+  "rows/nz_t3_nothink.f32": {
+   "sha256": "64d2d82d514f95d6a40bbef28f025e49c65c90a94067c63f547fc3fe24b5af5c",
+   "bytes": 512
+  }
+ },
+ "python": "3.15.2",
+ "oracle": "stdlib-only double-precision python (no numpy/torch)",
+ "source_rev": "8deeeddc5"
+}
