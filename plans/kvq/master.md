@@ -389,7 +389,9 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
 (record C1b after leaf 01; C5b after leaf 00T; CA-* rows as leaves discover them)
-- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [FROZEN PROVISIONAL values; the whole-model
+- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [FROZEN - OWNER RULING 2026-12-08: HOLD.
+  Decide after the 128K cells land (floor chain running on borg, whole-model sim running on socrates
+  ~1-2 days). Current state: the whole-model
   32K sim is now REAL (CA-30) and MISSES TOP1_MIN by 1.6 points: KLD 0.004235 PASS, top-1 0.9840 FAIL
   (0.99), margin 11.60 PASS. Justification of the frozen numbers (validated cells): the 32K q8_0-vs-f16
   floor is KLD 0.000760 / top1 0.9969 (102 flips / 32768) / max pre-flip margin 11.60; 0.005 sits 6.6x
