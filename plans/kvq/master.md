@@ -401,6 +401,28 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   with the documented sim table as justification / await 128K cell). Kernel leaves stay gated on that
   ruling; merge stays gated on it. STOP branch (top-1 < 0.90) not met. Pending: 128K sim (~30h),
   CA-2 numeric cell, 128K q8 floor chain (running).
+- CA-31 (orchestrator, gate-sweep + evidence-bundle results 2026-12-08):
+  MERGE-GATE SWEEP (kvq ABSENT, plan/kvq tip, socrates CUDA - /Users/caimlas/kvq-audit/wave07-gate-sweep.md):
+  CELL1 test-looped-config 58/58 PASS (ran binary directly - ctest registers 0 for llama_build() targets,
+  tests/CMakeLists.txt:441, worth a cleanup row). CELL2 kvq ctest 5/5 on CUDA + posmask 3/3 PASS.
+  CELL3 WS47 combo 17/20 - ABOVE the 13+-1 band, 0 pos-0 poisons, 0 walls, fail set an EXACT SUBSET of
+  the historical baseline fails (4 fail->pass flips, 0 pass->fail; 3 remaining fails are cap-truncation
+  at 4096). Deviation context: different model GGUF (socrates vs vendorhead) + different build - recorded
+  as the NEW TIP BASELINE, not force-greened. CELL4 LCB kvq-off T=1 15/20 baseline recorded (vs ws56
+  16/20, different model/build; shared fails 1883_B/C/2819). R8 verdict: merged kvq code never perturbed
+  the default path in any cell.
+  EVIDENCE BUNDLE (/Users/caimlas/kvq-audit/c5b-evidence.md): band table independently RE-DERIVED from
+  raw dumps (all headline numbers match: KLD 0.004235, top-1 0.9840, 525 flips, max margin 11.6001).
+  Flip anatomy: margin p50 0.09, 464/525 under margin 1 (88.4% near-ties), exactly ONE flip >8 - the
+  margin gate never binds; supports the amend-option data story without recommending it. IMPORTANT
+  CITATION TRAP found: socrates sim32c/compare32C.txt prints 'gate: PASS' from a PLACEHOLDER-threshold
+  run (1.0/0.0) - the frozen-bars verdict is GATE FAIL at top-1; cite the bundle, not that file.
+  PATH MOVE: /Users/caimlas/kvq-audit originals were relocated 2026-12-08 to
+  <repo>/home-archive/2026-12-08-home-cleanup/kvq-audit/ (preaudit, digests, band files incl.
+  kvq-band-summary.txt); new deliverables (c5b-evidence.md, wave07-gate-sweep.md, phase1-dryrun-identity.md,
+  band/) live at the recreated ~/kvq-audit path. Both locations cited where relevant.
+  Also noted for filing: intermittent GPU llama-cli SIGSEGV-under-load flake (recurred in wave07, same
+  class as baseline anomaly; reruns byte-identical) - issue candidate.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
