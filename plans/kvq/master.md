@@ -389,22 +389,18 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
 (record C1b after leaf 01; C5b after leaf 00T; CA-* rows as leaves discover them)
-- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [PROVISIONAL - floor-anchored only; sim cells
-  SIGFPE/SIGSEGV-blocked, see kvq-audit/band/kvq-band.json]. Justification (validated cells only): the
-  32K q8_0-vs-f16 floor is KLD 0.000760 / top1 0.9969 (102 flips / 32768) / max pre-flip margin 11.60
-  (p99.9 = 4.25; 128K partial confirms, max 12.18); 0.005 sits 6.6x above the floor and 1.6x below the
-  vendor's demonstrated-acceptable 0.0082 on THEIR model; 0.99 admits ~3x floor flip rate while holding
-  99% trajectory agreement; 12.0 bounds flips to this model's observed near-tie envelope (a floor flip at
-  margin 11.6 exists, so the margin gate is load-bearing). NOT frozen from sim data: the K2V1 codec
-  contribution is UNMEASURED - sim crashed in the harness probe decode (zero-row out_ids get_rows,
-  n_outputs=0; probe fix 08d153d54 applied, residual SIGSEGV under debug). Kernel leaves (02a/02b/06)
-  MUST NOT treat C5b as final until the 32K/128K sim cells re-run green (fix lane: probe row output=true
-  variant or grade pass-2 vs the pass-1 dump). Leaf 01 (ggml op + CPU codec) is NOT gated on sim cells:
-  it defines the ops the sim consumes and its gate tests are the codec cases. STOP branch NOT fired: no
-  sim evidence of top1 < 0.90; floor shows quantization-robust. Pending follow-ups in order: (1) sim
-  crash fix + 32K sim cell, (2) 128K q8kv floor dump + compare (f16ref partial 81921/131072 preserved at
-  borg ~/git/kvq-eval/band/ctx131072.f16ref.PARTIAL-81921.ndjson), (3) 128K sim cell, (4) CA-2
-  posmask-coexistence numeric cell, (5) OQ1/OQ2 from sim fit output.
+- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [FROZEN PROVISIONAL values; the whole-model
+  32K sim is now REAL (CA-30) and MISSES TOP1_MIN by 1.6 points: KLD 0.004235 PASS, top-1 0.9840 FAIL
+  (0.99), margin 11.60 PASS. Justification of the frozen numbers (validated cells): the 32K q8_0-vs-f16
+  floor is KLD 0.000760 / top1 0.9969 (102 flips / 32768) / max pre-flip margin 11.60; 0.005 sits 6.6x
+  above the floor and 1.6x below the vendor's demonstrated-acceptable 0.0082 on THEIR model; 0.99 admits
+  ~3x floor flip rate while holding 99% trajectory agreement; 12.0 bounds flips to this model's observed
+  near-tie envelope (a floor flip at margin 11.6 exists, so the margin gate is load-bearing). Every sim
+  flip had pre-flip margin <= 11.60 = the floor's own worst flip - no confident-prediction flips.
+  Band-fail per C5b = OWNER RULING REQUIRED (CA-30 options: STOP-with-evidence per #9 / amend TOP1_MIN
+  with the documented sim table as justification / await 128K cell). Kernel leaves stay gated on that
+  ruling; merge stays gated on it. STOP branch (top-1 < 0.90) not met. Pending: 128K sim (~30h),
+  CA-2 numeric cell, 128K q8 floor chain (running).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
