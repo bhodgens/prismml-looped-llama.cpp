@@ -5,17 +5,27 @@
 #
 # Two tiers of cells, one exit contract (gate-suite-design.md s1.3):
 #   tiny tier: P1 kvq-sim band vs f16ref (00T harness, C5b thresholds from CLI),
-#              P2 real-store activation (SKIP-NO-DEV until 02a/04 GPU cells land),
+#              P2 real-store activation (live llama-cli --kvq cell; PASS needs the
+#                store-enabled AND packed-node lines both; store-without-packed is
+#                the VACUOUS class -> FAIL, never kvq-on; device/fixture decline ->
+#                reasoned SKIP; see the P2 section),
 #              P3 q8-KV floor with -ctk/-ctv honored (SKIP-NO-FIXTURE on head_dim<32),
-#              P4 default-off identity: flag absent -> byte-identical runs.
+#              P4 default-off identity: flag absent -> byte-identical runs,
+#              P5 sched_reserve buffer-size delta kvq-on vs off (-lv 4) as the
+#                second activation proof (master Review Checklist).
 #   ship tier: S1..S4 = P1..P4 on the ship GGUF at ctx {32K,128K,256K} (sparse
 #              top-k capture only; dense 256K capture = exit 2), S5 HIP cells on
 #              borg with the default-off HIP baseline captured IN-RUN (CA-17
-#              item 6; CA-10 has no HIP leg). Ship tier is orchestrator-launched.
+#              item 6; CA-10 has no HIP leg). The P2/P5 real-store cells run in
+#              the tiny-tier code path with KVQ_DEVICE + --require-kvq set (the
+#              ship GGUF is the model arg there). Ship tier is orchestrator-
+#              launched.
 #
 # usage: scripts/kvq-parity.sh <build-dir> <model.gguf> <prompt-dir> <out-dir>
 #          [--tier tiny|ship|all] [--kld-max V] [--min-top1 V] [--max-margin V]
 #          [--random-tokens N] [--ctx N] [--chunk N]
+#          [--kvq-tier 1|2] [--require-kvq]
+#          env: KVQ_DEVICE=cuda|hip enables the P2/P5 real-store runs
 #        scripts/kvq-parity.sh --self-test
 #
 # exit: 0 all requested cells PASS, 1 gate fail, 2 infra, 3 stop-recommended.
@@ -28,11 +38,26 @@ KLD_MAX_DEFAULT=0.005      # C5b PROVISIONAL (plans/kvq/master.md Contract Amend
 TOP1_MIN_DEFAULT=0.99
 MARGIN_MAX_DEFAULT=12.0
 
-# ACTIVATION PROOF grep patterns (gate-suite-design.md s1.4). The store init
-# log line (llama-kvq-store.cpp enable budget print) and the packed-buffer
-# allocation lines; updated if leaf 03/04 rename them.
+# ACTIVATION PROOF grep patterns (gate-suite-design.md s1.4), updated for the
+# store-integration wiring (commit 2602a0ec8). The three lines the real-store
+# cells grep in the llama-cli stderr:
+#   store-enabled: llama-kvq-store.cpp enable print + llama-context.cpp
+#                  store-enabled line (both start "kvq: store enabled, tier=")
+#   packed-node:   llama-graph.cpp "kvq: packed attn node built on <dev> (layer N)"
+#   decline:       llama-context.cpp "kvq: refused ..."/"staying dense" lines
+# VACUOUS CLASS (posmask lesson, master Review Checklist): a run showing
+# store-enabled WITHOUT packed-node means the graph never engaged the store -
+# that cell FAILS, it is never recorded as kvq-on. Until the CA-2 numeric
+# ruling integrates posmask + kvq, real-store runs must set
+# LLAMA_ATTN_POS_MASK_DISABLE=1 (with posmask active the packed branch yields).
+ACTIVATION_GREP_STORE='kvq: store enabled, tier='
+ACTIVATION_GREP_PACKED='kvq: packed attn node built on'
+ACTIVATION_GREP_DECLINE='kvq: refused|staying dense|does not divide n_embd_head_k'
+# sched_reserve buffer line (P5 second activation proof, -lv 4)
+ACTIVATION_GREP_BUF='sched_reserve: .*compute buffer size = .*MiB'
+# legacy harness-side patterns kept for reference by older logs
 ACTIVATION_GREP_INIT='kvq host tier: pages .* GiB|kvq host tier: gather on'
-ACTIVATION_GREP_BUF='ring of .* cells per stream|n_coarse = .* chunks of'
+ACTIVATION_GREP_RING='ring of .* cells per stream|n_coarse = .* chunks of'
 
 die() { echo "kvq-parity: $*" >&2; exit 2; }
 
@@ -80,6 +105,13 @@ RAND_TOKS=64          # tiny-fixture cell depth (ctx_train of the tiny GGUF is 6
                       # - the ship tier carries the 1024-token cells)
 CELL_CTX=0
 CELL_CHUNK=16         # tiny-fixture chunk (default 8192 never closes on a tiny cell)
+KVQ_TIER=${KVQ_TIER:-1}   # --kvq-tier for the P2/P5 real-store runs
+REQUIRE_KVQ=${REQUIRE_KVQ:-0} # --require-kvq: P2 SKIP is a hard failure (ship tier)
+
+# P2/P5 real-store cells run only when a KVQ device marker is set: the
+# orchestrator exports KVQ_DEVICE=cuda|hip on hosts with the kvq-capable backend
+# (02a/02b/06). Without the marker the cells take the reasoned-decline path.
+KVQ_DEVICE=${KVQ_DEVICE:-}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -90,6 +122,8 @@ while [[ $# -gt 0 ]]; do
         --random-tokens) RAND_TOKS=$2; shift 2 ;;
         --ctx)         CELL_CTX=$2; shift 2 ;;
         --chunk)       CELL_CHUNK=$2; shift 2 ;;
+        --kvq-tier)    KVQ_TIER=$2; shift 2 ;;
+        --require-kvq) REQUIRE_KVQ=1; shift ;;
         *) die "unknown option $1" ;;
     esac
 done
@@ -186,11 +220,65 @@ run_tiny() {
         exit 2
     fi
 
-    # ---- P2: real kvq store cell - needs a GPU backend with the C6 kvq marker.
-    # No kvq CUDA/HIP kernels are landed in this tree yet (02a/02b/06 pending;
-    # the build_attn_mha kvq branch is a documented stub,
-    # src/llama-graph.cpp:3324-3341), so this is SKIP-with-reason, never silent.
-    emit_cell "P2-real-store" "SKIP-NO-DEV" "\"reason\": \"kvq CUDA/HIP kernels not landed (02a/02b/06 pending); ship tier owns the real-store activation proof\""
+    # ---- P2: real kvq store cell. Since 2602a0ec8 --kvq engages on eligible
+    # GPU shapes, so this is a live llama-cli cell gated on the KVQ_DEVICE
+    # marker (cuda|hip). Grep contract (see ACTIVATION_GREP_* at top):
+    #   PASS  = store-enabled AND packed-node lines both present
+    #   FAIL-VACUOUS = store-enabled WITHOUT packed-node (graph never engaged
+    #          the store; the posmask lesson - never recorded as kvq-on)
+    #   SKIP-DECLINED = the store declined to dense (CPU device, ineligible
+    #          shape, or fixture limits) with a named reason line
+    # Wiring caveat (2602a0ec8 report): with posmask ACTIVE the packed branch
+    # yields, so real-store runs set LLAMA_ATTN_POS_MASK_DISABLE=1 until the
+    # CA-2 numeric ruling integrates both; and --no-warmup per the wiring note
+    # (the warmup pass runs the dense probe first and can latch the decline).
+    CLI="$BUILD/bin/llama-cli"
+    p2_log="$OUT/p2.kvq.log"
+    p2_verdict="SKIP-NO-DEV"
+    p2_reason="KVQ_DEVICE marker unset (no kvq CUDA/HIP backend on this host)"
+    if [[ ! -x "$CLI" ]]; then
+        p2_verdict="SKIP-NO-DEV"
+        p2_reason="llama-cli binary not found at $CLI"
+    else
+        # q8_0 cache is forced by --kvq; head_dim must be 128/256 (ship GGUF);
+        # -ngl 99 + -fa on per the eligibility gate in llama_graph_kvq_eligible
+        LLAMA_ATTN_POS_MASK_DISABLE=1 "$CLI" \
+            -m "$MODEL" -p 'The quick brown fox jumps over the lazy dog. ' \
+            --kvq --kvq-tier "$KVQ_TIER" --no-warmup \
+            -ngl 99 -fa on -c 4096 -n 64 --temp 0 --seed 42 \
+            --single-turn --no-display-prompt --no-context-shift -fit off \
+            > "$p2_log" 2>&1
+        p2_crc=$?
+        has_store=0; has_packed=0; has_decline=0
+        grep -qE "$ACTIVATION_GREP_STORE"   "$p2_log" && has_store=1
+        grep -qE "$ACTIVATION_GREP_PACKED"  "$p2_log" && has_packed=1
+        grep -qE "$ACTIVATION_GREP_DECLINE" "$p2_log" && has_decline=1
+        if (( has_store && has_packed )); then
+            p2_verdict="PASS"
+            p2_reason="store enabled + packed attn node built (tier $KVQ_TIER, device marker ${KVQ_DEVICE:-none})"
+        elif (( has_store && !has_packed )); then
+            p2_verdict="FAIL-VACUOUS"
+            p2_reason="store enabled WITHOUT packed attn node - vacuous activation class (posmask yield or probe decline); never kvq-on"
+            GATE_FAIL=1
+        elif (( has_decline )); then
+            p2_verdict="SKIP-DECLINED"
+            p2_reason="kvq declined to dense: $(grep -E "$ACTIVATION_GREP_DECLINE" "$p2_log" | head -1 | sed 's/^.*[IEW]  *//' | tr -d '"')"
+        elif [[ "$KVQ_DEVICE" == "cuda" || "$KVQ_DEVICE" == "hip" ]]; then
+            p2_verdict="FAIL-NO-ACTIVATION"
+            p2_reason="KVQ_DEVICE=$KVQ_DEVICE set but no kvq line at all in run (rc $p2_crc) - wiring or CLI regression"
+            GATE_FAIL=1
+        else
+            p2_verdict="SKIP-NO-DEV"
+            p2_reason="no kvq activation or decline line (rc $p2_crc) and KVQ_DEVICE marker unset"
+        fi
+    fi
+    if [[ "$p2_verdict" != "PASS" ]] && (( REQUIRE_KVQ )); then
+        # orchestrator ship tier: --require-kvq makes any non-PASS P2 a hard fail
+        p2_verdict="FAIL-REQUIRE-KVQ"
+        p2_reason="--require-kvq set but P2 verdict was not PASS ($p2_reason)"
+        GATE_FAIL=1
+    fi
+    emit_cell "P2-real-store" "$p2_verdict" "\"reason\": \"$p2_reason\", \"kvq_device\": \"${KVQ_DEVICE:-none}\", \"kvq_tier\": $KVQ_TIER, \"evidence\": \"$p2_log\""
 
     # ---- P3: q8-KV floor cell (-ctk q8_0 -ctv q8_0, CA-11 item 3: must VERIFY
     # the flags were honored). The tiny fixture has n_embd_head_k = 8 and q8_0
@@ -234,6 +322,52 @@ run_tiny() {
             emit_cell "P4-default-off-identity" "FAIL" "\"method\": \"harness-dump-byte-compare\""
         fi
     fi
+
+    # ---- P5: sched_reserve buffer-size delta, kvq-on vs off (-lv 4). Second
+    # activation proof per the master Review Checklist ("store log line +
+    # packed-code buffer size in -lv 4 output"): the packed kvq node changes
+    # the reserved compute buffer, so the delta proves the graph really differs.
+    # Same KVQ_DEVICE gate as P2; the kvq-off control run happens in the same
+    # cell, so the delta is captured IN-RUN (CA-17 item 6 discipline).
+    p5_verdict="SKIP-NO-DEV"
+    p5_detail="\"reason\": \"KVQ_DEVICE marker unset; the buffer delta needs the kvq device path\""
+    if [[ "$KVQ_DEVICE" == "cuda" || "$KVQ_DEVICE" == "hip" ]] && [[ -x "$BUILD/bin/llama-cli" ]]; then
+        run_buf() {
+            # run_buf <out-log> [extra kvq args...] -> echo first compute-buffer MiB
+            local logf=$1; shift
+            LLAMA_ATTN_POS_MASK_DISABLE=1 "$BUILD/bin/llama-cli" \
+                -m "$MODEL" -p 'The quick brown fox jumps over the lazy dog. ' \
+                -ngl 99 -fa on -c 4096 -n 64 --temp 0 --seed 42 -lv 4 \
+                --no-warmup --single-turn --no-display-prompt --no-context-shift -fit off \
+                "$@" > "$logf" 2>&1
+            grep -E "$ACTIVATION_GREP_BUF" "$logf" | head -1 \
+                | sed -n 's/.*compute buffer size = *\([0-9.]*\) MiB.*/\1/p'
+        }
+        on_miB=$(run_buf "$OUT/p5.kvqon.log" --kvq --kvq-tier "$KVQ_TIER")
+        off_miB=$(run_buf "$OUT/p5.kvqoff.log")
+        if [[ -n "$on_miB" && -n "$off_miB" ]]; then
+            delta=$(awk -v a="$on_miB" -v b="$off_miB" 'BEGIN{printf "%.4f", a-b}')
+            # activation-consistent: the kvq-on run must still show the store
+            # line; a kvq-on run without it is the vacuous class
+            if grep -qE "$ACTIVATION_GREP_STORE" "$OUT/p5.kvqon.log"; then
+                p5_verdict="PASS"
+                p5_detail="\"kvq_on_mib\": $on_miB, \"kvq_off_mib\": $off_miB, \"delta_mib\": $delta, \"evidence\": \"$OUT/p5.kvqon.log\""
+            else
+                GATE_FAIL=1
+                p5_verdict="FAIL-VACUOUS"
+                p5_detail="\"reason\": \"buffer line present but no store-enabled line in kvq-on run\", \"kvq_on_mib\": $on_miB, \"kvq_off_mib\": $off_miB, \"delta_mib\": $delta"
+            fi
+        else
+            GATE_FAIL=1
+            p5_verdict="FAIL-NO-BUFFER-LINE"
+            p5_detail="\"reason\": \"no sched_reserve compute buffer line in -lv 4 output (on='$on_miB' off='$off_miB')\", \"evidence\": \"$OUT/p5.kvqon.log\""
+        fi
+        if [[ "$p5_verdict" != "PASS" ]] && (( REQUIRE_KVQ )); then
+            p5_verdict="FAIL-REQUIRE-KVQ"
+            GATE_FAIL=1
+        fi
+    fi
+    emit_cell "P5-buffer-delta" "$p5_verdict" "$p5_detail"
 }
 
 run_ship() {

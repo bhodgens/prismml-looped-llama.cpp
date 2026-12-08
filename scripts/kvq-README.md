@@ -15,9 +15,10 @@ canonical name per CA-17 item 5).
 - tiny tier (runs after every kernel wave): P1 kvq-sim band vs f16ref with the
   C5b thresholds from the CLI (defaults are the PROVISIONAL C5b numbers,
   plans/kvq/master.md Contract Amendments; a C5b revision is a CLI change, not
-  a script edit), P2 real-store (SKIP-NO-DEV until 02a/02b/06 land), P3 q8-KV
-  floor with honored -ctk/-ctv (SKIP-NO-FIXTURE when the fixture head_dim is
-  not q8_0-block-compatible), P4 default-off byte identity.
+  a script edit), P2 real-store activation (live cell since the 2602a0ec8
+  store wiring - see below), P3 q8-KV floor with honored -ctk/-ctv
+  (SKIP-NO-FIXTURE when the fixture head_dim is not q8_0-block-compatible),
+  P4 default-off byte identity, P5 sched_reserve buffer-size delta (below).
 - ship tier (07-final): S1-S4 on the ship GGUF at 32K/128K/256K with the
   band-sweep prompt files, plus per-backend identity and the borg HIP baseline
   captured IN-RUN (CA-17 item 6; CA-10 has no HIP leg).
@@ -26,6 +27,47 @@ canonical name per CA-17 item 5).
 - Activation proof per band cell is checked by the script (chunks fitted and
   rows rewritten non-zero from the sim log; store init grep patterns declared
   at the top of the script).
+
+### P2 real-store semantics (2602a0ec8 wiring)
+
+`--kvq` now engages on eligible GPU shapes, so P2 is a live cell:
+`llama-cli --kvq --kvq-tier <1|2> --no-warmup -ngl 99 -fa on ... -n 64`
+against the model arg, run only when the orchestrator exports
+`KVQ_DEVICE=cuda|hip` (otherwise SKIP-NO-DEV with that reason). Grep contract
+on the run log:
+
+- PASS: BOTH the store-enable line (`kvq: store enabled, tier=`, printed by
+  llama-kvq-store.cpp and llama-context.cpp) AND the graph line
+  (`kvq: packed attn node built on <dev> (layer N)`, llama-graph.cpp).
+- FAIL-VACUOUS: store-enabled WITHOUT packed-node. This is the vacuous class
+  (posmask lesson) - the graph never routed through the store; the script
+  fails the cell, it is NEVER recorded as kvq-on.
+- SKIP-DECLINED: an explicit decline (`kvq: refused ...`, `staying dense`, or
+  the q8_0 head_dim block failure on a head_dim<32 fixture) - reasoned SKIP,
+  same contract as the old hard-coded cell.
+- FAIL-NO-ACTIVATION / FAIL-REQUIRE-KVQ: no kvq line at all, or `--require-kvq`
+  was passed and the verdict is not PASS.
+
+Requirements baked into the command:
+
+- `LLAMA_ATTN_POS_MASK_DISABLE=1` (set by the script): while posmask is ACTIVE
+  the kvq packed branch yields (wiring report, 2602a0ec8), which shows up as
+  the vacuous class. Remove this only when the CA-2 numeric ruling integrates
+  posmask + kvq in one graph - CA-2 integration is PENDING.
+- `--no-warmup`: per the wiring caveat, the warmup pass can latch the decline
+  before the real graph builds.
+- `--require-kvq` (CLI flag): the orchestrator's ship-tier invocation must pass
+  it so a SKIP or vacuous P2/P5 is a hard gate failure, not a silent pass.
+
+### P5 sched_reserve buffer-size delta
+
+Second activation proof per the master Review Checklist ("require the store's
+log line + packed-code buffer size in -lv 4 output"). With KVQ_DEVICE set, the
+script runs the same command twice with `-lv 4`, kvq-on vs kvq-off, extracts
+the `sched_reserve: ... compute buffer size = N MiB` line from each, records
+the delta, and PASSes only if the kvq-on log also shows the store-enable line
+(no store line = FAIL-VACUOUS; no buffer line = FAIL-NO-BUFFER-LINE). Without
+KVQ_DEVICE the cell is SKIP-NO-DEV.
 
 ## scripts/kvq-perf.sh
 
