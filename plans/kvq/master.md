@@ -322,7 +322,7 @@ kvq precedent at :466-470.
 | 03 | REVIEWED + COMMITTED (d977d5c57); eligibility 12/12; T>=2 + MTP refusals in; default-off unchanged; kvq ctest 3/3 | d977d5c57 |
 | 04 | REVIEWED + COMMITTED (cd53bc3e6 + b36759ca9 + CA-4 append 98f2c0527 + pool race fix 69967415c); store suite 100/100 clean + 2000-rep stress 0 leaks; kvq ctest 4/4; CA-3 4-hunk diff default-off proven; open item: get_v_storage accessor + 02a graph wiring registration | cd53bc3e6 |
 | 05 | CLOSED - NOT-NOW ruling (93b83307a, plans/kvq/05-decision.md); T=1-only gate stands; 5 revisit triggers recorded | 93b83307a |
-| 06 | IN_PROGRESS - source port committed (e0057f9cf); F9 first attempt: decline-proof + CPU eq + markers GREEN, GPU cells ABORT (kvq_set_smem hipFuncSetAttribute invalid argument - RDNA LDS vs NVIDIA opt-in); repair lane deleg_cb06209a running on borg | e0057f9cf |
+| 06 | REVIEWED + COMMITTED (e0057f9cf + fc54ece69); F9 GREEN both gfx targets (gfx1201+gfx1151 rc=0, 0 FAIL, nmse<=7.3e-07, 30/30 bitwise per device, streams diffs 0); two silent-corruption shim bugs + LDS abort fixed; PROVEN flip in-source, re-verified on shipped tree (build-hip2, no flags) | fc54ece69 |
 | 07 | PARTIAL - scripts/docs/NOTICE committed (540d6124d, local tiny tier green); remote gate cells (parity ship tier, perf matrix, WS47, LCB n=20, HIP leg) await F9 results + C5b confirmation | 540d6124d |
 Status values: PENDING | TESTS_IN_PROGRESS | TESTS_VALIDATED | IN_PROGRESS | IMPLEMENTED | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
 Gate rule: implementation children stay PENDING until 00T reaches TESTS_VALIDATED AND the C5b amendment
