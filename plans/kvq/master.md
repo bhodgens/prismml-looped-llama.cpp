@@ -534,6 +534,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   armed) replacing the abandoned pre-fix PARTIAL dump; ws57 MTP arms grading SURVIVED the reboot:
   shipT2mtp 16/20 (walls 4), shipT3mtp 15/20 (walls 5) - Strix full ws57 ladder now complete:
   18/18/17/17 no-MTP, 16/15 MTP (already reflected in deck slide 5).
+- CA-29 (orchestrator, integration checklist 2026-12-07 - executes AFTER F9 + C5b land, before merge):
+  (1) hoist the two sm70 extern decls from ggml-cuda.cu:37-38 into kvq-attn.cuh beside the seam decl
+      (CA-27b; F9 may adjust gate shape - do it after). (2) split cc-gate from shape-gate in 02a's
+      ggml_cuda_kvq_attn_supported (CA-27d). (3) reconcile the duplicated host op-body: 02b's copy of
+      02a's static ggml_cuda_op_kvq_attn_d (CA-27a) - either export 02a's and dedupe, or keep the copy
+      with a cross-reference comment; op_params/slot-map changes must touch both. (4) if F9 greens only
+      one gfx target: replace the global GGML_HIP_KVQ_SIMT_PROVEN define with a per-cc gate (06 report
+      item 7). (5) harden 02a's three GGML_ABORT host entries (kvq-attn.cu:502/1348/1364) NDEBUG-style
+      (06 report item 9). (6) value-level review of the byte_perm/funnelshift shims vs hardware builtins
+      on a Borg F9 green cell (06 report item 1 - R5 correction). (7) T=1 store integration: wire
+      llama_kvq_store build-path registration (llama-context.cpp:794 area) + get_v_storage accessor
+      (04 open item) + early-callback registration (04 report) - this is the --kvq ACTUAL-enable step;
+      then scripts/kvq-parity.sh ship tier S1-S3 on the fixed binary, WS47 cell (socrates), LCB n=20
+      socrates, perf matrix per CA-17 scoping, C5b verdict paste. (8) Phase I gates: default-off
+      identity vs /Users/caimlas/kvq-audit/baseline (per-backend rule CA-10), ctest kvq+posmask on all
+      three hosts, merge plan/kvq -> looped-qwen35 (0 conflicts per CA-15), worktree closeout per skill.
 - CA-1 (01): chunk_rows/nwk/nwv constants frozen - values TBD by 01 audit.
 - CA-2 (00T): posmask interaction ruling - kvq nodes do NOT reuse posmask (kvq carries its own f16 mask
   input; our shipped posmask path is orthogonal; 00T verifies -fa + posmask + kvq all three coexist or
