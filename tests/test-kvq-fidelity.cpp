@@ -1076,6 +1076,8 @@ static void print_bits_account() {
 static int run_replay() {
     g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
     fit_offline(g_cfg.chunk);
+    g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
+    g_bits.exact_bits   = g_bits.exact_values*16;
     if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
         fprintf(stderr, "replay: activation proof FAILED (chunks_fitted=%d, rt_mag=%g)\n",
                 g_stats.chunks_fitted, g_stats.rt_mag);
