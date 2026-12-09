@@ -6791,6 +6791,64 @@ struct ggml_tensor * ggml_kvq_attn(
     return result;
 }
 
+// gh #40: the production SCORE_TOPK ctor (the leaf-03 home of the C1b slots
+// [13]/[14]); operand set and param slots mirror ggml_kvq_attn, res is the
+// fused [n_top, G*L*S, 2] plane pair (ids reinterpreted as int32 in plane 0)
+struct ggml_tensor * ggml_kvq_score_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * kc,
+        struct ggml_tensor  * vc,
+        struct ggml_tensor  * tab,
+        struct ggml_tensor  * pt,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * rkv,
+        struct ggml_tensor  * ridx,
+        struct ggml_tensor  * mask,
+        float                 scale,
+        int                   n_coarse,
+        int                   n_chunk_rows,
+        int                   n_top,
+        int                   n_sink) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[0] == 128 || q->ne[0] == 256); // D in {128, 256}
+    GGML_ASSERT(q->ne[3] >= 1 && q->ne[3] <= GGML_KVQ_MAX_STREAM); // S streams
+    GGML_ASSERT(n_chunk_rows > 0 && n_top >= 1 && n_sink >= 0);
+    GGML_ASSERT(kc && n_coarse > 0); // the score path scans the coarse region only
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    }
+
+    const int64_t G = k ? k->ne[2] : kc->ne[2];
+    GGML_ASSERT(G > 0);
+
+    const int64_t ne[4] = { n_top, G*q->ne[2]*q->ne[3], 2, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, n_coarse);
+    ggml_set_op_params_i32(result, 2, GGML_KVQ_SCORE_TOPK);
+    ggml_set_op_params_i32(result, 3, (int32_t) (kc->ne[1]*kc->ne[3])); // n_coarse_max
+    ggml_set_op_params_i32(result, 4, n_chunk_rows);
+    ggml_set_op_params_i32(result, 13, n_top);
+    ggml_set_op_params_i32(result, 14, n_sink);
+
+    result->op     = GGML_OP_KVQ_ATTN;
+    result->src[0] = q;
+    result->src[1] = kc;
+    result->src[2] = vc;
+    result->src[3] = tab;
+    result->src[4] = pt;
+    result->src[5] = k;
+    result->src[6] = v;
+    result->src[7] = rkv;
+    result->src[8] = ridx;
+    result->src[9] = mask;
+
+    return result;
+}
+
 // full C1 contract check, run at graph build (fail at build, not in kernels)
 static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     const struct ggml_tensor * q    = node->src[0];

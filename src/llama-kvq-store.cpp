@@ -1949,18 +1949,38 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         ggml_backend_sched_set_tensor_backend(sched, out.trig, backend_main);
 
         // gh #40 (C4): at layer il, trigger the fetch of layer il + lead once
-        // it is armed. The anchor needs the real fused score/topk ids plane
-        // (pf_ids, leaf 03's ctor): an anchor over garbage would abort the
-        // plan, so the placement is gated on the plane existing.
+        // it is armed. The anchor needs the real fused score/topk ids plane:
+        // build the target layer's SCORE_TOPK node here (leaf 03's ctor; il's q
+        // stands in for the early query until the W2 GPU cell), then anchor on it.
+        // An anchor over garbage would abort the plan, so placement stays gated.
         const int32_t il_t = il + params.lead;
         const auto it_t = layer_of_il.find(il_t);
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
-            layer_tensors & tt = layers[it_t->second].t;
+            layer & lt = layers[it_t->second];
+            layer_tensors & tt = lt.t;
+            // the node is built in THIS call's ctx; the anchor gates on the local
+            // handle, so a stale tt.pf_ids from a freed graph ctx is never read
+            ggml_tensor * pf_node = nullptr;
+            if (seqs[cur].n_coarse > 0) {
+                const int64_t n_coarse_pf = seqs[cur].n_coarse;
+                const tail_buf & tb_t = tbufs[lt.tbuf];
+                const int64_t n_tail = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_pf);
+                const size_t  nb0    = ggml_row_size(tb_t.k->type, D*G);
+                ggml_tensor * k_pf = ggml_view_4d(ctx, tb_t.k, D, n_tail, G, 1, nb0, ROW, tb_t.k->nb[1]*n_cell, (size_t) n_coarse_pf*nb0);
+                ggml_tensor * v_pf = ggml_view_4d(ctx, tb_t.v, D, n_tail, G, 1, nb0, ROW, tb_t.v->nb[1]*n_cell, (size_t) n_coarse_pf*nb0);
+                ggml_tensor * ridx_pf = ggml_view_2d(ctx, tt.ridx, cap_tot, G, tt.ridx->nb[1], 0);
+                ggml_tensor * pt_pf   = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
+                pf_node = ggml_kvq_score_topk(ctx, in.q, tt.kc, tt.vc, tt.tab, pt_pf, k_pf, v_pf, tt.rkv, ridx_pf, nullptr,
+                        in.scale, (int) n_coarse_pf, n_crow, params.prefetch_n, params.n_sink);
+                ggml_format_name(pf_node, "kvq_score_topk-%d", il_t);
+                ggml_backend_sched_set_tensor_backend(sched, pf_node, backend_main);
+                tt.pf_ids = pf_node; // last-built marker (the anchor uses the local handle)
+            }
             const int64_t plane = (int64_t) G*ub_n;
-            if (tt.pf_ids != nullptr && tt.pf_ids->ne[1] % plane == 0) {
-                const int64_t L_t = tt.pf_ids->ne[1]/plane; // the callback's L derivation
-                if (kvq_test_pf_bounds(tt.pf_ids->ne[0], G, L_t, params.prefetch_n, params.max_batch)) {
-                    out.pf = kvq_test_build_fetch(ctx, tt.trig[KIND_PREFETCH], tt.pf_ids, &stat_pf_placed);
+            if (pf_node != nullptr && pf_node->ne[1] % plane == 0) {
+                const int64_t L_t = pf_node->ne[1]/plane; // the callback's L derivation
+                if (kvq_test_pf_bounds(pf_node->ne[0], G, L_t, params.prefetch_n, params.max_batch)) {
+                    out.pf = kvq_test_build_fetch(ctx, tt.trig[KIND_PREFETCH], pf_node, &stat_pf_placed);
                     ggml_format_name(out.pf, "kvq_trig%d-%d", (int) KIND_PREFETCH, il_t);
                     ggml_backend_sched_set_tensor_backend(sched, out.pf, backend_main);
                 }

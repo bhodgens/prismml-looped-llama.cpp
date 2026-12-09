@@ -501,6 +501,71 @@ static void test_pf_trigger_wiring() {
     }
 }
 
+// T16: gh #40 production SCORE_TOPK ctor (leaf 03). CPU-only: build the node
+// with ggml_kvq_score_topk, prove the C1 res view layout, the C1b op_params,
+// that the graph validator accepts it (forward_expand runs it), and that the
+// anchor build reads it exactly like the KIND_PREFETCH callback does.
+static void test_score_topk_ctor() {
+    printf("T16: gh #40 production SCORE_TOPK ctor (graph build, CPU-only)\n");
+
+    const int32_t D = 128, nh = 4, G = 2, L = 1, S = 1;
+    const int32_t n_crow = 8, pages = 1, n_coarse = 8;
+    const int32_t nwk = (2*D + 31)/32, nwv_row = (D + 31)/32;
+    const int32_t n_top = 3, n_sink = 1, cap = 4;
+
+    ggml_init_params ip = { 24*ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    CHECK(ctx.get() != nullptr, "test context");
+
+    ggml_tensor * q    = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, D, nh, L, S);
+    ggml_tensor * kc   = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, nwk, n_crow, G, pages);
+    ggml_tensor * vc   = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, nwv_row + 1, n_crow, G, pages);
+    ggml_tensor * tab  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, (int64_t) D*D + 3*D*4, 2*G, pages);
+    ggml_tensor * pt   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, pages, S);
+    ggml_tensor * k    = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, 1, G, S);
+    ggml_tensor * v    = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, 1, G, S);
+    ggml_tensor * rkv  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, cap, G, 2*S);
+    ggml_tensor * ridx = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I32, cap, G, S);
+    ggml_tensor * trig = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+
+    ggml_tensor * node = ggml_kvq_score_topk(ctx.get(), q, kc, vc, tab, pt, k, v, rkv, ridx, nullptr,
+            0.0883f, n_coarse, n_crow, n_top, n_sink);
+
+    // C1 res contract: [n_top, G*L*S, 2] f32 (plane 0 ids reinterpreted, plane 1 scores)
+    CHECK(node && node->op == GGML_OP_KVQ_ATTN, "ctor emits GGML_OP_KVQ_ATTN");
+    CHECK(node->type == GGML_TYPE_F32 && ggml_is_contiguous(node), "res is contiguous f32 (readback contract)");
+    CHECK(node->ne[0] == n_top && node->ne[1] == G*L*S && node->ne[2] == 2 && node->ne[3] == 1,
+            "res shape [n_top, G*L*S, 2, 1]");
+
+    // C1b op_params: [2] mode, [13] n_top, [14] n_sink, [15] reserved stays 0
+    const int32_t * pp = node->op_params;
+    CHECK(pp[2] == GGML_KVQ_SCORE_TOPK, "op_params[2] = SCORE_TOPK");
+    CHECK(pp[13] == n_top, "op_params[13] = n_top");
+    CHECK(pp[14] == n_sink, "op_params[14] = n_sink");
+    CHECK(pp[15] == 0, "op_params[15] reserved zero");
+    CHECK(pp[1] == n_coarse, "op_params[1] = n_coarse");
+    CHECK(pp[3] == n_crow*pages, "op_params[3] = n_coarse_max");
+
+    // the readback bound gate of the placement (prefetch_n x max_batch budget)
+    CHECK(llama_kvq_store::kvq_test_pf_bounds(n_top, G, L, 1024, 8), "ctor res passes the pf bounds gate");
+
+    // graph expand runs ggml_kvq_attn_validate: no abort means the node meets C1
+    int64_t placed = 0;
+    ggml_tensor * anchor = llama_kvq_store::kvq_test_build_fetch(ctx.get(), trig, node, &placed);
+    CHECK(placed == 1 && anchor && anchor->src[1] == trig, "anchor builds over the ctor node");
+    CHECK(anchor->src[0]->view_src == node, "callback's ids = view_src = the ctor node");
+    const int64_t plane = (int64_t) G*S; // ub_n = 1 here
+    CHECK(node->ne[1] % plane == 0 && node->ne[1]/plane == L, "the callback's L derives as build_decode_graph derives it");
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 16, false);
+    ggml_build_forward_expand(gf, anchor);
+    bool has_node = false;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        has_node = has_node || ggml_graph_node(gf, i) == node;
+    }
+    CHECK(has_node, "the SCORE_TOPK node is pulled into the graph by the anchor");
+    CHECK(llama_kvq_store::kvq_test_find_anchor(gf, trig) == anchor, "the copy() anchor scan finds the node's anchor");
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -511,6 +576,7 @@ int main() {
     test_enable_constraints();
     test_residency_state_machine();
     test_pf_trigger_wiring();
+    test_score_topk_ctor();
     test_state_flags();
     test_shutdown_order();
 

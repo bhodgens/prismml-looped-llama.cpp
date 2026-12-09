@@ -654,6 +654,24 @@ extern "C" {
             struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
             float scale, int n_coarse, int n_chunk_rows, int mode);
 
+    // gh #40 (plans/kvq C1): the fused score/top-k ctor - same operand set as
+    // ggml_kvq_attn, mode fixed to GGML_KVQ_SCORE_TOPK, res [n_top, G*L*S, 2] f32
+    // (plane 0 = int32 row ids reinterpreted, plane 1 = their scores). n_top/n_sink
+    // ride the C1b reserved slots [13]/[14].
+    GGML_API struct ggml_tensor * ggml_kvq_score_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor * q,
+            struct ggml_tensor * kc,
+            struct ggml_tensor * vc,
+            struct ggml_tensor * tab,
+            struct ggml_tensor * pt,
+            struct ggml_tensor * k,
+            struct ggml_tensor * v,
+            struct ggml_tensor * rkv,
+            struct ggml_tensor * ridx,
+            struct ggml_tensor * mask,
+            float scale, int n_coarse, int n_chunk_rows, int n_top, int n_sink);
+
     // kvq fit (plans/kvq leaf 04, CA-6): device steps of the codec fit, one graph
     // per (chunk, layer-group) built by the fitter between ubatches. Minimal
     // surface this leaf lands; the CUDA kernels are leaf 02a territory, the CPU
