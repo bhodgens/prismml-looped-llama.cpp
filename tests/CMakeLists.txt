@@ -436,9 +436,10 @@ endif()
 llama_build(test-export-graph-ops.cpp)
 
 # qwen35-looped gate tests: slot math, config validation, T clamp,
-# rms_match/extrapolate algebra. RED (undefined symbols) until leaf 01.
-# Not wired into ctest: currently fails to link by design.
-llama_build(test-looped-config.cpp)
+# rms_match/extrapolate algebra. Leaf 01 landed the symbols in
+# src/models/qwen35-looped.cpp, so the binary links and runs (pure math,
+# no model needed at runtime). Label looped keeps -R kvq counts intact.
+llama_build_and_test(test-looped-config.cpp LABEL looped)
 
 # posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
 # stubs (tests/posmask-stubs/) so the binaries run and assert RED while the
