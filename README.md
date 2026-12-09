@@ -30,6 +30,10 @@
 > T=2 72, T=3 72 vs LoRA-off anchors 68-70 (all /75; easy tier saturated at 96%, so no
 > single cell is significant; medium-40 (ws63) verdict: depth FLAT (T=1 28 / T=2 30 / T=3 29
 > of 40) but LoRA-live at T=3 beats LoRA-off by +5 (24->29, p=0.063) - the adapter is the win).
+> Medium-40 thinking matrix (ws72, 7/8 arms): depth is null with thinking off too (T=1 33 vs
+> T=3 30, p=0.45) AND --reasoning-budget 4096 at T=1 scores 37/40 - +9/0 vs free thinking
+> (p=0.0039), the campaign's first significant quality result, and it needs no loop at all.
+> Best measured config: T=1 + --reasoning-budget 4096 (or think-off for max speed).
 > Issue #19 (loop LoRAs loaded but not applied by the graph): FIXED, merged 8deeeddc5
 > (2026-12-07). All /20 quality rows are adapter-null and superseded by the ws59/ws62
 > n=75 tables.

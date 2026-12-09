@@ -72,6 +72,16 @@ supersede it:
    Draft-skip: neutral, not a lever (ws56 + ws78). Thinking/budget ladders ws72/ws75 running
    on socrates GPU0; staged-MTP triage full data: /Users/caimlas/loopedqwen-ws73-stagedtriage.md.
    Reports: loopedqwen-ws71-r9700.md, loopedqwen-ws78-amdmtp.md.
+10. THINKING/BUDGET FINAL (ws72, 2026-12-09, 7/8 arms, medium-40 @ cb8e20715): depth adds
+   nothing once thinking is off (A2 T1-off 33 vs A4 T3-off 30, p=0.45) - the depth-quality
+   chapter closes FLAT in both thinking regimes. The winner lever is the in-tree reasoning
+   budget: B2 T1+budget4096 = 37/40, +9 net / 0 losses vs free-think A1 (p=0.0039) - first
+   significant quality result of the campaign, zero code, server flag only. B1 (budget 2048)
+   ~= think-off cost/quality; B3 budget2048-at-T3 = 32. Ship-config recommendation:
+   T=1 --reasoning-budget 4096 for quality-max coding; T=1 think-off for latency; looping
+   (T>=2) for adapter-fidelity/latent-value cases, not for quality uplift. B4 (T3+budget4096)
+   pending - stacking check only, don't block on it. Reports:
+   /Users/caimlas/loopedqwen-ws72-final.md, issues #33/#36.
 Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
 and the defect-history sections remain accurate.
 
