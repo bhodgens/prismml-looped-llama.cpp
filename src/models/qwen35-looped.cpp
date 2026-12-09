@@ -571,11 +571,23 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(c
         // the published hidden was post output_norm, the head wants pre
         // (issue #37, fixed: STAGED=1 now publishes the pre-norm row). Default
         // stays legacy until the ws78 ship-model A/B clears the tau bar.
+        // issue #37 round 2 (ws78): STAGED=1 still fails the bar (tau 1.36 vs
+        // 3.19, p_pos2 0.000) - the blockless head is miscalibrated on the
+        // block-trained ship sidecar and its feedback row was off-basis.
+        // STAGED=2 keeps the trunk pre-norm publication but routes the draft
+        // through the stock block graph (legacy math, calibrated feedback).
         // read per build, not static: the gate tests A/B both routes in-process
         const char * se = getenv("LLAMA_MTP_STAGED");
-        const bool staged_on = se && atoi(se) != 0;
+        const bool staged_on = se && atoi(se) == 1;
         if (staged_on) {
             return std::make_unique<graph_mtp>(*this, params, /*from_staged_hidden=*/ true);
+        }
+        if (se && atoi(se) == 2) {
+            static bool logged2 = false;
+            if (!logged2) {
+                logged2 = true;
+                LLAMA_LOG_INFO("%s: mtp draft: block graph on pre-norm staged hidden (issue #37 r2)\n", __func__);
+            }
         }
         return llama_model_qwen35::build_arch_graph(params);
     }
