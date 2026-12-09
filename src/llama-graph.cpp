@@ -3340,6 +3340,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 if (nd.trig) {
                     ggml_build_forward_expand(gf, nd.trig);
                 }
+                if (nd.pf) {
+                    // gh #40: the KIND_PREFETCH anchor of layer il + lead (same split
+                    // backend as the fused score/topk node, right after it in stream order)
+                    ggml_build_forward_expand(gf, nd.pf);
+                }
                 if (nd.scatter) {
                     ggml_build_forward_expand(gf, nd.scatter);
                 }

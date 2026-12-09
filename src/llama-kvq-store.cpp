@@ -1482,6 +1482,10 @@ void llama_kvq_store::upload(ggml_backend_t backend, layer & l) {
 
     // ridx, the whole slot list and the rows in one copy of the block
     slots_hi = 2*n;
+    if (n > 0) {
+        stat_rows += n; // gh #40: rows fetched into the resident slots
+        l.n_pub++;      // fetch_state -> 2 (active)
+    }
     const size_t nb = off_stage + 2*n*ROW;
     if (ub_n == n_str) {
         ggml_backend_tensor_set_async(backend, jblk, h_ridx, 0, nb);
@@ -1617,7 +1621,7 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
         const int64_t n_top = ids->ne[0];
         const int64_t L     = ids->ne[1]/G/ub_n;
         GGML_ASSERT(L*G*ub_n == ids->ne[1]);
-        GGML_ASSERT(n_top*G*L <= (int64_t) params.prefetch_n*G*params.max_batch);
+        GGML_ASSERT(kvq_test_pf_bounds(n_top, G, L, params.prefetch_n, params.max_batch));
 
         l.n_top = n_top;
         l.n_pos = L;
@@ -1642,6 +1646,7 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
             }
         }
         l.pending = true;
+        stat_pf++; // gh #40: a real selection readback was handed to the worker
         work->submit(l);
         return true;
     }
@@ -1918,10 +1923,11 @@ llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {
 
 llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched,
         int il, const attn_inputs & in) {
-    // per-layer wiring (C7, CA-29): the join trigger + scatter of il, then the
-    // packed attention node over the store tensors. The prefetch fetch needs
-    // the score node of 05's fitter path; without it the join runs the
-    // store's prefetch-less branch (ridx from mirrors, trash slot list).
+    // per-layer wiring (C7, CA-29): the join trigger + scatter of il, the
+    // KIND_PREFETCH anchor of il + lead (gh #40), then the packed attention
+    // node over the store tensors. The prefetch anchor needs the fused
+    // score/topk ids plane (pf_ids, leaf 03's ctor); without it the join runs
+    // the store's prefetch-less branch (ridx from mirrors, trash slot list).
     decode_nodes out;
     if (!is_enabled || !is_packed) {
         return out;
@@ -1941,6 +1947,25 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         out.trig = ggml_add(ctx, ggml_view_1d(ctx, bias, 1, 0), t.trig[KIND_JOIN]);
         ggml_format_name(out.trig, "kvq_trig%d-%d", (int) KIND_JOIN, il);
         ggml_backend_sched_set_tensor_backend(sched, out.trig, backend_main);
+
+        // gh #40 (C4): at layer il, trigger the fetch of layer il + lead once
+        // it is armed. The anchor needs the real fused score/topk ids plane
+        // (pf_ids, leaf 03's ctor): an anchor over garbage would abort the
+        // plan, so the placement is gated on the plane existing.
+        const int32_t il_t = il + params.lead;
+        const auto it_t = layer_of_il.find(il_t);
+        if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
+            layer_tensors & tt = layers[it_t->second].t;
+            const int64_t plane = (int64_t) G*ub_n;
+            if (tt.pf_ids != nullptr && tt.pf_ids->ne[1] % plane == 0) {
+                const int64_t L_t = tt.pf_ids->ne[1]/plane; // the callback's L derivation
+                if (kvq_test_pf_bounds(tt.pf_ids->ne[0], G, L_t, params.prefetch_n, params.max_batch)) {
+                    out.pf = kvq_test_build_fetch(ctx, tt.trig[KIND_PREFETCH], tt.pf_ids, &stat_pf_placed);
+                    ggml_format_name(out.pf, "kvq_trig%d-%d", (int) KIND_PREFETCH, il_t);
+                    ggml_backend_sched_set_tensor_backend(sched, out.pf, backend_main);
+                }
+            }
+        }
     }
 
     // the op tail [D, n_tail, G, 1]: the device tail buffer over the host ring

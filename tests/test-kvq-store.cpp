@@ -442,6 +442,65 @@ static void test_shutdown_order() {
             "pool dtor completes before outer scope (thread joined)");
 }
 
+// T15: gh #40 KIND_PREFETCH trigger wiring (CPU-only graph-build proof).
+// The e2e fire needs the device score/topk node (leaf 03's ctor, CUDA/HIP);
+// here: the placement rule, the readback bound, and that the emitted anchor
+// node has EXACTLY the shape the store's copy() callback scans for.
+static void test_pf_trigger_wiring() {
+    printf("T15: gh #40 KIND_PREFETCH trigger wiring (graph build, CPU-only)\n");
+
+    // placement rule: at layer il, the fetch of il + lead, armed or active only
+    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1), "lead 2: armed target of il+2 places at il");
+    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2), "active target also places");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0), "off target: no trigger (fetch_state >= 1)");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "wrong target layer: no trigger");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 6, 2, 1), "lead 1 rule: target must be il + lead");
+
+    // the readback bound assert of copy() KIND_PREFETCH
+    CHECK(llama_kvq_store::kvq_test_pf_bounds(64, 4, 1, 1024, 8), "64 ids x G4 x L1 within 1024 x 8");
+    CHECK(llama_kvq_store::kvq_test_pf_bounds(1024, 4, 8, 1024, 8), "max request sits on the bound");
+    CHECK(!llama_kvq_store::kvq_test_pf_bounds(1024, 4, 9, 1024, 8), "one position over the bound refuses");
+    CHECK(!llama_kvq_store::kvq_test_pf_bounds(2048, 4, 5, 1024, 8), "n_top over prefetch_n x max_batch refuses");
+
+    // the anchor node: same build call the graph path makes (kvq_test_build_fetch
+    // is the shared inline used by build_decode_graph, no drift)
+    {
+        const int64_t n_top = 8, G = 2, L = 1, S = 1;
+        const int64_t ne[4] = { n_top, G*L*S, 2, 1 }; // [n_top, G*L*S, 2] f32, ids plane contiguous
+        ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        CHECK(ctx.get() != nullptr, "test context");
+
+        ggml_tensor * ids  = ggml_new_tensor(ctx.get(), GGML_TYPE_F32, 4, ne);
+        ggml_tensor * trig = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1); // the host f32[1] trigger
+        ggml_set_name(ids,  "kvq_pf_ids");
+        ggml_set_name(trig, "kvq_trig0-t");
+
+        int64_t placed = 0;
+        ggml_tensor * anchor = llama_kvq_store::kvq_test_build_fetch(ctx.get(), trig, ids, &placed);
+        CHECK(placed == 1, "one placement counted per anchor");
+        CHECK(anchor && anchor->op == GGML_OP_ADD, "anchor is an add node");
+        CHECK(anchor && anchor->src[1] == trig, "trig is the add's src[1] (the callback's match)");
+
+        // the callback reads ids back through view_src, skipping the VIEW node
+        ggml_tensor * v = anchor->src[0];
+        CHECK(v && v->op == GGML_OP_VIEW, "anchor src[0] is a view");
+        CHECK(v && v->view_src == ids, "view_src is the fused score/topk node (base tensor)");
+        CHECK(v && ids->type == GGML_TYPE_F32 && ggml_is_contiguous(ids), "readback contract: contiguous f32");
+        CHECK(v && v->ne[0] == n_top*G*L*S, "view covers the whole ids plane");
+
+        // callback shape scan (mirrored): find the anchor by the copy's dst match
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 8, false);
+        ggml_build_forward_expand(gf, anchor);
+        // copy_input rewrites the trigger to its device copy; the scan matches dst
+        const ggml_tensor * found = llama_kvq_store::kvq_test_find_anchor(gf, trig);
+        CHECK(found == anchor, "the copy() anchor scan finds the emitted node");
+        const ggml_tensor * ids2 = found ? found->src[0]->view_src : nullptr;
+        CHECK(ids2 == ids && ids2->ne[0] == n_top && ids2->ne[1]/G == L,
+                "L/n_top derive as the callback derives them");
+    }
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -451,6 +510,7 @@ int main() {
     test_dedup();
     test_enable_constraints();
     test_residency_state_machine();
+    test_pf_trigger_wiring();
     test_state_flags();
     test_shutdown_order();
 

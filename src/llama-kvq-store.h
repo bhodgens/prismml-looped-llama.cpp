@@ -80,6 +80,9 @@ public:
         ggml_tensor * ridx  = nullptr; // i32 [cap_tot, G]
         ggml_tensor * stage = nullptr; // f32 [ROW/4, n_stage], rows to scatter
         ggml_tensor * slots = nullptr; // i32 [n_stage], their rows of rkv_h
+        ggml_tensor * pf_ids = nullptr; // f32 [n_top, G*L*S, 2], the fused score/topk
+                                        // result of this layer (gh #40; emitted by
+                                        // the leaf-03 score-topk ctor, null until then)
         ggml_tensor * trig[KIND_COUNT] = {};
     };
 
@@ -92,6 +95,10 @@ public:
     int64_t n_pf_fires()   const { return stat_pf; }
     int64_t n_pf_rows()    const { return stat_rows; }
     int64_t n_chunks_fit() const { return stat_fit; }
+
+    // gh #40: KIND_PREFETCH anchors placed by build_decode_graph (graph-build proof;
+    // a placement only fires the callback where the device runs the score/topk node)
+    int64_t n_pf_placed() const { return stat_pf_placed; }
 
     // the pure state arithmetic behind fetch_state, shared with the unit cells
     static int32_t kvq_test_fetch_state(int32_t n_coarse, int32_t n_pub) {
@@ -360,11 +367,52 @@ public:
     };
     struct decode_nodes {
         ggml_tensor * trig    = nullptr; // KIND_JOIN trigger add
+        ggml_tensor * pf      = nullptr; // KIND_PREFETCH anchor add for layer il + lead (gh #40)
         ggml_tensor * scatter = nullptr; // resident rows from the join upload
         ggml_tensor * attn    = nullptr; // the ggml_kvq_attn node
     };
     decode_nodes build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched, int il,
                                     const attn_inputs & in);
+
+    // gh #40: the KIND_PREFETCH trigger placement. static inline: the graph path and
+    // the CPU unit cell compile the SAME code (no drift), like kvq_test_place_rows.
+
+    // the fetch of target layer il_t is triggered at layer il_t - lead, once armed
+    static bool kvq_test_pf_place(int32_t il, int32_t il_t, int32_t lead, int32_t state) {
+        return state >= 1 && il_t == il + lead;
+    }
+
+    // the readback bound of the callback's topk assert (store.cpp, KIND_PREFETCH)
+    static bool kvq_test_pf_bounds(int64_t n_top, int64_t G, int64_t L, int64_t prefetch_n, int64_t max_batch) {
+        return n_top*G*L <= prefetch_n*G*max_batch;
+    }
+
+    // the anchor add the KIND_PREFETCH callback scans for: { op == ADD, src[1] == trig },
+    // src[0] a view whose view_src is the contiguous f32 ids plane [n_top, G*L*S]
+    static ggml_tensor * kvq_test_build_fetch(ggml_context * ctx, ggml_tensor * trig,
+            ggml_tensor * ids, int64_t * placed) {
+        GGML_ASSERT(ids->type == GGML_TYPE_F32 && ggml_is_contiguous(ids));
+        GGML_ASSERT(ids->ne[0] >= 1 && trig->type == GGML_TYPE_F32 && trig->ne[0] == 1);
+        ggml_tensor * v = ggml_view_1d(ctx, ids, ids->ne[0]*ids->ne[1], 0);
+        ggml_tensor * a = ggml_add(ctx, v, trig);
+        if (placed) {
+            (*placed)++;
+        }
+        return a;
+    }
+
+    // the KIND_PREFETCH callback's anchor scan (store.cpp copy()), mirrored here
+    // so the CPU cell proves the emitted node shape is the one it reads back
+    static const ggml_tensor * kvq_test_find_anchor(const ggml_cgraph * gf, const ggml_tensor * trig_copy) {
+        const int n = ggml_graph_n_nodes((ggml_cgraph *) gf);
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * node = ggml_graph_node((ggml_cgraph *) gf, i);
+            if (node->op == GGML_OP_ADD && node->src[1] == trig_copy) {
+                return node;
+            }
+        }
+        return nullptr;
+    }
 
     // CA-29 host tier: after move_bufs(host_buft()), rebind the layer cache
     // views to the pinned ring; false when the layout contract is broken
@@ -517,6 +565,7 @@ private:
     int64_t stat_pf   = 0; // KIND_PREFETCH fires with a real selection readback
     int64_t stat_rows = 0; // rows fetched into the resident slots by prefetch
     int64_t stat_fit  = 0; // chunks whose codes/tables were fitted + published
+    int64_t stat_pf_placed = 0; // gh #40: KIND_PREFETCH anchors built into graphs
 
     llama_kvq_params params;
 
