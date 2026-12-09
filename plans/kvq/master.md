@@ -519,6 +519,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   placement gated on it. Final ctor leaf dispatched (production SCORE_TOPK build + set pf_ids);
   remaining after that = stat_pf>0 e2e GPU cell in W2 (CPU refused by eligibility doctrine, correct)
   and gh #41 LDS tile fix for crow=128 Strix two-tier (ship crow=8192 unaffected pending smoke).
+- CA-38 (gh #40 CLOSED code-side, commit 790ba4363): production ggml_kvq_score_topk ctor landed
+  (ggml.c +decl ggml.h:661, same device gate as kvq_attn - CPU forward keeps ATTN-only assert by
+  doctrine). build_decode_graph sets layer_tensors::pf_ids -> anchor places -> n_pf_placed>0. T16
+  16 checks. Orchestrator verified: full build green, 202/202 store, kvq 5/5, race 10/10, identity
+  0-line, ASCII clean. KVQ CODE TREE COMPLETE (all leaves + residency + prefetch + ctor). Remaining
+  follow-ons: (1) W2 GPU cell proves stat_pf>0 at ship crow=8192 (first live two-tier+prefetch
+  exercise); (2) score uses layer-il q standing in for planned W_q,il*norm(h) early query (leaf 04
+  T4 design note; mechanics identical, quality refinement only); (3) gh #41 gates crow=128 Strix
+  two-tier only. Merge rehearsal CA-35 predates this tip: re-run merge-tree precondition at merge
+  time (new commits touch qwen35-looped? no - ggml.c/h, store, tests: conflict set unchanged).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
