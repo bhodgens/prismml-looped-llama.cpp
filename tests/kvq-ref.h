@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -801,6 +802,85 @@ static void kvq_matmul(const float * a, int64_t n_rows, int32_t k, const float *
         kvq_matmul_rows(a, r0, r1, k, b, m, c);
     });
 }
+
+// ---- issue #27 shaping primitives (sim-harness side, kvq-sealkv-fold) ----
+
+// normalized in-place fast Walsh-Hadamard transform, n must be a power of 2
+static void kvq_fwht(float * x, int32_t n) {
+    KVQ_GGML_ASSERT((n & (n - 1)) == 0 && n > 0);
+    const float sc = 1.0f/std::sqrt((float) n);
+    for (int32_t h = 1; h < n; h *= 2) {
+        for (int32_t i = 0; i < n; i += 2*h) {
+            for (int32_t j = i; j < i + h; j++) {
+                const float a = x[j], b = x[j + h];
+                x[j] = a + b; x[j + h] = a - b;
+            }
+        }
+    }
+    for (int32_t i = 0; i < n; i++) {
+        x[i] *= sc;
+    }
+}
+
+// randomized Hadamard transform R = H D_s (sign diagonal D_s), self-inverse up to signs:
+// fwd(x) = H (s*x), inv(y) = s*(H y). deterministic signs from (base, tag)
+struct kvq_rht {
+    int32_t                n = 0;
+    std::vector<float>     s; // +-1
+    void init(int32_t n_, uint64_t seed) {
+        n = n_;
+        s.assign(n, 1.0f);
+        std::mt19937 rng((uint32_t) seed);
+        std::uniform_int_distribution<int> ud(0, 1);
+        for (int32_t i = 0; i < n; i++) {
+            s[i] = ud(rng) ? 1.0f : -1.0f;
+        }
+    }
+    void fwd(float * x) const { for (int32_t i = 0; i < n; i++) x[i] *= s[i]; kvq_fwht(x, n); }
+    void inv(float * y) const { kvq_fwht(y, n); for (int32_t i = 0; i < n; i++) y[i] *= s[i]; }
+};
+
+// metric transform for a rotated key basis: M' = (H D) M (H D)^T = H (D M D) H,
+// applied to a row-major D x D matrix via fwht over columns then rows. H symmetric,
+// D_s M D_s flips m[i][j] by s[i]*s[j]
+static void kvq_rht_metric(const kvq_rht & r, std::vector<double> & m) {
+    const int32_t n = r.n;
+    std::vector<float> col(n), row(n);
+    for (int32_t j = 0; j < n; j++) {
+        for (int32_t i = 0; i < n; i++) col[i] = (float) m[(size_t) i*n + j] * r.s[i];
+        kvq_fwht(col.data(), n);
+        for (int32_t i = 0; i < n; i++) m[(size_t) i*n + j] = (double) col[i];
+    }
+    for (int32_t i = 0; i < n; i++) {
+        for (int32_t j = 0; j < n; j++) row[j] = (float) m[(size_t) i*n + j] * r.s[j];
+        kvq_fwht(row.data(), n);
+        for (int32_t j = 0; j < n; j++) m[(size_t) i*n + j] = (double) row[j];
+    }
+}
+
+// per-block channel means quantized as one bf16 scale + per-channel offset codes
+// (issue #27 item 2). dequant() is what the decoder adds back, so encoder and
+// decoder agree bit-for-bit on the subtracted mean
+struct kvq_bms_block {
+    ggml_bf16_t          scale = { 0 };
+    std::vector<int8_t>  code; // [n]
+    void encode(const float * mean, int32_t n, int bits) {
+        code.assign(n, 0);
+        float mx = 0.0f;
+        for (int32_t i = 0; i < n; i++) mx = std::max(mx, std::fabs(mean[i]));
+        const int    lv  = (1 << (bits - 1)) - 1;
+        const float  lvl = mx > 0.0f ? mx/(float) lv : 1.0f;
+        scale = ggml_fp32_to_bf16(lvl);
+        const float sl = ggml_bf16_to_fp32(scale);
+        for (int32_t i = 0; i < n; i++) {
+            code[i] = (int8_t) std::clamp(std::nearbyint(mean[i]/sl), (float) -lv, (float) lv);
+        }
+    }
+    void dequant(float * out, int32_t n) const {
+        const float sl = ggml_bf16_to_fp32(scale);
+        for (int32_t i = 0; i < n; i++) out[i] = sl*(float) code[i];
+    }
+};
 
 // y_out: V only, the transformed rows (x - mu) fwd
 static bool kvq_fit_impl(llama_kvq_table & t, const float * x, int64_t n_tok, int32_t n, const double * metric, float avg_bits, bool is_v,
