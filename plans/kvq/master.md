@@ -440,6 +440,19 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   tier on HIP; default stays tier 2 (llama-context.cpp:4756). mma/WMMA path remains NVIDIA-only.
   Small-fixture caveat recorded: head-128 toy weights cannot exhibit numeric divergence (near-zero
   output weights) - CA-2 rests on structural gate evidence + determinism, which is what the ruling needs.
+- CA-33 (orchestrator, measurement acceleration 2026-12-08): the hold's 128K cells were projected ~2
+  days/host due to HARNESS IO, not model compute - capture/rewrite round-tripped the WHOLE cache view
+  per FA-node observation (O(N^2) traffic at scale). Range-based root-offset IO landed e2d0ec6ae:
+  byte-identical dumps proven pre==post at 1024 AND 8192 tokens on vendorhead (shas 4520ce35/5e583d0c,
+  e5f154d8/fab5befb) + tiny-fixture capture identity, rows_rewritten unchanged, ctest 5/5; measured
+  3.02-3.07x (stable across 8x size -> expect >=3x at 128K where the quadratic term dominates). Also
+  fixed a third leak: cap_cb query-Gram copied the full q view per (h,lp) pair. ACTIONS TAKEN: old
+  slow-harness sims killed on both hosts (socrates sim128c at 9%, borg band128/sim); both hosts updated
+  to e2d0ec6ae (socrates via origin, borg via 65KB incremental bundle /tmp/kvq-fast.bundle) and 128K
+  sims RELAUNCHED on the fast harness (socrates threads 12, borg threads 10, both nice 19, STATUS128C/
+  STATUSSIM markers, waiters armed - borg floor chain untouched, q8kv dump still running at 19h40m).
+  REVISED ETA for the hold table: 128K sim ~14-16h (was ~48h) -> FULL TABLE TOMORROW ~18:00 MST.
+  Two hosts run the identical deterministic cell = first-launch cross-host byte-equality check included.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
