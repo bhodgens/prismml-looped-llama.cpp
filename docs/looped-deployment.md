@@ -47,6 +47,11 @@ Depth is selected with `LLAMA_LOOPED_PASSES=<T>` at process start. The binary lo
 process is not running the config you think. Ternary weights are hard-capped at T=3
 (`src/models/qwen35-looped.cpp`, `looped_clamp_passes` with the ternary clamp).
 
+The LoRA gain (issue #2 O3) is `LLAMA_LOOPED_LORA_GAIN=<float>` with per-family
+overrides `LLAMA_LOOPED_LORA_GAIN_CORE` / `_CODA` (default 1.0 = shipped scale
+alpha/eff_rank; read per graph build). T=1 is gain-invariant by construction - the
+gate test asserts bit-identity across a {0.5, 2.0} sweep at T=1.
+
 ### 0.3 Flash-attn: CONFIRMED policy on V100 (WS32 root cause closed)
 
 **`--flash-attn off` is REQUIRED on V100 for T>=2.** WS32 root-caused the CUDA-only T>=2
