@@ -12,6 +12,11 @@
 //      tiny fixture (output_norm=ones) pre == post up to scale - rms + rescale
 //      checks prove the flip fired. Legacy/target bits vs base binary are
 //      cmp-verified via the --dump modes (ws61-fix19 pattern).
+//   I (issue #37 round 2): the staged draft's PUBLISHED feedback row (what the
+//      driver re-feeds at draft steps >=1, common/speculative.cpp draft loop)
+//      must be the target-basis hidden row the step consumed, bit-identical to
+//      the staged input row - not the head's fc/norm feature row. STAGED=2 smoke:
+//      block graph on the pre-norm publication decodes with finite logits.
 //   E. target path untouched: prefill logits of the looped model equal the
 //      no-MTP run bit-for-bit (drafting never changes the target graph)
 // --dump modes (for the base-binary bit-equality legs, ws61-fix19 pattern):
@@ -68,12 +73,15 @@ struct draft_result {
 };
 
 // one target prefill + one draft decode on the staged hidden, returning the
-// draft logits. mtp_ctx on the looped file routes to graph_mtp(from_staged).
-static draft_result run_draft(const char * model_path, bool staged, int * out_n_vocab,
+// draft logits. mtp_ctx on the looped file routes to graph_mtp(from_staged)
+// with LLAMA_MTP_STAGED=1; mode 2 = block graph on the pre-norm publication.
+static draft_result run_draft(const char * model_path, int mode, int * out_n_vocab,
                               std::vector<float> * out_target_logits) {
     draft_result res;
-    if (staged) {
-        setenv("LLAMA_MTP_STAGED", "1", 1);
+    if (mode == 1 || mode == 2) {
+        char mbuf[4];
+        snprintf(mbuf, sizeof(mbuf), "%d", mode);
+        setenv("LLAMA_MTP_STAGED", mbuf, 1);
     } else {
         unsetenv("LLAMA_MTP_STAGED"); // default route = legacy (ws73)
     }
@@ -442,6 +450,66 @@ int main(int argc, char ** argv) {
     draft_result r5 = run_draft(mtp, false, nullptr, nullptr);
     unsetenv("LLAMA_LOOPED_PASSES");
     gate_h("T=1", r4, r5);
+
+    // I (issue #37 round 2): feedback-row basis. The draft graph publishes the
+    // row the driver re-feeds at the next draft step (pending_h in
+    // common/speculative.cpp reads llama_get_embeddings_nextn_ith(ctx_dft)).
+    // It must be the target-basis hidden the step consumed - on this fixture
+    // the staged input row (r1.h_staged), NOT the head's fc/norm feature row.
+    // Before the fix the published row was rms~=1 (feature row, rescaled by
+    // shared_head_norm); now it is bit-identical to the fed row.
+    {
+        CHECK_BOOL("I staged feedback row published", !r1.h_pub.empty(), true);
+        bool same = r1.h_pub.size() == r1.h_staged.size();
+        for (size_t i = 0; same && i < r1.h_pub.size(); i++) {
+            if (memcmp(&r1.h_pub[i], &r1.h_staged[i], sizeof(float)) != 0) {
+                same = false;
+            }
+        }
+        printf("I: rms(feedback row)=%.6f rms(staged input row)=%.6f\n",
+                row_rms(r1.h_pub), row_rms(r1.h_staged));
+        CHECK_BOOL("I staged feedback row == staged input row (target basis, not feature row)", same, true);
+        // negative control: the pre-fix publish was the head's feature row after
+        // shared_head_norm - on this fixture (all-ones norm weight) that row has
+        // rms~=1, unlike the fed pre-norm row (rms 0.056). guard silent reverts.
+        CHECK_BOOL("I feedback row is not an rms-normalized feature row (rms!=1)",
+                std::fabs(row_rms(r1.h_pub) - 1.0) > 1e-2, true);
+    }
+
+    // I2 (issue #37 round 2): STAGED=2 = block graph on the pre-norm publication.
+    // Smoke: decode rc=0, logits finite, and the fed row keeps the pre-norm basis
+    // (rms != 1, the H legacy row rescaled). The block graph itself publishes the
+    // legacy feature row unchanged (stock semantics) - only the trunk flip applies.
+    {
+        draft_result s2 = run_draft(mtp, 2, nullptr, nullptr);
+        CHECK_BOOL("I2 STAGED=2 draft decode rc==0", s2.rc_ok, true);
+        bool finite2 = !s2.logits.empty();
+        for (float x : s2.logits) {
+            if (!std::isfinite(x)) {
+                finite2 = false;
+                break;
+            }
+        }
+        CHECK_BOOL("I2 STAGED=2 logits finite", finite2, true);
+        bool scaled2 = s2.h_staged.size() == r3.h_staged.size();
+        if (scaled2) {
+            const double k2 = row_rms(s2.h_staged) / row_rms(r3.h_staged);
+            for (size_t i = 0; scaled2 && i < s2.h_staged.size(); i++) {
+                float ref = r3.h_staged[i] * (float) k2;
+                if (std::fabs(s2.h_staged[i] - ref) > 1e-3f * std::fmax(1.0f, std::fabs(s2.h_staged[i]))) {
+                    scaled2 = false;
+                }
+            }
+        }
+        CHECK_BOOL("I2 STAGED=2 fed row keeps the pre-norm basis", scaled2, true);
+        bool proof2 = false;
+        for (const auto & l : g_logs) {
+            if (l.find("block graph on pre-norm staged hidden") != std::string::npos) {
+                proof2 = true;
+            }
+        }
+        CHECK_BOOL("I2 STAGED=2 proof line emitted", proof2, true);
+    }
 
     llama_log_set(nullptr, nullptr);
 
