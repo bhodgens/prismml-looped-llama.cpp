@@ -67,9 +67,9 @@ static draft_result run_draft(const char * model_path, bool staged, int * out_n_
                               std::vector<float> * out_target_logits) {
     draft_result res;
     if (staged) {
-        unsetenv("LLAMA_MTP_STAGED");
+        setenv("LLAMA_MTP_STAGED", "1", 1);
     } else {
-        setenv("LLAMA_MTP_STAGED", "0", 1);
+        unsetenv("LLAMA_MTP_STAGED"); // default route = legacy (ws73)
     }
 
     llama_model_params mparams = llama_model_default_params();
@@ -269,7 +269,7 @@ int main(int argc, char ** argv) {
     //   - at least one draft token accepted over the run (head is live)
     // Run at T=1 (bit-equality config) and T=2 (OOD-fix config).
     auto gate_g = [&](int T) {
-        unsetenv("LLAMA_MTP_STAGED");
+        unsetenv("LLAMA_MTP_STAGED"); // default route = legacy (ws73)
         llama_model_params mparams = llama_model_default_params();
         mparams.load_mtp = true;
         llama_model * model = llama_model_load_from_file(mtp, mparams);
