@@ -333,6 +333,157 @@ static void test_reasoning_budget_end_match() {
     fprintf(stderr, "  Test 'matched end sequence' passed\n");
 }
 
+// Adaptive thinking stop tests (issue #42 v0). Synthetic vocab {0,1,2}:
+// start={1}, end={2} (close token 2), filler token 0. High-prob logits put
+// p_close at 0.5, low-prob at 0.25, against a 0.5 threshold.
+static bool apply_forcing_step(struct llama_sampler * sampler, llama_token next_token, bool high_close_prob) {
+    // ids 0,1 = logit 0; id 2 = logit ln(2) when high -> p_close = 2/(2+1+1) = 0.5, else 1/(1+1+1+... ) = 1/4
+    const float l_close = high_close_prob ? 0.6931472f : 0.0f;
+    const float l_other = high_close_prob ? 0.0f : 0.6931472f;
+
+    std::vector<llama_token_data> cur = {
+        {0, l_other, 0.0f},
+        {1, l_other, 0.0f},
+        {2, l_close, 0.0f},
+    };
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+
+    bool forcing = false;
+    size_t finite_count = 0;
+    for (size_t i = 0; i < cur.size(); i++) {
+        if (std::isfinite(cur[i].logit)) {
+            finite_count++;
+        }
+    }
+    forcing = (finite_count == 1);
+
+    llama_sampler_accept(sampler, next_token);
+    return forcing;
+}
+
+// (1) fires exactly at RUN consecutive >=threshold steps, but not before MINRUN counted tokens
+static void test_reasoning_budget_adaptive_minrun_run() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.threshold = 0.4f; // high-prob step p_close = 0.5, low-prob p_close = 0.2
+    opts.minrun    = 3;
+    opts.run       = 2;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1); // start -> COUNTING, counted=0
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+
+    // steps at counted=0,1,2 are below minrun: never evaluated
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, true)); // counted 0 -> 1
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, true)); // counted 1 -> 2
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, true)); // counted 2 -> 3
+
+    // counted=3: first evaluation, streak 1 of 2
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, true));
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+
+    // counted=4: streak 2 -> fires; budget is 1000 so only adaptive can force here
+    const bool fired = apply_forcing_step(sampler, 0, true);
+    GGML_ASSERT(fired && "apply should force the close on the run-th step");
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    fprintf(stderr, "  Test 'adaptive fires at run after minrun' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (2) a dip below threshold resets the consecutive counter
+static void test_reasoning_budget_adaptive_reset_on_dip() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.threshold = 0.4f; // high-prob step p_close = 0.5, low-prob step p_close = 0.2
+    opts.minrun    = 0;
+    opts.run       = 3;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+
+    apply_forcing_step(sampler, 0, true);  // streak 1
+    apply_forcing_step(sampler, 0, true);  // streak 2
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    apply_forcing_step(sampler, 0, false); // dip -> streak 0
+    apply_forcing_step(sampler, 0, true);  // streak 1
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING); // must not have fired
+    apply_forcing_step(sampler, 0, true);  // streak 2
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    const bool fired = apply_forcing_step(sampler, 0, true); // streak 3 -> fire
+    GGML_ASSERT(fired && "apply should force the close after the streak rebuilds");
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    fprintf(stderr, "  Test 'adaptive resets on dip' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (3) threshold=0 must not change behavior: constant high evidence never triggers an early close
+static void test_reasoning_budget_adaptive_off_regression() {
+    common_reasoning_budget_adaptive_opts opts; // threshold = 0 (default)
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 10, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+    for (int i = 0; i < 8; i++) {
+        GGML_ASSERT(!apply_forcing_step(sampler, 0, true));
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    }
+
+    fprintf(stderr, "  Test 'adaptive off = fixed-budget behavior' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (4) ceiling: when evidence never fires, the budget still forces the close at N
+static void test_reasoning_budget_adaptive_ceiling() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.threshold = 0.4f;
+    opts.minrun    = 0;
+    opts.run       = 3;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 4, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, false));
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, false));
+    GGML_ASSERT(!apply_forcing_step(sampler, 0, false));
+    apply_forcing_step(sampler, 0, false); // 4th counted token exhausts the budget -> FORCING in accept()
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+    // forcing applies: exactly one finite logit (the forced end token)
+    GGML_ASSERT(apply_forcing_step(sampler, 2, false));
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    fprintf(stderr, "  Test 'adaptive ceiling at budget' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (5) unresolvable close token (empty end seqs): adaptive is disabled, no crash, no early fire
+static void test_reasoning_budget_adaptive_no_close_token() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.threshold = 0.4f;
+    opts.minrun    = 0;
+    opts.run       = 1;
+
+    const std::vector<llama_tokens> empty_end; // no end sequences -> nothing to monitor
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, empty_end, {}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+    for (int i = 0; i < 8; i++) {
+        GGML_ASSERT(!apply_forcing_step(sampler, 0, true));
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    }
+
+    fprintf(stderr, "  Test 'adaptive disabled without close token' passed\n");
+    llama_sampler_free(sampler);
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -495,7 +646,13 @@ int main(void) {
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
 
-    printf("OK (12 tests passed)\n");
+    test_reasoning_budget_adaptive_minrun_run();
+    test_reasoning_budget_adaptive_reset_on_dip();
+    test_reasoning_budget_adaptive_off_regression();
+    test_reasoning_budget_adaptive_ceiling();
+    test_reasoning_budget_adaptive_no_close_token();
+
+    printf("OK (17 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

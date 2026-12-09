@@ -3798,6 +3798,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--reasoning-budget-adaptive"}, "THRESH",
+        "adaptive thinking stop: force the end tag when its softmax probability is >= THRESH for\n"
+        "--reasoning-budget-adaptive-run consecutive steps after --reasoning-budget-adaptive-minrun tokens\n"
+        "inside the thinking block; --reasoning-budget still acts as the ceiling. 0 = off (default: 0)",
+        [](common_params & params, const std::string & value) {
+            float f = std::stof(value);
+            if (f < 0.0f || f > 1.0f) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_adaptive = f;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--reasoning-budget-adaptive-minrun"}, "N",
+        string_format("minimum thinking tokens counted before the adaptive stop may fire (default: %d)", params.sampling.reasoning_budget_adaptive_minrun),
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_adaptive_minrun = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_MINRUN"));
+    add_opt(common_arg(
+        {"--reasoning-budget-adaptive-run"}, "N",
+        string_format("consecutive steps at or above the adaptive threshold needed to force the close (default: %d)", params.sampling.reasoning_budget_adaptive_run),
+        [](common_params & params, int value) {
+            if (value < 1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_adaptive_run = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_RUN"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {

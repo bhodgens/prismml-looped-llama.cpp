@@ -499,13 +499,19 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
-        rbudget = common_reasoning_budget_init(
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_budget_adaptive > 0.0f)) {
+        common_reasoning_budget_adaptive_opts adaptive;
+        adaptive.threshold = params.reasoning_budget_adaptive;
+        adaptive.minrun    = params.reasoning_budget_adaptive_minrun;
+        adaptive.run       = params.reasoning_budget_adaptive_run;
+
+        rbudget = common_reasoning_budget_init_adaptive(
             vocab,
             {params.reasoning_budget_start},
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
+            adaptive);
 
         for (const auto & token : prefill_tokens) {
             llama_sampler_accept(rbudget, token);
