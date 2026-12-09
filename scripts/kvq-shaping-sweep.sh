@@ -28,9 +28,11 @@ BASE="--chunk $CHUNK --bits-k 2 --bits-v 1 --threads $TH --random-tokens $CTX --
 # B: +BMS. C: +BMS + sink-exact(128) + window(256). D: C + RHT.
 CELLS=(
     "A_base_k2v1|--sinks 4 --v-writeback 0"
+    "A1_base_v1|--sinks 4"
     "B_bms|--sinks 4 --bms 16"
     "C_bms_sink_window|--sinks 128 --sink-exact --bms 16 --window 256"
     "D_bms_sink_window_rht|--sinks 128 --sink-exact --bms 16 --window 256 --rht"
+    "E_full_legacy|--sinks 128 --sink-exact --bms 16 --bms-v 0 --window 256 --rht --v-writeback 0"
 )
 
 SUM="$OUT/shaping-sweep.summary.txt"

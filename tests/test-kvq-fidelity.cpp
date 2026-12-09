@@ -408,6 +408,7 @@ struct sim_cfg {
     int sink_exact= 0;   // keep --sinks head rows of each chunk exact f16 (skip coding)
     int window    = 0;   // exact f16 tail rows per chunk (SealKV sliding window)
     int v_wb      = 1;   // write reconstructed V rows back (0 = legacy C5b cell, V stayed exact)
+    int bms_v     = 1;   // apply BMS to V too (0 = K-only; V1 gain split already covers V means)
 };
 
 // roundtrip + storage accounting sums for the effective-bits table (#26 item 2)
@@ -812,21 +813,24 @@ static void fit_offline(int chunk_rows) {
                             kx[(size_t) p*D + i] -= mean[i];
                         }
                     }
-                    std::fill(mean.begin(), mean.end(), 0.0f);
-                    for (int p = b0; p < b0 + B; p++) {
-                        for (int i = 0; i < D; i++) mean[i] += vx[(size_t) p*D + i]/B;
-                    }
-                    vb[b].encode(mean.data(), D, g_cfg.bms_bits);
-                    vb[b].dequant(mean.data(), D);
-                    for (int p = b0; p < b0 + B; p++) {
-                        for (int i = 0; i < D; i++) {
-                            vm[(size_t) p*D + i] = mean[i];
-                            vx[(size_t) p*D + i] -= mean[i];
+                    if (g_cfg.bms_v) {
+                        std::fill(mean.begin(), mean.end(), 0.0f);
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) mean[i] += vx[(size_t) p*D + i]/B;
+                        }
+                        vb[b].encode(mean.data(), D, g_cfg.bms_bits);
+                        vb[b].dequant(mean.data(), D);
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) {
+                                vm[(size_t) p*D + i] = mean[i];
+                                vx[(size_t) p*D + i] -= mean[i];
+                            }
                         }
                     }
                 }
                 if (B > 0) {
-                    g_bits.bms_bits += 2LL*n_blk*(16 + (long long) D*g_cfg.bms_bits); // K and V, bf16 scale + offset codes
+                    const int sides = g_cfg.bms_v ? 2 : 1;
+                    g_bits.bms_bits += (long long) sides*n_blk*(16 + (long long) D*g_cfg.bms_bits); // bf16 scale + offset codes per side
                 }
 
                 // K: query-Gram metric M_K = sum q q^T accumulated in pass 1
@@ -1083,8 +1087,8 @@ static int run_replay() {
                 g_stats.chunks_fitted, g_stats.rt_mag);
         return 2;
     }
-    printf("config: bms=%d/%db rht=%d sinks=%d exact=%d window=%d\n",
-            g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.rht, g_cfg.sinks,
+    printf("config: bms=%d/%db bms-v=%d rht=%d sinks=%d exact=%d window=%d\n",
+            g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.sinks,
             g_cfg.sink_exact, g_cfg.window);
     printf("replay: %d chunks fitted, roundtrip K %.4f V %.4f (frob rel, combined denom)\n",
             g_stats.chunks_fitted,
@@ -1181,9 +1185,9 @@ static int run_sim(dump_params dp) {
             return 2;
         }
         g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db rht %d v-wb %d\n",
+        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d\n",
                 g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
-                g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.rht, g_cfg.v_wb);
+                g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb);
         fit_offline(g_cfg.chunk);
         g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
         g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1258,9 +1262,9 @@ static int run_sim(dump_params dp) {
         save_capture(dp.savecap.c_str()); // pre-fit rows + qgram, for --replay
     }
     g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db rht %d v-wb %d\n",
+    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d\n",
             g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
-            g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.rht, g_cfg.v_wb);
+            g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb);
     fit_offline(g_cfg.chunk);
     g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
     g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1430,6 +1434,8 @@ int main(int argc, char ** argv) {
             g_cfg.window = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--v-writeback") && i + 1 < argc) {
             g_cfg.v_wb = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bms-v") && i + 1 < argc) {
+            g_cfg.bms_v = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--savecap") && i + 1 < argc) {
             dp.savecap = argv[++i];
         } else if (!strcmp(argv[i], "--loadcap") && i + 1 < argc) {
