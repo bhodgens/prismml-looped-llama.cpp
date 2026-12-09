@@ -568,8 +568,9 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(c
         // issue #21: staged-hidden draft (head consumes the looped final hidden
         // staged over embd_state, no nextn block re-run). ws73 measured draft
         // acceptance collapse on the ship model (tau 2.3 -> 1.18, tg -50%):
-        // wrong hidden basis for the calibrated head. Default = legacy route;
-        // LLAMA_MTP_STAGED=1 opts in pending the norm-basis fix.
+        // the published hidden was post output_norm, the head wants pre
+        // (issue #37, fixed: STAGED=1 now publishes the pre-norm row). Default
+        // stays legacy until the ws78 ship-model A/B clears the tau bar.
         // read per build, not static: the gate tests A/B both routes in-process
         const char * se = getenv("LLAMA_MTP_STAGED");
         const bool staged_on = se && atoi(se) != 0;
@@ -824,9 +825,17 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         ggml_build_forward_expand(gf, cap);
     }
 
+    // issue #37: the looped nextn head is calibrated on the pre-final-norm hidden
+    // (reference plugin.zig mtp_pre_norm=true), while the default published row
+    // stays post-norm for stock-compat consumers (upstream #24025 convention).
+    // Flip the published basis only when the staged draft route is selected (same
+    // env build_arch_graph uses), so the legacy route keeps today's bits.
+    const char * pub_env = getenv("LLAMA_MTP_STAGED");
+    const bool staged_pub = pub_env && atoi(pub_env) != 0;
+    ggml_tensor * h_pre = cur;
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
+    res->t_h_nextn = staged_pub ? h_pre : cur;
 
     // the in-loop narrow_last crop was deferred to here (loop slots must keep
     // full token width through the core). narrows on both stock paths:

@@ -994,11 +994,13 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
 // issue #21: staged-hidden MTP draft for the looped graph. The stock single-step
 // graph re-runs its nextn decoder block in the draft ctx on a hidden the looped
-// calibration never saw; the looped head consumes the staged looped final hidden
-// (res->t_h_nextn of the looped graph, carried in ubatch.embd_state) directly:
-// enorm/hnorm -> concat -> eh_proj -> shared head norm -> LM head, no decoder
-// block, no KV in the draft ctx. Drafts stay lossless: the target still verifies
-// every draft token.
+// calibration never saw; the looped head consumes the staged looped pre-final-norm
+// hidden (res->t_h_nextn of the looped graph, carried in ubatch.embd_state)
+// directly: enorm/hnorm -> concat -> eh_proj -> shared head norm -> LM head, no
+// decoder block, no KV in the draft ctx. Drafts stay lossless: the target still
+// verifies every draft token. Issue #37: the staged input must be the PRE-norm
+// hidden (vendor mtp_pre_norm=true) - the looped graph publishes it pre-norm when
+// LLAMA_MTP_STAGED is on.
 void llama_model_qwen35::graph_mtp::build_staged(const llama_model & model) {
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
