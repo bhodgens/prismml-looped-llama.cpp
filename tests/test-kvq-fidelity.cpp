@@ -412,27 +412,39 @@ static std::vector<double> & qgram_acc(int slot, int chunk, int head) {
     return g_qgram.at(idx);
 }
 
-// full-view snapshot then row extraction with ggml strides (works for permuted and
-// transposed views alike); row (pos, g) starts at raw + pos*nb[1] + g*nb[2]
+// range-based row IO: the view's nb are root storage strides, so address the
+// needed span [p0, p1) of head g directly via root byte offsets. tensor_get/set
+// on a view are linear over the root bytes, which is what the old full-view
+// snapshot + stride walk read; same bytes, fewer of them. get_2d/set_2d fall
+// back to per-row copies on backends without a 2d hook (CUDA included).
 static void capture_rows_range(ggml_tensor * src, int p0, int p1, int g, int D,
         std::vector<ggml_fp16_t> & dst) {
-    std::vector<char> raw(ggml_nbytes(src));
-    ggml_backend_tensor_get(src, raw.data(), 0, ggml_nbytes(src));
-    for (int64_t p = p0; p < p1; p++) {
-        const char * rp = raw.data() + p*src->nb[1] + g*src->nb[2];
-        std::memcpy(dst.data() + (size_t) p*D, rp, (size_t) D*sizeof(ggml_fp16_t));
+    const size_t row_bytes = (size_t) D*sizeof(ggml_fp16_t);
+    const size_t off = (size_t) p0*src->nb[1] + (size_t) g*src->nb[2];
+    if (p1 <= p0) {
+        return;
+    }
+    if (src->nb[1] == (int64_t) row_bytes) {
+        ggml_backend_tensor_get(src, dst.data() + (size_t) p0*D, off, (size_t)(p1 - p0)*row_bytes);
+    } else {
+        ggml_backend_tensor_get_2d(src, dst.data() + (size_t) p0*D, off, row_bytes,
+                (size_t)(p1 - p0), (size_t) src->nb[1], row_bytes);
     }
 }
 
 static void write_rows_range(ggml_tensor * dst, const std::vector<ggml_fp16_t> & src_rows,
         int p0, int p1, int g, int D) {
-    std::vector<char> raw(ggml_nbytes(dst));
-    ggml_backend_tensor_get(dst, raw.data(), 0, ggml_nbytes(dst));
-    for (int64_t p = p0; p < p1; p++) {
-        char * rp = raw.data() + p*dst->nb[1] + g*dst->nb[2];
-        std::memcpy(rp, src_rows.data() + (size_t) p*D, (size_t) D*sizeof(ggml_fp16_t));
+    const size_t row_bytes = (size_t) D*sizeof(ggml_fp16_t);
+    const size_t off = (size_t) p0*dst->nb[1] + (size_t) g*dst->nb[2];
+    if (p1 <= p0) {
+        return;
     }
-    ggml_backend_tensor_set(dst, raw.data(), 0, ggml_nbytes(dst));
+    if (dst->nb[1] == (int64_t) row_bytes) {
+        ggml_backend_tensor_set(dst, src_rows.data() + (size_t) p0*D, off, (size_t)(p1 - p0)*row_bytes);
+    } else {
+        ggml_backend_tensor_set_2d(dst, src_rows.data() + (size_t) p0*D, off, row_bytes,
+                (size_t)(p1 - p0), (size_t) dst->nb[1], row_bytes);
+    }
 }
 
 // capture pass callback: post-eval observation of each FA node. ask=false fires
@@ -503,9 +515,9 @@ static bool cap_cb(ggml_tensor * t, bool ask, void *) {
             const int64_t g = h / (q->ne[2] / G);
             for (int64_t lp = 0; lp < L; lp++) {
                 std::vector<float> qrow(D);
-                std::vector<char> qraw(ggml_nbytes(q));
-                ggml_backend_tensor_get(q, qraw.data(), 0, ggml_nbytes(q));
-                std::memcpy(qrow.data(), qraw.data() + lp*q->nb[1] + h*q->nb[2], (size_t) D*sizeof(float));
+                // row (lp, h) at lp*nb[1] + h*nb[2] from the view base, as before
+                ggml_backend_tensor_get(q, qrow.data(),
+                        (size_t) lp*q->nb[1] + (size_t) h*q->nb[2], (size_t) D*sizeof(float));
                 // owning chunk by real row position; p0 drifts on looped graphs
                 // because each loop pass appends rows again
                 int c = (int)((row0 + lp) / chunk_rows);
