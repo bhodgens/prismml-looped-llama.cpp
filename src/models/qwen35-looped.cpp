@@ -8,6 +8,7 @@
 #include "llama-kv-cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -657,6 +658,36 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // T=1 == stock identity holds with loras live.
     const bool lora_disabled_env = m.loop_lora_disabled_env;
     const bool lora_live = !lora_disabled_env && passes > 1;
+
+    // issue #2 O3: per-family LoRA gain. Read per build (LLAMA_MTP_STAGED
+    // pattern) so gate tests A/B arms in-process. Global LLAMA_LOOPED_LORA_GAIN,
+    // per-family LLAMA_LOOPED_LORA_GAIN_CORE/_CODA override it. 1.0 (unset or
+    // unparseable) keeps the graph bit-identical to pre-O3; T=1 attaches no ctx
+    // at all (lora_live requires passes > 1), so gain is T=1-invariant by
+    // construction. Negative/zero rejected (0 duplicates the kill-switch).
+    auto looped_lora_gain_env = [](const char * name) -> float {
+        const char * e = getenv(name);
+        if (e == nullptr) {
+            return -1.0f; // absent sentinel
+        }
+        char * end = nullptr;
+        const float v = strtof(e, &end);
+        if (end == e || !std::isfinite(v) || v <= 0.0f) {
+            LLAMA_LOG_WARN("%s: %s='%s' rejected, using 1.0\n", __func__, name, e);
+            return 1.0f;
+        }
+        return v;
+    };
+    const float gain_global = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN");
+    float gain_core = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CORE");
+    float gain_coda = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CODA");
+    if (gain_core < 0.0f) {
+        gain_core = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+    if (gain_coda < 0.0f) {
+        gain_coda = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+
     loop_lora_ctx core_ctx;
     loop_lora_ctx coda_ctx;
     if (lora_live) {
@@ -664,6 +695,8 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         core_ctx.counter = &m.core_lora_applied;
         core_ctx.gated_counter = &m.core_lora_deltas;
         coda_ctx.counter = &m.coda_lora_applied;
+        core_ctx.gain = gain_core;
+        coda_ctx.gain = gain_coda;
     }
 
     // thinking flag: off -> omega_eff 0 -> LoopCD short-circuits (spec section 4)

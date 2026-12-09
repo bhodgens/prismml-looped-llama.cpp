@@ -2072,8 +2072,11 @@ ggml_tensor * llm_graph_context::loop_lora_apply(const char * proj, ggml_tensor 
     }
 
     ggml_tensor * delta = ggml_mul_mat(ctx0, l.b, h);
-    if (l.scale != 1.0f) {
-        delta = ggml_scale(ctx0, delta, l.scale);
+    // issue #2 O3: gain multiplies the load-time scale at build. gain == 1.0
+    // keeps the exact pre-O3 node (ggml_scale at l.scale only)
+    const float eff_scale = l.scale * loop_lora->gain;
+    if (eff_scale != 1.0f) {
+        delta = ggml_scale(ctx0, delta, eff_scale);
     }
     cb(delta, "loop_lora_delta", il);
 

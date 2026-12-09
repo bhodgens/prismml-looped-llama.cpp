@@ -12,6 +12,9 @@
 //      are actually selected per pass)
 //   E. the load-time proof line 'loop lora: core=24 coda=12 ...' is emitted
 //      (tiny geometry: 4 core slots x 6 families + 2 coda slots x 6)
+//   G. issue #2 O3 gain knob: T=1 is gain-invariant (bit-identical sweep),
+//      gain=1.0/unset are identical, T>=2 outputs move with gain, and a
+//      garbage value falls back to 1.0
 // The in-graph coverage kill-circuit (every loaded family must be applied)
 // is a GGML_ASSERT in the shared builders: a violation aborts these runs.
 
@@ -53,6 +56,14 @@ static bool logits_equal(const float * a, const float * b, int n) {
 
 static bool logits_differ(const float * a, const float * b, int n) {
     return !logits_equal(a, b, n);
+}
+
+static double logits_l1(const float * a, const float * b, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; i++) {
+        s += std::fabs((double) a[i] - (double) b[i]);
+    }
+    return s;
 }
 
 static std::vector<std::string> g_logs;
@@ -135,6 +146,19 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     llama_free(ctx);
     llama_model_free(model);
     return out;
+}
+
+// issue #2 O3: gain arms. run_case reads env per graph build, so set/unset
+// around the call (same shape as the LLAMA_LOOPED_PASSES knob).
+static run_result run_gain(const char * model_path, int T, const char * gain, int n_gen) {
+    if (gain) {
+        setenv("LLAMA_LOOPED_LORA_GAIN", gain, 1);
+    } else {
+        unsetenv("LLAMA_LOOPED_LORA_GAIN");
+    }
+    run_result r = run_case(model_path, T, false, n_gen);
+    unsetenv("LLAMA_LOOPED_LORA_GAIN");
+    return r;
 }
 
 int main(int argc, char ** argv) {
@@ -233,6 +257,53 @@ int main(int argc, char ** argv) {
     // is a lora effect; on zero adapters T=2 == T=3 stays identity-ish)
     CHECK_BOOL("D nonzero T=3 != zero T=3 (lora live at T=3 too)",
             logits_differ(nz_t3.logits.data(), zero_t3.logits.data(), (int) nz_t3.logits.size()), true);
+
+    // G (issue #2 O3): LoRA gain knob.
+    // G1: T=1 is gain-invariant by construction (core p>=1 gated, coda T>1):
+    //     sweep arms must be bit-identical to the unset-gain T=1 run.
+    run_result nz_t1_g05 = run_gain(nz, 1, "0.5", 8);
+    run_result nz_t1_g20 = run_gain(nz, 1, "2.0", 8);
+    const int nvp = (int) nz_t1.logits.size();
+    CHECK_BOOL("G1 T=1 gain=0.5 == T=1 gain-unset bits",
+            logits_equal(nz_t1_g05.logits.data(), nz_t1.logits.data(), nvp), true);
+    CHECK_BOOL("G1 T=1 gain=2.0 == T=1 gain-unset bits",
+            logits_equal(nz_t1_g20.logits.data(), nz_t1.logits.data(), nvp), true);
+    CHECK_BOOL("G1 T=1 gain arms greedy tokens == unset",
+            nz_t1_g05.gen == nz_t1.gen && nz_t1_g20.gen == nz_t1.gen, true);
+
+    // G2: unset == explicit 1.0 (default is a no-op multiplier)
+    run_result nz_t2_g10 = run_gain(nz, 2, "1.0", 8);
+    CHECK_BOOL("G2 T=2 gain=1.0 == gain-unset bits",
+            logits_equal(nz_t2_g10.logits.data(), nz_t2.logits.data(), nvp), true);
+
+    // G3: T>=2 output changes with gain (nonzero-LoRA fixture)
+    run_result nz_t2_g05 = run_gain(nz, 2, "0.5", 8);
+    run_result nz_t2_g20 = run_gain(nz, 2, "2.0", 8);
+    run_result nz_t3_g20 = run_gain(nz, 3, "2.0", 8);
+    CHECK_BOOL("G3 T=2 gain=0.5 != gain-unset bits",
+            logits_differ(nz_t2_g05.logits.data(), nz_t2.logits.data(), nvp), true);
+    CHECK_BOOL("G3 T=2 gain=2.0 != gain-unset bits",
+            logits_differ(nz_t2_g20.logits.data(), nz_t2.logits.data(), nvp), true);
+    CHECK_BOOL("G3 T=3 gain=2.0 != gain-unset bits",
+            logits_differ(nz_t3_g20.logits.data(), nz_t3.logits.data(), nvp), true);
+
+    // G4: direction/magnitude sanity - delta scales ~linearly with gain, so
+    // distance(|1-0.5| = |2.0-1.0| = 0.5) is near-equal and both clearly
+    // exceed the near-identity arm |1-1.05|.
+    run_result nz_t2_g105 = run_gain(nz, 2, "1.05", 8);
+    const double d05  = logits_l1(nz_t2_g05.logits.data(),  nz_t2.logits.data(), nvp);
+    const double d20  = logits_l1(nz_t2_g20.logits.data(),  nz_t2.logits.data(), nvp);
+    const double d105 = logits_l1(nz_t2_g105.logits.data(), nz_t2.logits.data(), nvp);
+    printf("G4 L1 vs gain=1: 0.5->%.6f 2.0->%.6f 1.05->%.6f\n", d05, d20, d105);
+    CHECK_BOOL("G4 gain=2.0 further from 1.0 than gain=1.05", d20 > d105, true);
+    CHECK_BOOL("G4 gain=0.5 further from 1.0 than gain=1.05", d05 > d105, true);
+    // 0.5 and 2.0 are equal-distance multiplier arms; linear regime -> same order
+    CHECK_BOOL("G4 gain=0.5 and 2.0 same order of divergence", d05 * 0.2 < d20 && d20 * 0.2 < d05, true);
+
+    // G5: a bad gain value falls back to 1.0 (warn + ignore), never breaks the run
+    run_result nz_t2_bad = run_gain(nz, 2, "not-a-number", 8);
+    CHECK_BOOL("G5 T=2 gain=garbage == gain-unset bits",
+            logits_equal(nz_t2_bad.logits.data(), nz_t2.logits.data(), nvp), true);
 
     // issue #23: the three overlay weight-norm sites (ws norm_s/norm_a, mixer
     // norm) normalize at 1e-5 like the reference (plugin.zig:668-669,699); the
