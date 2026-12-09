@@ -453,6 +453,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   STATUSSIM markers, waiters armed - borg floor chain untouched, q8kv dump still running at 19h40m).
   REVISED ETA for the hold table: 128K sim ~14-16h (was ~48h) -> FULL TABLE TOMORROW ~18:00 MST.
   Two hosts run the identical deterministic cell = first-launch cross-host byte-equality check included.
+- CA-34 (orchestrator, hold-lane batch 2026-12-08/09):
+  (1) DECK slide 6 refreshed (file sha 9aab0f... -> new; verified): store-enable committed line,
+      CA-2 posmask-OFF ship mode, real 32K band numbers + HOLD status. Render-verified by the lane.
+  (2) R9700 prefill cells: BLOCKED - hip:0 now held by a vllm tenant (33.0/34.2 GB, PID 518664,
+      verbatim in lane report). Deck pending-line stays honest; cells re-queue for a free window.
+  (3) docs/looped-deployment.md section 7 refreshed + committed (00a096c4b) - my own ASCII scan +
+      number cross-checks passed before commit.
+  (4) ctest registration of test-looped-config (LABEL looped, CI-safe pure-math, lane-verified
+      looped 1/1 + kvq 5/5 intact) STAGED at tests/CMakeLists.txt, commit HELD: the store lane's
+      mid-edit src/llama-kvq-store.h (stat_pf/stat_rows/stat_fit undeclared) breaks libllama builds
+      until it lands; verification must run against its final tree.
+  (5) c5b-ruling-pack.md written to /Users/caimlas/kvq-audit/: paste-ready texts for AMEND-0.98 /
+      ENFORCE-99-STOP / ENFORCE-99-scaffold-only / per-depth INTERMEDIATE + decision matrix + drop-in
+      placeholder map ([128K-*] tokens) - ruling executes same-minute tomorrow.
+  (6) Store lane observed healthy but long-running (3h+, borg-side verification phase); its header
+      currently has a broken intermediate state - do not build libllama until it reports.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
