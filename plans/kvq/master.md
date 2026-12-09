@@ -495,6 +495,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   REAL MERGE = ~10-15 min, command sequence verbatim in the report. Ancestry: merge-base efdcad36ca,
   looped-qwen35 ahead 23, plan/kvq ahead 72. Closeout commands staged (worktree remove + branch -d +
   remote delete). Rehearsal clone /tmp/kvq-merge-rehearsal disposable (rm user-gated).
+- CA-36 (residency lane CLOSED + orchestrator verify, commit 01584df22): T=1 residency publish LANDED.
+  publish_chunks below-boundary chunks -> coarse pages (mirror + production-codec fit + C2 pack + one
+  upload/layer-page); build_decode_graph emits n_coarse>0 + tail-offset op_params -> two-tier reads
+  live; fetch_state 0/1/2 hook + counters; LLAMA_KVQ_TEST_GEOM knob; gcc <cmath> fixes. Verified
+  independently: build green, test-kvq-store 167/167, race 12/12, ctest kvq 5/5, dense-decline path
+  intact (RC=0 control run), board protocol honored (IN/OUT lines seen). INERT: KIND_PREFETCH (no
+  build_fetch(il-lead) trigger in graph -> gh #40, ~40-line follow-on; re-opens T=2/T=3 analysis).
+  NEW DEFECT: gh #41 - kvq_precise_simt LDS 65672B > 64KiB gfx1151 at crow=128/D=256 = first-ever
+  exercise of n_coarse>0 (06 SIMT port tile-size bug, NOT store). CONSEQUENCE FOR SHIP CELLS: W2/
+  leaf-07 two-tier cells on R9700 run the SIMT coarse+precise path too - first cell must smoke at
+  ship crow=8192 and watch group_seg sizing; if the tile defect also binds at real geometry, #41 fix
+  gates tier-2 e2e on all AMD, deck/docs must say so. crow=128 two-tier determinism transfers to
+  R9700 window. Fixture note: tiny-looped D=8 rejected by q8 block rule; residency e2e used stock
+  Ternary-Bonsai T=1 + TEST_GEOM on borg hip:1 Strix.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
