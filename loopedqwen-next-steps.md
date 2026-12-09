@@ -55,10 +55,23 @@ supersede it:
    resolve it statistically - 72/75 = 96% pass is saturated." All deltas are still within
    n=75 jitter (sign-test p = 0.219-0.688; no cell significant). ws58's seed-jitter +1-2 at
    n=20 and ws57's "depth COSTS quality" read are both superseded by the n=75 tables.
-   DECISIVE NEXT: medium-40 ladder (ws63, RUNNING) on the unsaturated medium tier decides
-   significance. Ship default is LoRAs-live (kill-switch env LLAMA_LOOPED_DISABLE_LORA=1;
+   DECISIVE NEXT (LANDED 2026-12-09): medium-40 ladder ws63 FINAL - depth FLAT by the
+   pre-registered rule (X1 T=1 28 / X3 T=2 30 / X2 T=3 29 / X4 T=3-LoRAoff 24 of 40; net
+   depth +1/+2), but LoRA-live at T=3 beats LoRA-off T=3 by +5 (24->29, p=0.063) and T=3's
+   wins over T=1 were all 8192-cap truncation conversions (0 new capability). Headline: the
+   adapter is the win, extra passes are marginal. Oracle-router bound: 32/40 (issue #35).
+   Ship default is LoRAs-live (kill-switch env LLAMA_LOOPED_DISABLE_LORA=1;
    proof line at -v: "loop lora: core=96 coda=72 gated=yes disabled_env=0").
    Reports: /Users/caimlas/loopedqwen-ws59-n75.md, /Users/caimlas/loopedqwen-ws62-reladder.md.
+9. SPEED/ROUTE STATE (2026-12-09): R9700 measured at HEAD (ws71/ws78): pp ladder
+   1233/1191/875/701 (stock->T=3); MTP-on tg 80.2/64.2/57.0 = 1.43-2.45x (T=3+MTP ~= vanilla
+   speed - first card where deep looping is speed-free). PT-planar 126/92/75 rows retired.
+   MTP route: LEGACY is the ship default (cb8e20715) - staged (#21/#37) fails the tau bar on
+   the ship model (1.36 vs 3.19; p_pos>=1 degenerate; basis fix 6a3627510 partial, issue #37
+   open for the self-feedback leg). draft_n: 2 on V100, 3 on AMD (tails are card-specific).
+   Draft-skip: neutral, not a lever (ws56 + ws78). Thinking/budget ladders ws72/ws75 running
+   on socrates GPU0; staged-MTP triage full data: /Users/caimlas/loopedqwen-ws73-stagedtriage.md.
+   Reports: loopedqwen-ws71-r9700.md, loopedqwen-ws78-amdmtp.md.
 Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
 and the defect-history sections remain accurate.
 
