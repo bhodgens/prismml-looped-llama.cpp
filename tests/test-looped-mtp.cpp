@@ -7,6 +7,11 @@
 //   B. activation proof line 'mtp draft: staged looped hidden' emitted once
 //   C. deterministic: the same draft decode twice gives bit-identical logits
 //   D. the draft publishes h_nextn rows (per-step feedback stays live)
+//   H (issue #37): staged route feeds the head the PRE-final-norm target hidden
+//      (vendor mtp_pre_norm=true); legacy default keeps the post-norm row; on the
+//      tiny fixture (output_norm=ones) pre == post up to scale - rms + rescale
+//      checks prove the flip fired. Legacy/target bits vs base binary are
+//      cmp-verified via the --dump modes (ws61-fix19 pattern).
 //   E. target path untouched: prefill logits of the looped model equal the
 //      no-MTP run bit-for-bit (drafting never changes the target graph)
 // --dump modes (for the base-binary bit-equality legs, ws61-fix19 pattern):
@@ -58,6 +63,7 @@ static void log_capture(enum ggml_log_level level, const char * text, void * use
 struct draft_result {
     std::vector<float> logits;   // draft-step logits
     std::vector<float> h_pub;    // published h_nextn row of the draft step
+    std::vector<float> h_staged; // target h_nextn row staged into the draft input
     bool rc_ok = false;
 };
 
@@ -145,6 +151,7 @@ static draft_result run_draft(const char * model_path, bool staged, int * out_n_
         return res;
     }
     std::vector<float> h_row(h_tgt, h_tgt + n_embd);
+    res.h_staged = h_row;
 
     llama_batch_ext * db = llama_batch_ext_init(ctx_dft);
     llama_pos pos = n_prompt;
@@ -387,6 +394,54 @@ int main(int argc, char ** argv) {
     gate_g(2);
     // T=1 (bit-equality config: looped-final == stock-final by construction)
     gate_g(1);
+
+    // H (issue #37): norm-basis gate. The staged draft must read the target
+    // hidden BEFORE output_norm (vendor mtp_pre_norm=true); the legacy default
+    // stays post-norm (upstream #24025 convention, bit-unchanged). The tiny
+    // fixture's output_norm is all-ones, so pre- and post-norm rows are the same
+    // vector up to scale: rms(post)==1 exactly, rms(pre)!=1, and every component
+    // ratio pre/post is constant. Draft logits from the two routes still differ
+    // at T=1 (they run different graphs - staged skips the nextn decoder block),
+    // so the basis flip is proven on the staged row, not on logit equality.
+    auto row_rms = [](const std::vector<float> & v) {
+        double s = 0.0;
+        for (float x : v) {
+            s += (double) x * x;
+        }
+        return std::sqrt(s / (double) v.size());
+    };
+    auto gate_h = [&](const char * tag, const draft_result & st, const draft_result & lg) {
+        CHECK_BOOL("H staged row published", !st.h_staged.empty(), true);
+        CHECK_BOOL("H legacy row published", !lg.h_staged.empty(), true);
+        if (st.h_staged.empty() || lg.h_staged.empty() || st.h_staged.size() != lg.h_staged.size()) {
+            return;
+        }
+        double rms_l = row_rms(lg.h_staged);
+        double rms_s = row_rms(st.h_staged);
+        printf("H %s: rms(legacy staged row)=%.6f rms(staged row)=%.6f\n", tag, rms_l, rms_s);
+        // rms is 1 - eps/(rms^2+eps) short of 1 exactly (rms_norm keeps the epsilon
+        // term); the pre-norm row's rms is the raw hidden rms, far from 1 here.
+        CHECK_BOOL("H legacy default row is post-norm (rms~=1)", std::fabs(rms_l - 1.0) < 1e-2, true);
+        CHECK_BOOL("H staged row is pre-norm (rms!=1)", std::fabs(rms_s - 1.0) > 1e-2, true);
+        // same direction, scaled: pre = post * (rms_pre / rms_post) componentwise
+        bool scaled = std::fabs(rms_l) > 1e-6;
+        const double k = rms_s / rms_l;
+        for (size_t i = 0; scaled && i < st.h_staged.size(); i++) {
+            float ref = lg.h_staged[i] * (float) k;
+            float got = st.h_staged[i];
+            if (std::fabs(got - ref) > 1e-3f * std::fmax(1.0f, std::fabs(got))) {
+                scaled = false;
+            }
+        }
+        CHECK_BOOL("H staged row is the legacy row rescaled (pre vs post final-norm)", scaled, true);
+    };
+
+    gate_h("T=2", r1, r3);
+    setenv("LLAMA_LOOPED_PASSES", "1", 1);
+    draft_result r4 = run_draft(mtp, true, nullptr, nullptr);
+    draft_result r5 = run_draft(mtp, false, nullptr, nullptr);
+    unsetenv("LLAMA_LOOPED_PASSES");
+    gate_h("T=1", r4, r5);
 
     llama_log_set(nullptr, nullptr);
 
