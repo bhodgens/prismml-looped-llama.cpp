@@ -479,6 +479,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
       R9700 remains blocked by root vLLM tenant (paiton-qwen4-35b container, 33/34 GB); the new
       measurement lane starts with Strix hip:1 instead. Deck slide 6 sha eb92cc3f (band-HOLD + store-
       enable text), render-verified. ctest registration committed b1ef9ee26 (looped 1/1, kvq 5/5).
+- CA-35 (orchestrator, merge rehearsal 2026-12-09, /Users/caimlas/kvq-audit/merge-rehearsal.md +
+  kvq-reh-resolve.py): CA-15's '0 conflicts' prediction was WRONG - rehearsal merge found 3 files,
+  1 hunk each, all with proven trivial resolutions: (1) src/models/qwen35-looped.cpp ~991 - issue #21
+  deleted build_core_pass() on looped side, plan/kvq re-adds it with ZERO callers either side -> take
+  ours (drop fn); kvq's real edits (loop_passes plumbing :635, refusal :637) auto-merge clean.
+  (2) plans/kvq/master.md delete-vs-edit -> theirs. (3) docs/looped-deployment.md ~486 - ours ws55
+  block + theirs' stale 12-04 posmask snapshot + new '## 7. kvq' -> keep ours block, drop stale
+  snapshot, append section 7. Merged tree: builds clean (pitfalls: -DLLAMA_UI_GZIP=OFF in fresh
+  clones; do NOT set LLAMA_BUILD_SERVER=OFF), gates 13/13 (kvq 5/5 + looped-config 1/1 - newly
+  registered - + posmask 4/4 (4th test added by looped reuse-lifetime leaf, CA-15-era 3/3 stale) +
+  looped 4/4). Identity CONFIRMED: all 8 llama-cli legs (T1/2/3/default/LoRA-off x base vs merged)
+  normalize to sha 6a5fc117... MATCH; NOTE fixture /tmp/kvq-parity-selftest tiny-looped is STALE
+  (pre-#29) and aborts on current tips - regenerate via make_tiny_gguf.py --flavor both at merge time.
+  REAL MERGE = ~10-15 min, command sequence verbatim in the report. Ancestry: merge-base efdcad36ca,
+  looped-qwen35 ahead 23, plan/kvq ahead 72. Closeout commands staged (worktree remove + branch -d +
+  remote delete). Rehearsal clone /tmp/kvq-merge-rehearsal disposable (rm user-gated).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
@@ -740,7 +756,8 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   on V100 before freezing launch configs.
 - CA-15 (orchestrator, rebase surface 2026-12-05, /Users/caimlas/kvq-audit/rebase-surface.md): R4 inputs for
   leaf 07. kvq -> looped-qwen35 = 0 expected conflicts (looped-qwen35 tip is 4 commits ahead of the kvq
-  base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. kvq -> upstream/prism =
+  base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. CORRECTION
+ (CA-35): as of 2026-12-09 tips this predicts 3 trivial conflicts, not 0 - resolutions rehearsed. kvq -> upstream/prism =
   a FULL FORK MERGE (fork is 70 commits ahead, ~25 shared files diverged) - do not attempt as part of this
   tree. Upstream is 41 commits / 8 days ahead of the kvq base. Collision matrix over kvq-owned files: 12
   CLEAN, 11 fork-only (MISSING-UPSTREAM), 3 ACTIVE: ggml-backend.cpp + ggml-backend-impl.h (upstream
