@@ -13,6 +13,7 @@
 // test failure, not a silent pass.
 
 #include "../src/llama-kvq-pool.h"
+#include "../src/llama-kvq-store.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -338,6 +339,85 @@ static void test_state_flags() {
     CHECK(st_ok == 16, "st_ok catches up");
 }
 
+static void test_residency_state_machine() {
+    printf("T14: T=1 residency: publish boundary + fetch_state + encode chain (CPU-only)\n");
+
+    // fetch_state transitions: off -> armed (published chunks) -> active (a fetch fed rkv + ridx)
+    CHECK(llama_kvq_store::kvq_test_fetch_state(0, 0) == 0, "no coarse rows: state 0 (off)");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(8, 0) == 1, "chunks published: state 1 (armed)");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(8, 3) == 2, "a fetch uploaded rows + ridx: state 2 (active)");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(0, 3) == 0, "pub without coarse stays off");
+
+    // publish boundary: only whole chunks below the ubatch go coarse (CA-16 rows-not-chunks)
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(7, 8) == 0, "first ubatch: nothing published");
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(8, 8) == 8, "row 8: chunk 0 complete");
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(37, 8) == 32, "row 37: chunks 0..3");
+    int32_t prev = -1;
+    bool mono = true;
+    for (int32_t lo = 0; lo <= 64; ++lo) {
+        const int32_t b = llama_kvq_store::kvq_test_publish_boundary(lo, 8);
+        mono = mono && b >= prev && b <= lo;
+        prev = b;
+    }
+    CHECK(mono, "boundary monotone and below the ubatch");
+
+    // place -> publish: the rows an LRU plan makes resident are below the
+    // boundary of a coarse region that covers them (fetch reads published rows)
+    {
+        const int32_t n_sink = 2, cap = 4, n_bmw = 1;
+        std::vector<int32_t>  ridx((size_t) (n_sink + cap + 1), -1);
+        std::vector<uint64_t> res(n_bmw, 0), req(n_bmw, 0);
+        std::vector<uint32_t> stamp((size_t) (n_sink + cap + 1), 0);
+        std::vector<int32_t> free_s(cap + 1), pick(cap + 1);
+        std::vector<uint8_t> age(cap + 1);
+        std::vector<int32_t> oslot, orow;
+        req[0] = (1ull << 3) | (1ull << 9) | (1ull << 4); // rows inside [0, 16)
+        bool inside = true;
+        for (uint32_t now = 1; now <= 3; ++now) {
+            llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+                    req.data(), stamp.data(), now, free_s.data(), age.data(), pick.data(), oslot, orow);
+            for (size_t k = 0; k < oslot.size(); ++k) {
+                res[0] |= 1ull << orow[k];
+                ridx[(size_t) oslot[k]] = orow[k];
+                inside = inside && orow[k] < 16;
+            }
+            req[0] = 0;
+        }
+        CHECK(inside, "every resident row is below the published boundary");
+        CHECK(llama_kvq_store::kvq_test_fetch_state(16, 1) == 2, "published + fetched: active");
+    }
+
+    // the publish codec chain (same inline code publish_chunks runs): fit ->
+    // bits -> encode -> pack, deterministic and inside the word budget
+    {
+        const int32_t D = 32, n_rows = 16, G = 2;
+        std::vector<llama_kvq_table> ts(G);
+        std::vector<float> x((size_t) G*n_rows*D);
+        uint32_t rng = 12345;
+        for (float & v : x) {
+            rng = rng*1664525u + 1013904223u;
+            v = ((float) (rng >> 8)/8388608.0f - 1.0f)*3.0f;
+        }
+        const int32_t n_words = (2*D + 31)/32;
+        std::vector<int32_t> rows((size_t) G*n_rows*(n_words + 1));
+        std::vector<float>   gains((size_t) G*n_rows);
+        CHECK(llama_kvq_store::kvq_test_fit_encode(ts, x.data(), n_rows, D, n_words, 2.0f, true,
+                    rows.data(), gains.data()), "V fit + encode succeeds");
+        for (const auto & t : ts) {
+            int sum = 0;
+            for (int c = 0; c < t.n; c++) {
+                sum += t.bits[c];
+            }
+            CHECK(sum == (int) (2.0f*D + 0.5f), "reverse water-filling meets the avg-bits budget");
+        }
+        std::vector<llama_kvq_table> ts2(ts.size());
+        std::vector<int32_t> rows2(rows.size());
+        CHECK(llama_kvq_store::kvq_test_fit_encode(ts2, x.data(), n_rows, D, n_words, 2.0f, true,
+                    rows2.data(), nullptr), "second encode pass");
+        CHECK(rows == rows2, "packed codes are run-reproducible (CA-5 contract)");
+    }
+}
+
 static void test_shutdown_order() {
     printf("T8: shutdown order (worker -> pool -> stream sync)\n");
     // CA-16: the store dtor joins the worker before the pool thread, then
@@ -370,6 +450,7 @@ int main() {
     test_sink_pinning();
     test_dedup();
     test_enable_constraints();
+    test_residency_state_machine();
     test_state_flags();
     test_shutdown_order();
 

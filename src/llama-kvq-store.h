@@ -24,6 +24,7 @@
 // the current request; the missing rows take the oldest free slots first
 // (ties by slot order), so placement does not depend on the top-k order.
 
+#include "llama-kvq-codec.h"
 #include "llama-kvq-params.h"
 #include "llama-kvq-pool.h"
 
@@ -31,7 +32,10 @@
 #include "ggml-cpp.h"
 
 #include <atomic>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +82,247 @@ public:
         ggml_tensor * slots = nullptr; // i32 [n_stage], their rows of rkv_h
         ggml_tensor * trig[KIND_COUNT] = {};
     };
+
+    // resident slot state of a layer for the fetch path (unit-test hook):
+    // 0 = off (no coarse rows yet), 1 = armed (chunks published, prefetch
+    // triggers built), 2 = active (a fetch has uploaded rows + ridx)
+    int32_t fetch_state(int32_t il) const;
+
+    // T=1 fetch counters (stats log + report)
+    int64_t n_pf_fires()   const { return stat_pf; }
+    int64_t n_pf_rows()    const { return stat_rows; }
+    int64_t n_chunks_fit() const { return stat_fit; }
+
+    // the pure state arithmetic behind fetch_state, shared with the unit cells
+    static int32_t kvq_test_fetch_state(int32_t n_coarse, int32_t n_pub) {
+        return n_coarse == 0 ? 0 : (n_pub == 0 ? 1 : 2);
+    }
+
+    // publish boundary (CA-16 rows-not-chunks): only whole chunks entirely below
+    // the current ubatch go coarse - the rows this graph writes stay precise
+    static int32_t kvq_test_publish_boundary(int32_t ub_lo, int32_t n_chunk_rows) {
+        return ub_lo/n_chunk_rows*n_chunk_rows;
+    }
+
+    // decode one q8_0 row, the block formula the kernels use
+    static void kvq_test_dequant_row(const uint8_t * r, int32_t D, float * out) {
+        for (int32_t b = 0; b < D/32; b++) {
+            const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)(r + (size_t) b*34 + 32));
+            for (int i = 0; i < 32; i++) {
+                out[b*32 + i] = d*(float) ((const int8_t *)(r + (size_t) b*34))[i];
+            }
+        }
+    }
+
+    // T=1 residency unit-test hooks, static inline: the CPU test binary and the
+    // publish pass compile the SAME code, no drift. encode_row is one f32 row
+    // into C2 packed words (+ the f16 gain word for V); fit_encode is the whole
+    // production codec chain (fit_cov -> fit_bits -> encode -> pack -> table).
+    static void kvq_test_encode_row(const llama_kvq_table & t, const float * x, int32_t * words, float * gain) {
+        std::vector<float> y(t.n);
+        for (int c = 0; c < t.n; c++) {
+            double acc = 0.0;
+            for (int i = 0; i < t.n; i++) {
+                acc += (double) (x[i] - t.mu[i])*t.fwd[(size_t) i*t.n + c];
+            }
+            y[c] = (float) acc;
+        }
+        float g = 1.0f;
+        if (t.is_v) {
+            double ss = 0.0;
+            for (int c = 0; c < t.n; c++) {
+                ss += (double) y[c]*y[c];
+            }
+            g = (float) std::sqrt(ss/t.gain_den) + 1e-8f;
+            for (int c = 0; c < t.n; c++) {
+                y[c] /= g;
+            }
+            if (gain) {
+                *gain = g;
+            }
+        } else if (gain) {
+            *gain = 1.0f;
+        }
+        std::vector<int8_t> codes(t.n);
+        for (int c = 0; c < t.n; c++) {
+            const int b = t.bits[c];
+            if (b == 0) {
+                codes[c] = 0;
+                continue;
+            }
+            const float half = (float) (1 << (b - 1));
+            const float q    = std::floor(y[c]/t.step[c]);
+            codes[c] = (int8_t) std::clamp(q, -half, half - 1.0f);
+        }
+        // pack (llama_kvq_pack_perm order, offset binary), same as kvq_ref_pack_rows
+        const std::vector<int32_t> perm = llama_kvq_pack_perm(t);
+        const int32_t n_words = llama_kvq_pack_words(t);
+        uint32_t * w = (uint32_t *) words;
+        std::fill(w, w + n_words + (t.is_v ? 1 : 0), 0u);
+        int32_t o = 0;
+        for (int32_t c = 0; c < t.n; c++) {
+            const int32_t b = t.bits[perm[c]];
+            if (b == 0) {
+                continue;
+            }
+            const uint32_t u = (uint32_t) (codes[perm[c]] + (1 << (b - 1))) & ((1u << b) - 1);
+            w[o/32] |= u << (o % 32);
+            if (o % 32 + b > 32) {
+                w[o/32 + 1] |= u >> (32 - o % 32);
+            }
+            o += b;
+        }
+        if (t.is_v) {
+            w[n_words] = (uint32_t) ggml_fp32_to_fp16(g);
+        }
+    }
+
+    // identity metric (the o_proj metric is leaf 07's numeric tier)
+    static bool kvq_test_fit_encode(std::vector<llama_kvq_table> & ts, const float * x, int32_t n_rows, int32_t n,
+            int32_t n_words, float avg_bits, bool is_v, int32_t * rows, float * gains) {
+        const int32_t G = (int32_t) ts.size();
+        std::vector<double> metric((size_t) n*n, 0.0);
+        for (int32_t i = 0; i < n; i++) {
+            metric[(size_t) i*n + i] = 1.0;
+        }
+        for (int32_t g = 0; g < G; g++) {
+            llama_kvq_table & t = ts[g];
+            t.n = n;
+            std::vector<float> mu(n, 0.0f);
+            std::vector<double> cov((size_t) n*n, 0.0);
+            for (int32_t r = 0; r < n_rows; r++) {
+                const float * xr = x + ((size_t) g*n_rows + r)*n;
+                for (int i = 0; i < n; i++) {
+                    mu[i] += xr[i];
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                mu[i] /= (float) n_rows;
+            }
+            for (int32_t r = 0; r < n_rows; r++) {
+                const float * xr = x + ((size_t) g*n_rows + r)*n;
+                for (int i = 0; i < n; i++) {
+                    for (int j = 0; j <= i; j++) {
+                        cov[(size_t) i*n + j] += (double) (xr[i] - mu[i])*(xr[j] - mu[j]);
+                    }
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < i; j++) {
+                    cov[(size_t) i*n + j] = cov[(size_t) j*n + i];
+                }
+            }
+            if (!llama_kvq_fit_cov(t, mu.data(), cov.data(), n_rows, n, metric.data(), is_v)) {
+                return false;
+            }
+            std::vector<float> y((size_t) n_rows*n);
+            for (int32_t r = 0; r < n_rows; r++) {
+                const float * xr = x + ((size_t) g*n_rows + r)*n;
+                float * yr       = y.data() + (size_t) r*n;
+                for (int c = 0; c < n; c++) {
+                    yr[c] = 0.0f;
+                }
+                for (int i = 0; i < n; i++) {
+                    const double xi = (double) xr[i] - mu[i];
+                    for (int c = 0; c < n; c++) {
+                        yr[c] += (float) (xi*t.fwd[(size_t) i*n + c]);
+                    }
+                }
+            }
+            if (is_v) {
+                // the shape scale of y / g, same pass as kvq_fit_impl
+                std::vector<double> sq(n, 0.0);
+                for (int32_t r = 0; r < n_rows; r++) {
+                    const float * yr = y.data() + (size_t) r*n;
+                    double ss = 0.0;
+                    for (int c = 0; c < n; c++) {
+                        ss += (double) yr[c]*yr[c];
+                    }
+                    const float gsc = (float) std::sqrt(ss/t.gain_den) + 1e-8f;
+                    for (int c = 0; c < n; c++) {
+                        const float v = yr[c]/gsc;
+                        sq[c] += (double) v*v;
+                    }
+                }
+                for (int c = 0; c < n; c++) {
+                    t.sigma[c] = (float) std::sqrt(sq[c]/n_rows);
+                }
+            }
+            llama_kvq_fit_bits(t, avg_bits);
+            for (int32_t r = 0; r < n_rows; r++) {
+                float gain = 1.0f;
+                const float * xr = x + ((size_t) g*n_rows + r)*n;
+                int32_t * wr = rows + ((size_t) g*n_rows + r)*(n_words + (is_v ? 1 : 0));
+                kvq_test_encode_row(t, xr, wr, is_v ? &gain : nullptr);
+                if (is_v && gains) {
+                    gains[(size_t) g*n_rows + r] = gain;
+                }
+            }
+        }
+        return true;
+    }
+
+    // the LRU core of place(), one kv head, static inline so the CPU unit
+    // cells compile the SAME code (no drift, no dylib symbol export needed).
+    // Rows set in req but absent from res take free slots: never-used (age 255)
+    // and oldest-stamp first, ties by slot order; out_slot/out_row list the
+    // assignments. ridx/res/slot_stamp/req are single-head slices.
+    static void kvq_test_place_rows(int32_t n_sink, int32_t cap, int64_t n_bmw,
+            int32_t * ridx, const uint64_t * res, uint64_t * req, uint32_t * slot_stamp, uint32_t now,
+            int32_t * free_s, uint8_t * free_age, int32_t * pick,
+            std::vector<int32_t> & out_slot, std::vector<int32_t> & out_row) {
+        auto bit = [](const uint64_t * b, int32_t row) { return (b[row >> 6] >> (row & 63)) & 1; };
+        out_slot.clear();
+        out_row.clear();
+        int64_t nf = 0;
+        for (int32_t s = n_sink; s < n_sink + cap; ++s) {
+            const int32_t row = ridx[s];
+            const bool in = (row >= 0) & bit(req, std::max(row, 0));
+            if (!in) {
+                free_s[nf] = s;
+                free_age[nf] = row < 0 ? 255 : (uint8_t) std::min<uint32_t>(255, now - slot_stamp[s]);
+                nf++;
+            }
+        }
+        int64_t n_miss = 0;
+        for (int64_t w = 0; w < n_bmw; ++w) {
+            const uint64_t m = req[w] & ~res[w];
+            n_miss += __builtin_popcountll((unsigned long long) m);
+        }
+        GGML_ASSERT(nf >= n_miss);
+        // the age a of the youngest free slot that is taken
+        int64_t hist[256] = { 0 };
+        for (int64_t j = 0; j < nf; ++j) {
+            hist[free_age[j]]++;
+        }
+        int a = 255;
+        int64_t n_old = 0;
+        while (n_old + hist[a] < n_miss) {
+            n_old += hist[a--];
+        }
+        int64_t np = 0;
+        for (int64_t j = 0; j < nf; ++j) {
+            pick[np] = free_s[j];
+            np += free_age[j] > a;
+        }
+        for (int64_t j = 0; j < nf; ++j) {
+            pick[np] = free_s[j];
+            np += (free_age[j] == a) & (np < n_miss);
+        }
+        GGML_ASSERT(np == n_miss);
+        // walk the request-minus-res rows in ascending order (miss list), slot
+        // picks in the order above: assignment does not depend on the top-k order
+        std::vector<int32_t> miss;
+        for (int64_t w = 0; w < n_bmw; ++w) {
+            for (uint64_t m = req[w] & ~res[w]; m != 0; m &= m - 1) {
+                miss.push_back((int32_t) (64*w + __builtin_ctzll((unsigned long long) m)));
+            }
+        }
+        for (int64_t k = 0; k < np; ++k) {
+            out_slot.push_back(pick[k]);
+            out_row.push_back(miss[k]);
+        }
+    }
 
     // the tensors hold n_rows coarse rows, table sets of n_chunk_rows rows.
     // layer_ids: the attention layers of the store (the expanded slot sequence,
@@ -265,6 +510,13 @@ private:
     uint32_t epoch     = 0;     // bumps on every accepted poll (graph reuse gate)
     bool    ring       = false; // CA-29: rebind_cache() ran, the cells are the pinned host ring
     bool    cut_warn  = false;
+    bool    residency  = false; // T=1: chunks fitted + published, the fetch path is live
+    std::vector<int32_t> test_geom; // LLAMA_KVQ_TEST_GEOM overrides (crow, prefetch_n, cap)
+
+    // T=1 residency stats (n_pf_fires/n_pf_rows/n_chunks_fit, report)
+    int64_t stat_pf   = 0; // KIND_PREFETCH fires with a real selection readback
+    int64_t stat_rows = 0; // rows fetched into the resident slots by prefetch
+    int64_t stat_fit  = 0; // chunks whose codes/tables were fitted + published
 
     llama_kvq_params params;
 
@@ -363,6 +615,9 @@ private:
 
     void use_seq(int32_t s);
     void use_streams(const int32_t * ids, int32_t n);
+
+    // T=1 residency: fit + upload the whole chunks below the current ubatch
+    void publish_chunks(int32_t seq);
 
     bool acquire_pages(int32_t seq, int32_t n, int32_t * pg);
 

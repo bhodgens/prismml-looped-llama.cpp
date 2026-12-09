@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -69,6 +71,21 @@ int64_t ctz64(uint64_t x) {
     }
     return i;
 #endif
+}
+
+// test knob: "crow,prefetch_n,cap" shrinks the coarse geometry so a tiny
+// fixture can cross chunk boundaries (unit/e2e cells only)
+void kvq_test_geom(int32_t & crow, int32_t & prefetch_n, int32_t & cap) {
+    const char * env = getenv("LLAMA_KVQ_TEST_GEOM");
+    if (env == nullptr) {
+        return;
+    }
+    int c = 0, pf = 0, cp = 0;
+    if (sscanf(env, "%d,%d,%d", &c, &pf, &cp) == 3 && c > 0 && pf > 0 && cp > 0) {
+        crow = c;
+        prefetch_n = pf;
+        cap = cp;
+    }
 }
 
 double kvq_now() {
@@ -169,6 +186,8 @@ struct llama_kvq_store::layer {
 
     int64_t n_top = 0;
     int64_t n_pos = 0;
+
+    int32_t n_pub = 0; // T=1 fetch path: rounds that uploaded rows + ridx (fetch_state 2)
 
     bool pending = false; // decode thread: a prefetch was handed to the worker and is not joined yet
     bool done    = false; // worker mutex
@@ -400,6 +419,16 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     }
 
     this->n_sink = n_sink;
+    {
+        int32_t c = n_chunk_rows, pf = 0, cp = resident_cap;
+        kvq_test_geom(c, pf, cp);
+        if (pf > 0) {
+            n_chunk_rows = c;
+            n_crow       = c;
+            resident_cap = cp;
+            test_geom.assign({ c, pf, cp });
+        }
+    }
     n_chunk   = (n_rows + n_chunk_rows - 1)/n_chunk_rows;
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
@@ -769,7 +798,15 @@ bool llama_kvq_store::packable(const llama_ubatch & b) const {
     return seq >= 0 && (int32_t) seq < n_seq() && (int64_t) p0 + n <= (int64_t) n_rows_;
 }
 
-bool llama_kvq_store::enable(const llama_kvq_params & p, const llama_kv_cache & kv) {
+bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache & kv) {
+    // test knob: the same geometry overrides as the ctor, so a tiny fixture can
+    // cross chunk boundaries (the cache-minimum check relaxes with them)
+    llama_kvq_params p = p0;
+    if (!test_geom.empty()) {
+        p.chunk_rows   = test_geom[0];
+        p.prefetch_n   = test_geom[1];
+        p.resident_cap = test_geom[2];
+    }
     // the vendor constraint table (llama-memory-hybrid-kvq.cpp:978-1003); every
     // refusal is one log line and false, the caller degrades (G9, never crash)
     if (!p.enabled) {
@@ -1238,9 +1275,8 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     if (ring) {
         // CA-29 minimal wiring: the graph's cpy_k/cpy_v CPU nodes write the new
         // rows straight into the pinned ring (the cache buffer IS the ring after
-        // move_bufs); the host store stays empty (n_coarse = n_host = 0) until
-        // 05's fitter packs chunks, so no sync_ring/sync_store and no pages.
-        // The join callback uploads the whole ring window per layer per round.
+        // move_bufs); whole chunks below the ubatch are published to the coarse
+        // tier by publish_chunks (T=1 residency), the rest rides the tail window.
         q.rg_ok = p1;
         q.st_ok = p1;
         tb_lo[0].store(0);
@@ -1248,6 +1284,7 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
         for (auto & l : layers) {
             l.tb_rec = false; // one tail upload per graph, fired by the join trigger
         }
+        publish_chunks(seq_id);
     }
     is_packed = true;
     epoch++;
@@ -1722,6 +1759,159 @@ llama_kvq_store::layer_seq & llama_kvq_store::ls(const layer & l) {
     return seqs[cur].lay[l.li];
 }
 
+int32_t llama_kvq_store::fetch_state(int32_t il) const {
+    const auto it = layer_of_il.find(il);
+    if (it == layer_of_il.end() || !is_enabled) {
+        return 0;
+    }
+    return kvq_test_fetch_state(seqs[cur].n_coarse, layers[it->second].n_pub);
+}
+
+// T=1 residency: publish the whole chunks below the current ubatch into the
+// coarse tier. Rows go to the pool page q8_0 mirror, codes + tables are fitted
+// with the production codec (llama-kvq-codec) and uploaded to the device
+// kc/vc/tab of every layer. After this, fetch_state is 1 (armed): the built
+// attn node reads n_coarse > 0 packed rows next to the precise tail window.
+void llama_kvq_store::publish_chunks(int32_t seq) {
+    seq_state & q = seqs[seq];
+    if (!ring || (int64_t) ub_hi[0] > n_cell) {
+        return; // no ring, or the window wraps: everything stays precise
+    }
+    const int32_t bound = kvq_test_publish_boundary(ub_lo[0], n_crow);
+    if (bound <= q.n_coarse || bound > n_rows_) {
+        return;
+    }
+    if (!reserve(seq, bound)) {
+        LLAMA_LOG_WARN("%s: page reserve failed for %d rows, staying precise\n", __func__, bound);
+        return;
+    }
+
+    const double t0 = kvq_now();
+    std::vector<float> x((size_t) n_crow*D);
+    int32_t n_pub_chunks = 0;
+
+    for (int32_t c = q.n_coarse/n_crow; c < bound/n_crow; ++c) {
+        const int32_t page = q.page_tab[c];
+        GGML_ASSERT(page >= 0);
+        const int32_t p0 = c*n_crow;
+
+        for (auto & l : layers) {
+            const size_t nb1 = (size_t) G*ROW;
+            // q8_0 rows of the chunk: ring cells -> page rows section [G][C][2*ROW]
+            for (int32_t r = 0; r < n_crow; ++r) {
+                const int64_t cell = (p0 + r) % n_cell;
+                for (int32_t g = 0; g < G; ++g) {
+                    uint8_t * dst = pages->rows_ptr(page, (int32_t) l.li) + (size_t) (g*n_crow + r)*2*ROW;
+                    memcpy(dst,       (const uint8_t *) l.k_cache->data + cell*nb1 + g*ROW, ROW);
+                    memcpy(dst + ROW, (const uint8_t *) l.v_cache->data + cell*nb1 + g*ROW, ROW);
+                }
+            }
+            // fit + encode per (kv head, K/V), into the page code/table sections
+            for (int32_t g = 0; g < G; ++g) {
+                llama_kvq_table tk;
+                llama_kvq_table tv;
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    llama_kvq_table & t = is_v ? tv : tk;
+                    t.il = l.il;
+                    t.head = g;
+                    t.is_v = is_v != 0;
+                    std::vector<float> mu(D, 0.0f);
+                    std::vector<double> cov((size_t) D*D, 0.0);
+                    for (int32_t r = 0; r < n_crow; ++r) {
+                        const uint8_t * row = pages->rows_ptr(page, (int32_t) l.li)
+                            + (size_t) g*2*ROW + (size_t) r*2*ROW + (is_v ? ROW : 0);
+                        kvq_test_dequant_row(row, (int32_t) D, x.data() + (size_t) r*D);
+                    }
+                    for (int32_t r = 0; r < n_crow; ++r) {
+                        for (int i = 0; i < D; i++) {
+                            mu[i] += x[(size_t) r*D + i];
+                        }
+                    }
+                    for (int i = 0; i < D; i++) {
+                        mu[i] /= (float) n_crow;
+                    }
+                    for (int32_t r = 0; r < n_crow; ++r) {
+                        for (int i = 0; i < D; i++) {
+                            for (int j = 0; j <= i; j++) {
+                                cov[(size_t) i*D + j] += (double) (x[(size_t) r*D + i] - mu[i])*(x[(size_t) r*D + j] - mu[j]);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < D; i++) {
+                        for (int j = 0; j < i; j++) {
+                            cov[(size_t) i*D + j] = cov[(size_t) j*D + i];
+                        }
+                    }
+                    std::vector<double> metric((size_t) D*D, 0.0);
+                    for (int i = 0; i < D; i++) {
+                        metric[(size_t) i*D + i] = 1.0;
+                    }
+                    if (!llama_kvq_fit_cov(t, mu.data(), cov.data(), n_crow, (int32_t) D, metric.data(), t.is_v)) {
+                        return;
+                    }
+                    // V: the shape scale of y / g, same pass as the fit oracle
+                    if (t.is_v) {
+                        std::vector<double> sq(D, 0.0);
+                        std::vector<float> y((size_t) D);
+                        for (int32_t r = 0; r < n_crow; ++r) {
+                            const float * xr = x.data() + (size_t) r*D;
+                            for (int c2 = 0; c2 < D; c2++) {
+                                y[c2] = 0.0f;
+                            }
+                            for (int i = 0; i < D; i++) {
+                                const double xi = (double) xr[i] - mu[i];
+                                for (int c2 = 0; c2 < D; c2++) {
+                                    y[c2] += (float) (xi*t.fwd[(size_t) i*D + c2]);
+                                }
+                            }
+                            double ss = 0.0;
+                            for (int c2 = 0; c2 < D; c2++) {
+                                ss += (double) y[c2]*y[c2];
+                            }
+                            const float gsc = (float) std::sqrt(ss/t.gain_den) + 1e-8f;
+                            for (int c2 = 0; c2 < D; c2++) {
+                                const float v2 = y[c2]/gsc;
+                                sq[c2] += (double) v2*v2;
+                            }
+                        }
+                        for (int c2 = 0; c2 < D; c2++) {
+                            t.sigma[c2] = (float) std::sqrt(sq[c2]/n_crow);
+                        }
+                    }
+                    llama_kvq_fit_bits(t, t.is_v ? (float) params.bits_v : (float) params.bits_k);
+                    // table into the page tab section, same slot map as the op
+                    uint8_t * tab_row = pages->tab_ptr(page, (int32_t) l.li) + (size_t) (2*g + is_v)*TAB_SLOT;
+                    llama_kvq_pack_table(t, (int8_t *) tab_row, (float *) (tab_row + (size_t) D*D));
+                    // codes per row
+                    const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+                    uint8_t * dst = is_v ? pages->vc_ptr(page, (int32_t) l.li) : pages->kc_ptr(page, (int32_t) l.li);
+                    for (int32_t r = 0; r < n_crow; ++r) {
+                        float gain = 1.0f;
+                        int32_t * words = (int32_t *) (dst + ((size_t) g*n_crow + r)*row_b);
+                        std::fill(words, words + (is_v ? nwv_row : nwk), 0);
+                        kvq_test_encode_row(t, x.data() + (size_t) r*D, words, t.is_v ? &gain : nullptr);
+                    }
+                }
+            }
+            // one upload per layer of the whole page: kc, vc, tab
+            const size_t kc_b  = (size_t) G*n_crow*nwk*sizeof(int32_t);
+            const size_t vc_b  = (size_t) G*n_crow*nwv_row*sizeof(int32_t);
+            const size_t tab_b = (size_t) 2*G*TAB_SLOT;
+            ggml_backend_tensor_set(l.t.kc,  pages->kc_ptr(page, (int32_t) l.li),  (size_t) page*kc_b,  kc_b);
+            ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
+            ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
+        }
+        n_pub_chunks++;
+    }
+
+    q.n_coarse = bound;
+    stat_fit += n_pub_chunks;
+    residency = true;
+    LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row)\n",
+            n_pub_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
+            (double) (params.bits_k + params.bits_v)*D/8.0);
+}
+
 llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {
     return seqs[s].lay[l.li];
 }
@@ -1754,21 +1944,25 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     }
 
     // the op tail [D, n_tail, G, 1]: the device tail buffer over the host ring
-    // (host tier), or the caller's post-permute cache view (dense-cache tier)
+    // (host tier), or the caller's post-permute cache view (dense-cache tier).
+    // With published chunks the tail starts at n_coarse (the op reads tail row
+    // r as coarse + r), so the view skips the published cells.
     ggml_tensor * ktail = in.k;
     ggml_tensor * vtail = in.v;
+    const int64_t n_coarse_cur = residency ? seqs[cur].n_coarse : 0;
     if (ring) {
-        const int64_t n_tail = std::min<int64_t>(ub_hi[cur], n_cell);
+        const int64_t n_tail = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_cur);
         const tail_buf & tb = tbufs[l.tbuf];
-        ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, ggml_row_size(tb.k->type, D*G), ROW, tb.k->nb[1]*n_cell, 0);
-        vtail = ggml_view_4d(ctx, tb.v, D, n_tail, G, 1, ggml_row_size(tb.v->type, D*G), ROW, tb.v->nb[1]*n_cell, 0);
+        const size_t  nb0   = ggml_row_size(tb.k->type, D*G);
+        ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, nb0, ROW, tb.k->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);
+        vtail = ggml_view_4d(ctx, tb.v, D, n_tail, G, 1, nb0, ROW, tb.v->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);
     }
 
     ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
     ggml_tensor * pt    = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
 
     out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
-            in.scale, 0, n_crow, GGML_KVQ_ATTN);
+            in.scale, (int) n_coarse_cur, n_crow, GGML_KVQ_ATTN);
     ggml_format_name(out.attn, "kvq_attn-%d", il);
     return out;
 }
