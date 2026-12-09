@@ -41,6 +41,28 @@ struct llama_sampler * common_reasoning_budget_init(
         int32_t                           budget,
         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
 
+// Adaptive thinking stop (issue #42 v0): while inside a thinking block, watch the
+// model's softmax probability of the first end-tag token; if it stays >= threshold
+// for `run` consecutive sampling steps (after at least `minrun` counted tokens),
+// trigger the same force-close path as budget expiry. The budget flag remains the
+// ceiling, so the block ends at min(evidence, budget). threshold = 0 disables.
+struct common_reasoning_budget_adaptive_opts {
+    float   threshold = 0.0f; // p_close >= threshold counts as evidence; 0 = disabled
+    int32_t minrun    = 256;  // minimum counted tokens before monitoring starts
+    int32_t run       = 3;    // consecutive evidence steps needed to trigger the close
+};
+
+// Same as common_reasoning_budget_init with adaptive options. If no close token
+// can be resolved from the end sequences, adaptive is disabled with a warning.
+struct llama_sampler * common_reasoning_budget_init_adaptive(
+        const struct llama_vocab                  * vocab,
+        const std::vector<llama_tokens>           & start_seqs,
+        const std::vector<llama_tokens>           & end_seqs,
+        const llama_tokens                        & forced_tokens,
+        int32_t                                   budget,
+        const common_reasoning_budget_adaptive_opts & adaptive,
+        common_reasoning_budget_state             initial_state = REASONING_BUDGET_IDLE);
+
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 
 // The end sequence that transitioned the sampler to DONE, or nullptr if none

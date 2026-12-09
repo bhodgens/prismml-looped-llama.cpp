@@ -293,6 +293,9 @@ struct common_params_sampling {
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
     int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
+    float                     reasoning_budget_adaptive = 0.0f; // close-token prob threshold, 0 = off
+    int32_t                   reasoning_budget_adaptive_minrun = 256; // tokens counted before adaptive monitors
+    int32_t                   reasoning_budget_adaptive_run    = 3;   // consecutive evidence steps to force close
     std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)

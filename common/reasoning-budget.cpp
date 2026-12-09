@@ -65,14 +65,39 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+
+    // adaptive thinking stop (issue #42 v0)
+    float     adaptive_threshold; // 0 = disabled
+    int32_t   adaptive_minrun;    // counted tokens before monitoring starts
+    int32_t   adaptive_run;       // consecutive evidence steps to trigger the close
+    int32_t   adaptive_streak;    // consecutive steps with p_close >= threshold
+    bool      adaptive_checked;   // evidence already evaluated for this sampling step
+    llama_token adaptive_close;   // first token of the first end seq; LLAMA_TOKEN_NULL if unresolved
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
 }
 
+// softmax denominator sum(exp(l - m)) over finite logits
+static double sum_exp_shifted(const llama_token_data_array * cur_p, float m) {
+    double sum = 0.0;
+    for (size_t i = 0; i < cur_p->size; i++) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l)) {
+            sum += std::exp((double) l - (double) m);
+        }
+    }
+    return sum;
+}
+
 static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    ctx->adaptive_checked = false; // next sampling step gets a fresh evidence evaluation
+    if (ctx->state != REASONING_BUDGET_COUNTING) {
+        ctx->adaptive_streak = 0;
+    }
 
     switch (ctx->state) {
         case REASONING_BUDGET_IDLE:
@@ -166,6 +191,52 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
+    if (ctx->state == REASONING_BUDGET_COUNTING && ctx->adaptive_threshold > 0.0f
+            && ctx->adaptive_close != LLAMA_TOKEN_NULL && !ctx->adaptive_checked) {
+        // one evaluation per sampling step; resampling passes must not inflate the streak
+        ctx->adaptive_checked = true;
+
+        const int32_t counted = ctx->budget - ctx->remaining;
+        if (counted >= ctx->adaptive_minrun) {
+            // softmax p over the candidate list, single pass; O(n_vocab), negligible vs the forward pass
+            float m = -INFINITY;
+            float l_close = -INFINITY;
+            bool  has_close = false;
+            for (size_t i = 0; i < cur_p->size; i++) {
+                const float l = cur_p->data[i].logit;
+                if (!std::isfinite(l)) {
+                    continue;
+                }
+                if (l > m) {
+                    m = l;
+                }
+                if (cur_p->data[i].id == ctx->adaptive_close) {
+                    l_close = l;
+                    has_close = true;
+                }
+            }
+
+            const float p_close = (has_close && std::isfinite(m))
+                ? std::exp(l_close - m) / sum_exp_shifted(cur_p, m)
+                : 0.0f;
+
+            if (p_close >= ctx->adaptive_threshold) {
+                ctx->adaptive_streak++;
+            } else {
+                ctx->adaptive_streak = 0;
+            }
+
+            if (ctx->adaptive_streak >= ctx->adaptive_run) {
+                // same force-close path as budget expiry
+                ctx->state = REASONING_BUDGET_FORCING;
+                ctx->force_pos = 0;
+                ctx->end_matcher.reset();
+                ctx->adaptive_streak = 0;
+                COM_TRC("adaptive close evidence (counted=%d, p=%.3f), forcing end sequence\n", counted, p_close);
+            }
+        }
+    }
+
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
         return;
@@ -193,12 +264,20 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->adaptive_streak = 0;
+    ctx->adaptive_checked = false;
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
         int32_t budget, common_reasoning_budget_state initial_state);
+
+static struct llama_sampler * common_reasoning_budget_init_adaptive_impl(
+        const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
+        const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
+        int32_t budget, const common_reasoning_budget_adaptive_opts & adaptive,
+        common_reasoning_budget_state initial_state);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -237,23 +316,55 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
         common_reasoning_budget_state     initial_state) {
+    const common_reasoning_budget_adaptive_opts disabled;
+    return common_reasoning_budget_init_adaptive_impl(vocab, start_seqs, end_seqs, forced_tokens, budget, disabled, initial_state);
+}
+
+static struct llama_sampler * common_reasoning_budget_init_adaptive_impl(
+        const struct llama_vocab                  * vocab,
+        const std::vector<llama_tokens>           & start_seqs,
+        const std::vector<llama_tokens>           & end_seqs,
+        const llama_tokens                        & forced_tokens,
+        int32_t                                   budget,
+        const common_reasoning_budget_adaptive_opts & adaptive,
+        common_reasoning_budget_state             initial_state) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    common_reasoning_budget_adaptive_opts opts = adaptive;
+
+    // the close token we monitor is the FIRST token of the first end sequence:
+    // its emission is what begins closing the thinking block. if end_seqs is empty
+    // or its first seq is empty, there is nothing to monitor - disable adaptive.
+    llama_token close_tok = LLAMA_TOKEN_NULL;
+    if (!end_seqs.empty() && !end_seqs.front().empty()) {
+        close_tok = end_seqs.front()[0];
+    }
+    if (opts.threshold > 0.0f && close_tok == LLAMA_TOKEN_NULL) {
+        COM_WRN("%s", "adaptive reasoning budget requested but no close token resolvable from end sequences; disabling adaptive\n");
+        opts.threshold = 0.0f;
+    }
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
-            /* .vocab         = */ vocab,
-            /* .start_matcher = */ token_matcher(start_seqs),
-            /* .end_matcher   = */ token_matcher(end_seqs),
-            /* .forced_tokens = */ forced_tokens,
-            /* .budget        = */ budget,
-            /* .remaining     = */ budget,
-            /* .state         = */ initial_state,
-            /* .force_pos     = */ 0,
-            /* .end_match     = */ -1,
+            /* .vocab             = */ vocab,
+            /* .start_matcher     = */ token_matcher(start_seqs),
+            /* .end_matcher       = */ token_matcher(end_seqs),
+            /* .forced_tokens     = */ forced_tokens,
+            /* .budget            = */ budget,
+            /* .remaining         = */ budget,
+            /* .state             = */ initial_state,
+            /* .force_pos         = */ 0,
+            /* .end_match         = */ -1,
+            /* .adaptive_threshold= */ opts.threshold,
+            /* .adaptive_minrun   = */ opts.minrun,
+            /* .adaptive_run      = */ opts.run,
+            /* .adaptive_streak   = */ 0,
+            /* .adaptive_checked  = */ false,
+            /* .adaptive_close    = */ close_tok,
         }
     );
 }
@@ -266,6 +377,17 @@ struct llama_sampler * common_reasoning_budget_init(
         int32_t                           budget,
         common_reasoning_budget_state     initial_state) {
     return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+}
+
+struct llama_sampler * common_reasoning_budget_init_adaptive(
+        const struct llama_vocab                    * vocab,
+        const std::vector<llama_tokens>             & start_seqs,
+        const std::vector<llama_tokens>             & end_seqs,
+        const llama_tokens                          & forced_tokens,
+        int32_t                                     budget,
+        const common_reasoning_budget_adaptive_opts & adaptive,
+        common_reasoning_budget_state               initial_state) {
+    return common_reasoning_budget_init_adaptive_impl(vocab, start_seqs, end_seqs, forced_tokens, budget, adaptive, initial_state);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
