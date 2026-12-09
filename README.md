@@ -14,19 +14,22 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-07): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
-> live (#19 fixed, 8deeeddc5).**
+> **Status (2026-12-09): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
+> live (#19 fixed, 8deeeddc5); MTP drafts on the legacy route by default (#21 staged route
+> regressed acceptance - see issue #37; opt back in with LLAMA_MTP_STAGED=1).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
-> Radeon R9700 (gfx1201) 57.3 -> **126 / 92 / 75** (MTP 2.1x, needs the PT-planar
-> kernels in this branch); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
+> Radeon R9700 (gfx1201) MTP-off ladder measured at 818a39c: 57.2 / 56.3 / 32.6 / 20.8
+> (stock->T=3, ws71; the 126/92/75 PT-planar-era rows are retired, MTP cells re-measuring);
+> Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
 > (18 easy, 2 medium) n=20, executed-test grading: V100 vanilla 16/20, looped T=3+MTP
 > 17/20 on the fixed binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
 > 16/15 with MTP (ws57, adapter-null) - retired. n=75 easy quality ladder: the ws59
 > adapter-null control is FLAT across depth (69-70-69-68, all p >= 0.727); with the loop
 > LoRAs live (ws62, binary 8deeeddc5) every depth/LoRA comparison points positive - T=1 70,
 > T=2 72, T=3 72 vs LoRA-off anchors 68-70 (all /75; easy tier saturated at 96%, so no
-> single cell is significant; medium-40 (ws63) is running to decide significance).
+> single cell is significant; medium-40 (ws63) verdict: depth FLAT (T=1 28 / T=2 30 / T=3 29
+> of 40) but LoRA-live at T=3 beats LoRA-off by +5 (24->29, p=0.063) - the adapter is the win).
 > Issue #19 (loop LoRAs loaded but not applied by the graph): FIXED, merged 8deeeddc5
 > (2026-12-07). All /20 quality rows are adapter-null and superseded by the ws59/ws62
 > n=75 tables.
