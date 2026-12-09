@@ -565,13 +565,15 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        // issue #21: staged-hidden draft - the head consumes the looped final hidden
-        // staged over embd_state, no nextn block re-run in the draft ctx.
-        // LLAMA_MTP_STAGED=0 falls back to the stock delegate (ws64 A/B knob).
+        // issue #21: staged-hidden draft (head consumes the looped final hidden
+        // staged over embd_state, no nextn block re-run). ws73 measured draft
+        // acceptance collapse on the ship model (tau 2.3 -> 1.18, tg -50%):
+        // wrong hidden basis for the calibrated head. Default = legacy route;
+        // LLAMA_MTP_STAGED=1 opts in pending the norm-basis fix.
         // read per build, not static: the gate tests A/B both routes in-process
         const char * se = getenv("LLAMA_MTP_STAGED");
-        const bool staged_off = se && atoi(se) == 0;
-        if (!staged_off) {
+        const bool staged_on = se && atoi(se) != 0;
+        if (staged_on) {
             return std::make_unique<graph_mtp>(*this, params, /*from_staged_hidden=*/ true);
         }
         return llama_model_qwen35::build_arch_graph(params);
