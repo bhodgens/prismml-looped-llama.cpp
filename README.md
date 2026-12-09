@@ -19,9 +19,9 @@
 > regressed acceptance - see issue #37; opt back in with LLAMA_MTP_STAGED=1).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
-> Radeon R9700 (gfx1201) MTP-off ladder measured at 818a39c: 57.2 / 56.3 / 32.6 / 20.8
-> (stock->T=3, ws71; the 126/92/75 PT-planar-era rows are retired, MTP cells re-measuring);
-> Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
+> Radeon R9700 (gfx1201) 57.2 vanilla -> **80.2 / 64.2 / 57.0** tg cli (MTP 1.4-2.5x,
+> legacy route, ws78 @ 6a36275 - supersedes retired PT-planar rows; pp ladder
+> 1233/1191/875/701 at ws71); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
 > (18 easy, 2 medium) n=20, executed-test grading: V100 vanilla 16/20, looped T=3+MTP
 > 17/20 on the fixed binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
 > 16/15 with MTP (ws57, adapter-null) - retired. n=75 easy quality ladder: the ws59
