@@ -469,6 +469,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
       placeholder map ([128K-*] tokens) - ruling executes same-minute tomorrow.
   (6) Store lane observed healthy but long-running (3h+, borg-side verification phase); its header
       currently has a broken intermediate state - do not build libllama until it reports.
+  UPDATE 05:45: store lane STOPPED at 3.5h mid-edit (header-only API sketch, tree restored to b1ef9ee26
+      after committing the held ctest registration; sketch salvaged to /tmp/kvq-store-hook-design.patch
+      and handed to the redo lane deleg_6c0380bd with board-protocol enforcement). FRESH FACT from the
+      blocked R9700 lane: borg vendorhead model path is NOT ~/models - real file
+      ~/git/looped-amd/models/looped-omega0-vendorhead.gguf (6,478,667,808 B,
+      sha256 dd2bd6f2d14279a1a3bcbff3411ab5812b82b66b60c6841facfe78799ff98a71); llama-bench now built
+      in kvq-06-repair/build-hip2 ready for the next window; planned cell commands banked verbatim.
+      R9700 remains blocked by root vLLM tenant (paiton-qwen4-35b container, 33/34 GB); the new
+      measurement lane starts with Strix hip:1 instead. Deck slide 6 sha eb92cc3f (band-HOLD + store-
+      enable text), render-verified. ctest registration committed b1ef9ee26 (looped 1/1, kvq 5/5).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
