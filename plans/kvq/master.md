@@ -509,6 +509,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   gates tier-2 e2e on all AMD, deck/docs must say so. crow=128 two-tier determinism transfers to
   R9700 window. Fixture note: tiny-looped D=8 rejected by q8 block rule; residency e2e used stock
   Ternary-Bonsai T=1 + TEST_GEOM on borg hip:1 Strix.
+- CA-37 (gh #40 anchor half CLOSED + verify, commit af94a12f2): KIND_PREFETCH anchor wired in
+  build_decode_graph (view over layer_tensors::pf_ids + trig add at il+lead, main-backend pinned,
+  forward-expanded next to nd.trig; shape mirrors copy() scan, T15 proves via shared inline helpers).
+  State machine completed: stat_pf on readback, stat_rows + n_pub on upload -> fetch_state 0->1->2.
+  n_pf_placed unit-visible. Verified: 186/186 store, kvq 5/5, race 10/10, identity 0-line, ASCII clean.
+  DISCOVERY: production ctor for GGML_KVQ_SCORE_TOPK never existed (enums ggml.h:632-634, kernels
+  ported 02a/02b, tests build nodes via kvq-attn-problem.h:129 only) -> pf_ids null today, anchor
+  placement gated on it. Final ctor leaf dispatched (production SCORE_TOPK build + set pf_ids);
+  remaining after that = stat_pf>0 e2e GPU cell in W2 (CPU refused by eligibility doctrine, correct)
+  and gh #41 LDS tile fix for crow=128 Strix two-tier (ship crow=8192 unaffected pending smoke).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
