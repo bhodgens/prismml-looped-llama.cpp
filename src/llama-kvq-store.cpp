@@ -707,6 +707,9 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
 }
 
 llama_kvq_store::~llama_kvq_store() {
+    LLAMA_LOG_INFO("%s: residency stats: pf_placed=%lld pf_fires=%lld pf_rows=%lld chunks_fit=%lld\n",
+            __func__, (long long) stat_pf_placed, (long long) stat_pf,
+            (long long) stat_rows, (long long) stat_fit);
     // shutdown order (CA-16): worker joined before the pool thread, then the
     // copy/base streams synchronize, then the buffers release in declaration order
     work.reset();

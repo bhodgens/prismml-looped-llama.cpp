@@ -410,7 +410,7 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   Band-fail per C5b = OWNER RULING REQUIRED (CA-30 options: STOP-with-evidence per #9 / amend TOP1_MIN
   with the documented sim table as justification / await 128K cell). Kernel leaves stay gated on that
   ruling; merge stays gated on it. STOP branch (top-1 < 0.90) not met. Pending: 128K sim (~30h),
-  CA-2 numeric cell, 128K q8 floor chain (running).
+  CA-2 numeric cell, 128K q8 floor chain (running).]
 - CA-31 (orchestrator, gate-sweep + evidence-bundle results 2026-12-08):
   MERGE-GATE SWEEP (kvq ABSENT, plan/kvq tip, socrates CUDA - /Users/caimlas/kvq-audit/wave07-gate-sweep.md):
   CELL1 test-looped-config 58/58 PASS (ran binary directly - ctest registers 0 for llama_build() targets,
