@@ -389,7 +389,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
 (record C1b after leaf 01; C5b after leaf 00T; CA-* rows as leaves discover them)
-- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.99, MARGIN_MAX = 12.0 [FROZEN - OWNER RULING 2026-12-08: HOLD.
+- C5b: KLD_MAX = 0.005, TOP1_MIN = 0.98, MARGIN_MAX = 12.0 [AMENDED - OWNER RULING 2026-12-09,
+  option A of c5b-ruling-pack: TOP1_MIN amended 0.99 -> 0.98; KLD/MARGIN unchanged. Justification:
+  flip anatomy (CA-31: 464/525 flips under margin 1.0, one flip above margin 8 = same worst class as
+  the q8 floor itself; margin gate never binds), adversarial-uniform token bias (top-1 measured DOWN
+  vs real-prompt ship regime), vendor demonstrated-acceptable 0.978 real-prompt (MASTER R2), and
+  12/12 default-off identity cells (zero impact unless --kvq). CONDITION: 128K sim cell (running,
+  borg) must show top-1 >= 0.98; if it lands < 0.98 (and >= 0.90) escalate to owner between option D
+  (per-depth >=128K only) and STOP; the ruling text below pastes the 128K row when rc lands.
+  Prior state [FROZEN - OWNER RULING 2026-12-08: HOLD.
   Decide after the 128K cells land (floor chain running on borg, whole-model sim running on socrates
   ~1-2 days). Current state: the whole-model
   32K sim is now REAL (CA-30) and MISSES TOP1_MIN by 1.6 points: KLD 0.004235 PASS, top-1 0.9840 FAIL
