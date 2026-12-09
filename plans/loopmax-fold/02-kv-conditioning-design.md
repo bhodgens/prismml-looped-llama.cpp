@@ -19,26 +19,29 @@ Cache geometry (all line refs are this worktree, branch plan/loopmax @ 6dbaa00ab
   24..39 (docs/looped-qwen35-spec.md:11: core_start=24, core_end=40). Slot count:
   `looped_n_slots = n_phys + (T_max-1) * span` (src/models/qwen35-looped.cpp:18-23);
   slot -> physical weight: `looped_layer_phys` (:25-27); slot -> pass index:
-  `looped_pass_of` (:29-31). With the MTP head the last virtual slot (79 at T=1 with
-  sidecar) is the nextn block, NOT aliased (src/models/qwen35-looped.cpp:360-385, 470-477).
+  `looped_pass_of` (:29-31). With the MTP head (GGUF T_max=4 -> 113 slots, the
+  count looped-run.sh:70 warns -ngl must cover) the last slot, 112 (the GGUF
+  blk.112.* / nextn tensors), is the nextn block, NOT aliased
+  (src/models/qwen35-looped.cpp:360-385, 470-477).
 - Hybrid split: qwen35 flags layers recurrent unless `(il+1) % full_attn_interval == 0`,
   interval default 4 (src/models/qwen35.cpp:19-24, key LLM_KV_FULL_ATTENTION_INTERVAL
   src/llama-arch.cpp:276). So of the 64 physical layers, 16 are attention layers
   (3, 7, ... 63). INSIDE the 16-layer core only 4 are attention (27, 31, 35, 39).
 - Per-pass rows exist only for the 16 core slots. Final pass (index T-1, 0-based)
-  attention slots, virtual numbering with n_phys=64, span=16:
-  T=2 -> slots 75, 79? No: pass 1 occupies slots 64..79, its attention slots are
-  64+3=67, 71, 75, 79 (physical 27, 31, 35, 39 mapped by :25-27). T=3: final pass =
-  pass 2 = slots 80..95, attention slots 83, 87, 91, 95. Prelude/coda attention layers
-  (0..23, 40..63) have a SINGLE row set, no pass duplication.
+  attention slots, virtual numbering with n_phys=64, span=16: pass 1 occupies slots
+  64..79, and its attention slots are 64+3=67, 71, 75, 79 (physical 27, 31, 35, 39
+  mapped by :25-27). T=3: final pass = pass 2 = slots 80..95, attention slots
+  83, 87, 91, 95. Prelude/coda attention layers (0..23, 40..63) have a SINGLE row
+  set, no pass duplication.
 - Positions are shared across passes: the graph builds ONE inp_pos_m
   (src/models/qwen35-looped.cpp:617) and every run_layer's attention uses it (:688).
   K rows are RoPE-rotated at the true token position when stored, all passes alike
   (imrope for QWEN35_LOOPED, src/llama-arch.cpp:3715-3720). So a copied final-pass K
   row needs no re-rotation. Verified safe for the copy design.
-- Draft context today: QWEN35_LOOPED is in `mtp_on_hybrid_qwen`
-  (src/llama-model.cpp:3156-3159), so ctx_dft gets a PLAIN llama_kv_cache with filter
-  `il >= hparams.n_layer()` (src/llama-model.cpp:3296-3298): exactly ONE layer, the
+- Draft ctx today: QWEN35_LOOPED is in `mtp_on_hybrid_qwen`
+  (src/llama-model.cpp:3156-3159), so ctx_dft skips the hybrid wrapper
+  (guard at :3174) and gets a PLAIN llama_kv_cache with filter
+  `il >= hparams.n_layer()` (src/llama-model.cpp:3296-3298): exactly the ONE
   nextn slot. The draft's attention (qwen35.cpp graph_mtp, :824 build_attn_inp_kv,
   cpy_k/cpy_v stores :865-866) reads only rows the draft itself computed. It never
   touches the target's looped KV planes. That is the gap this spike closes.
