@@ -161,9 +161,12 @@ current `looped-qwen35`/`ws1-mtp-map` CUDA build (verified 2026-12-02: contains
 for all commands below. Never touch the RTX 3060 (GPU 1) per standing
 GPU-window etiquette; pin `CUDA_VISIBLE_DEVICES=0`.
 
-Command lines (final FA policy per section 0.3; MTP on only where the table says so -
-T>=2 + MTP is conditional on WS40, and T=3 + MTP must not be run; drop `--spec-type
-draft-mtp` per section 0.4 rules; add `-ctk q8_0 -ctv q8_0` when KV-bound):
+Command lines (policy corrected 2026-12-09: rms-guard (c867e0fd5) + reuse fix (2afb5102a)
+retired the -fa-off mandate at T>=2 - ws55 re-gate T=3+MTP with -fa on + BATCH_INVARIANT =
+17/20, 0 pos-0 poisons, 92/92 crash-arm clean; the WS40 cascade condition is CLOSED (issues
+#1/#5/#6 resolved). Ship = -fa on + MTP everywhere at this table; MTP LEGACY route default
+(issue #37 staged opt-in pending multi-position feedback fix); n_max: 2 on V100 (ws73),
+3 on AMD (ws78); add `-ctk q8_0 -ctv q8_0` when KV-bound):
 
 ```
 # T=1 (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
@@ -171,21 +174,19 @@ env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
-# T=2 SHIP NOW (-fa off, NO MTP): 47.0 t/s, 15/20, zero walls
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 \
+# T=2 SHIP (-fa on + MTP, 63.1 t/s V100, 72/75 ws62):
+env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
-  -ngl 999 --flash-attn off -c 4096 --host 0.0.0.0 --port 8080 --jinja
-
-# T=2 + MTP -- CONDITIONAL, only after the WS40 cascade fix lands (63.1 t/s, 12/20 today)
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 \
-  llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
-  -ngl 999 --flash-attn off --spec-type draft-mtp --spec-draft-n-max 3 \
+  -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
   --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
-# T=3 (-fa off, MTP OFF only -- never combine -fa off + MTP at T=3 until WS40): 38.2 t/s, 15/20
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=3 \
+# T=3 SHIP (-fa on + MTP, 52.7 t/s V100 / 57.0 R9700, 72/75 ws62):
+env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
-  -ngl 999 --flash-attn off -c 4096 --host 0.0.0.0 --port 8080 --jinja
+  -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
+  --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
+# (AMD: drop GGML_CUDA_BATCH_INVARIANT, set --spec-draft-n-max 3 - ws78: nmax=3 wins +13%
+#  tg on R9700; T=3+MTP there = 57.0 t/s cli = speed-free vs 57.2 vanilla.)
 
 # EXPERIMENTAL alternate combo (restores FA prefill throughput without the wall):
 # GGML_CUDA_BATCH_INVARIANT=1 + -fa on. Wall-free on the 8-prompt repro set; the
