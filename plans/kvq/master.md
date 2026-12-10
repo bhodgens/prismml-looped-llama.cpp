@@ -627,6 +627,21 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   profile coarse/precise launch times + per-token store-poll syncs; 3060 32K proxy cell for MMA
   throughput. Verdict decides: fix-and-re-measure vs STOP-with-evidence (band breach CA-42 + perf
   breach now stack against shipping on this hardware).
+- CA-44 (#66 VERDICT: PATHOLOGY-FIRST, memo /Users/caimlas/kvq-audit/w2-66-verdict.md, lane
+  deleg_b671acb6): tier-1 (VRAM-only, no store publish) at 127.5K = 20.5 t/s = PARITY with q8
+  (20.47) on the SAME AMD SIMT kernels -> hardware fit EXONERATED as the main cause; store host
+  path free at decode (0 H2D, 0 selread, 0.3ms sync/64tok) -> plumbing exonerated. The 0.072x is
+  tier-2 graph's O(n_coarse) per-token re-scan: slope ~4.1 ms/token per 1K published rows
+  (76/128/179ms at 8K/16K/24K coarse), ~250 us/layer per 1K rows, NOT paid by tier-1. Plus
+  async-publish JOINS make it 3x WORSE at 31K (1.7 vs 5.6 t/s) - join_publish cv-wait serializes.
+  Op-level: 3060 MMA 12-14x faster than R9700 SIMT per launch (second-order: 13.4ms x16 != 675ms).
+  3060 e2e proxy blocked (haru.server holds GPU1 10.6/12GB, board rule respected; op-level used).
+  Fix targets (lane dispatched): (1) store.cpp:1268 poll + :1312-1320 residency/ridx re-resolution
+  -> amortize published prefix; (2) :1979 trig/scatter rebuild + :1958 join cv-wait; (3)
+  kvq-attn-launch/kvq-coarse precise-branch scan cap at resident rows (mind CA-27a dup op-body).
+  V100 has NO banked decode t/s (02b was VRAM-tier-only). NVIDIA story survives; fix is arch-neutral.
+  #40 lead-snap fix + #65 posmask IMA queued AFTER #66 lane (same files - serialized to avoid
+  worktree collisions).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
