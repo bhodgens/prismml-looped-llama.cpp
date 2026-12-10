@@ -1094,6 +1094,9 @@ int64_t llama_kvcond_bind(llama_context * ctx_tgt, llama_context * ctx_dft,
     const size_t k_plane  = (size_t) kv_size * k_src->ne[0] * ggml_element_size(k_src);
     const size_t v_plane  = (size_t) kv_size * v_src->ne[0] * ggml_element_size(v_src);
     const size_t k_row    = (size_t) k_src->ne[0] * ggml_element_size(k_src);
+    // cell-major (FA on): one contiguous row per cell. element-major (FA off,
+    // v_trans): element j of every cell in a row of kv_size elements (see the
+    // cpy_v / state_write offsets in llama-kv-cache.cpp)
     const size_t v_row    = v_trans ? ggml_element_size(v_src)
                                     : (size_t) v_src->ne[0] * ggml_element_size(v_src);
     const size_t v_stride = v_trans ? (size_t) kv_size * ggml_element_size(v_src) : v_row;
