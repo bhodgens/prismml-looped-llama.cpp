@@ -170,13 +170,17 @@ Command lines (policy corrected 2026-12-09: rms-guard (c867e0fd5) + reuse fix (2
 retired the -fa-off mandate at T>=2 - ws55 re-gate T=3+MTP with -fa on + BATCH_INVARIANT =
 17/20, 0 pos-0 poisons, 92/92 crash-arm clean; the WS40 cascade condition is CLOSED (issues
 #1/#5/#6 resolved). Ship = -fa on + MTP everywhere at this table; MTP LEGACY route default
-(issue #37 staged opt-in pending multi-position feedback fix); n_max: 2 on V100 (ws73),
-3 on AMD (ws78); add `-ctk q8_0 -ctv q8_0` when KV-bound):
+(issue #37 r2 merged c09e31ea2-era: staged feedback-row fix + STAGED=2 block arm, ship-model
+A/B pending ws81); n_max: 2 on V100 (ws73), 3 on AMD (ws78); add `-ctk q8_0 -ctv q8_0` when
+KV-bound. RECOMMENDED CODING DEFAULT (ws79, validated): T=1 with --reasoning-budget 4096 -
+medium-40 37/40 vs 28 free-think (+9/0, p=0.0039; seed-43 replicate 36/40), easy-75 73/75
+no regression; mean output tokens 4819->3309 on medium (-31%), easy arm mean 1002:
 
 ```
-# T=1 (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
+# T=1 + coding default --reasoning-budget 4096 (add it to any pass count for coding traffic)
+# (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
 env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 \
-  llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
+  llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf --reasoning-budget 4096 \
   -ngl 999 --flash-attn on --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
 # T=2 SHIP (-fa on + MTP, 63.1 t/s V100, 72/75 ws62):

@@ -33,7 +33,7 @@
 > Medium-40 thinking matrix (ws72, 7/8 arms): depth is null with thinking off too (T=1 33 vs
 > T=3 30, p=0.45) AND --reasoning-budget 4096 at T=1 scores 37/40 - +9/0 vs free thinking
 > (p=0.0039), the campaign's first significant quality result, and it needs no loop at all.
-> Budget curve (ws79, T=1 medium-40): 2048=30, 4096=37, 6144=37, 8192=36 - plateau from ~4k; best config T=1 + --reasoning-budget 4096 (or think-off 33 for max speed).
+> Budget curve (ws79, T=1 medium-40): 1024=23, 2048=30, 3072=34, 4096=37, 6144=37, 8192=36, 10240=38, 12288=37 (seed-43 replicate 36) - plateau from 4096 up; easy-75 regression gate PASSED (73/75 vs 70 baseline); validated coding default: T=1 --reasoning-budget 4096 (docs/looped-deployment.md).
 > Issue #19 (loop LoRAs loaded but not applied by the graph): FIXED, merged 8deeeddc5
 > (2026-12-07). All /20 quality rows are adapter-null and superseded by the ws59/ws62
 > n=75 tables.
