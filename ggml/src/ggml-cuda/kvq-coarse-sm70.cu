@@ -422,13 +422,17 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
 // over the tile rows (one online pass per block, s_al carries the alpha to the V threads); the
 // P column is written by the same thread (sole writer of s_p[n]); V: (column, dim) cells strided,
 // rows ascending, one partial rescale per tile via s_al.
-template <int KVQ_D, int N, int NTH_P, bool ATTN, bool RES, bool MS>
+// TILE: rows per smem tile (the gh #66 fix: D=256 with N=16 needs 65416 B of LDS at TILE=64,
+// over the 64 KiB cap -> HSA invalid-allocation at dispatch; TILE=32 fits, the online pass is
+// per rows_blk block so the partial semantics are unchanged, the per-tile pair sums re-group)
+template <int KVQ_D, int N, int NTH_P, int TILE, bool ATTN, bool RES, bool MS>
 static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args a0, const kvq_src src, const int part0, const int rows_blk) {
 #if KVQ_SIMT_AVAILABLE
     constexpr int KVQ_LDT_P  = KVQ_D + 2; // halfes per f16 tile row (the SIMT bank-spread pad)
     constexpr int KVQ_Q8_ROW = (KVQ_D/QK8_0)*sizeof(block_q8_0);
     constexpr int NCELL      = N*KVQ_D;   // phase-V output cells
     constexpr int MAXACC     = (NCELL + NTH_P - 1)/NTH_P; // per-thread V accumulators (<= 16)
+    constexpr int LDP_P      = TILE + 8;  // P tile row pitch (the TILE twin of KVQ_LDP)
     static_assert(N <= NTH_P && MAXACC <= 16, "bad precise thread count");
 
     const int bx   = blockIdx.x;
@@ -459,12 +463,12 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
 
     extern __shared__ __align__(16) char kvq_smem[];
     half  * s_q    = (half *) kvq_smem;                // [N][KVQ_LDT_P]
-    half  * s_tile = s_q + N*KVQ_LDT_P;                // [T][KVQ_LDT_P] f16 (K, then V)
-    half  * s_p    = s_tile + KVQ_T*KVQ_LDT_P;         // [N][KVQ_LDP]
-    float * s_log  = (float *) (s_p + N*KVQ_LDP);      // [T][N]
-    float * s_al   = (float *) (s_log + KVQ_T*N);      // [N] rescale alpha of the tile
-    int   * s_row  = (int *) (s_al + N);               // [T] logical row of each tile row
-    char  * s_st   = (char *) ((((uintptr_t) (s_row + KVQ_T)) + 7) & ~(uintptr_t) 7); // [T][KVQ_Q8_ROW] raw q8_0 staging (8B: uint2)
+    half  * s_tile = s_q + N*KVQ_LDT_P;                // [TILE][KVQ_LDT_P] f16 (K, then V)
+    half  * s_p    = s_tile + TILE*KVQ_LDT_P;          // [N][TILE+8]
+    float * s_log  = (float *) (s_p + N*(TILE + 8));   // [TILE][N]
+    float * s_al   = (float *) (s_log + TILE*N);       // [N] rescale alpha of the tile
+    int   * s_row  = (int *) (s_al + N);               // [TILE] logical row of each tile row
+    char  * s_st   = (char *) ((((uintptr_t) (s_row + TILE)) + 7) & ~(uintptr_t) 7); // [TILE][KVQ_Q8_ROW] raw q8_0 staging (8B: uint2)
 
     const char * kbase = src.k + g*src.k_nb2 + a.s*src.k_nb3;
     const char * vbase = ATTN ? src.v + g*src.v_nb2 + a.s*src.v_nb3 : nullptr;
@@ -472,7 +476,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
     // synchronous staging of the tile's raw q8_0 rows (uint2 through registers, CA-14 pattern;
     // the supports_op gate bounds the strides by 8; the row size 136/272 is a multiple of 8)
     auto fetch_q8 = [&](const char * base, const int64_t nb1, const int tr) {
-        const int nr   = min(KVQ_T, r1 - tr);
+        const int nr   = min(TILE, r1 - tr);
         const int nseg = KVQ_Q8_ROW/8;
         for (int e = tid; e < nr*nseg; e += NTH_P) {
             const int r = e / nseg;
@@ -481,8 +485,8 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
         }
     };
     auto dequant_q8 = [&](const int tr) {
-        const int nr = min(KVQ_T, r1 - tr);
-        for (int e = tid; e < KVQ_T*(KVQ_D/QK8_0); e += NTH_P) {
+        const int nr = min(TILE, r1 - tr);
+        for (int e = tid; e < TILE*(KVQ_D/QK8_0); e += NTH_P) {
             const int r  = e / (KVQ_D/QK8_0);
             const int ib = e - r*(KVQ_D/QK8_0);
             half2 * dst = (half2 *) (s_tile + r*KVQ_LDT_P + QK8_0*ib);
@@ -518,10 +522,10 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
 
     fetch_q8(kbase, src.k_nb1, r0);
 
-    for (int tr = r0; tr < r1; tr += KVQ_T) {
-        const int nr = min(KVQ_T, r1 - tr);
+    for (int tr = r0; tr < r1; tr += TILE) {
+        const int nr = min(TILE, r1 - tr);
         __syncthreads(); // everything of the previous iteration done; the staged K tile published
-        if (tid < KVQ_T) {
+        if (tid < TILE) {
             const int sr = tr + tid;
             int row = -1;
             if (sr < r1) {
@@ -581,7 +585,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
             z = z*alpha + zs;
             if (ATTN) {
                 for (int rr = 0; rr < nr; ++rr) {
-                    s_p[n*KVQ_LDP + rr] = __float2half_rn(kvq_exp2_to(s_log[(int64_t) rr*N + n], mx));
+                    s_p[n*LDP_P + rr] = __float2half_rn(kvq_exp2_to(s_log[(int64_t) rr*N + n], mx));
                 }
                 s_al[n] = alpha;
             }
@@ -597,7 +601,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
                 const int n  = e / KVQ_D;
                 const int cc = e - n*KVQ_D;
                 const int k  = e / NTH_P;
-                const half * pcol = s_p + n*KVQ_LDP;
+                const half * pcol = s_p + n*LDP_P;
                 if (s_al[n] != 1.0f) {
                     acc[k] *= s_al[n];
                 }
@@ -607,11 +611,11 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
                 }
             }
             // s_st is free again (every thread passed the dequant barrier): stage K of the next tile
-            if (tr + KVQ_T < r1) {
-                fetch_q8(kbase, src.k_nb1, tr + KVQ_T);
+            if (tr + TILE < r1) {
+                fetch_q8(kbase, src.k_nb1, tr + TILE);
             }
-        } else if (tr + KVQ_T < r1) {
-            fetch_q8(kbase, src.k_nb1, tr + KVQ_T);
+        } else if (tr + TILE < r1) {
+            fetch_q8(kbase, src.k_nb1, tr + TILE);
         }
     }
 
@@ -645,12 +649,31 @@ static size_t kvq_coarse_simt_smem(const kvq_args & a, const bool attn) {
         + (size_t) KVQ_NBUF*ld_st*sizeof(uint32_t) + (size_t) KVQ_NBUF*a.L*KVQ_T*sizeof(half);
 }
 
-template <int KVQ_D, int N>
-static size_t kvq_precise_simt_smem() {
+template <int KVQ_D, int N, int TILE>
+static constexpr size_t kvq_precise_simt_smem() {
     constexpr int KVQ_LDT_P  = KVQ_D + 2;
     constexpr int KVQ_Q8_ROW = (KVQ_D/QK8_0)*sizeof(block_q8_0);
-    return N*KVQ_LDT_P*sizeof(half) + KVQ_T*KVQ_LDT_P*sizeof(half) + N*KVQ_LDP*sizeof(half)
-        + (size_t) KVQ_T*N*sizeof(float) + N*sizeof(float) + KVQ_T*sizeof(int) + 8 + (size_t) KVQ_T*KVQ_Q8_ROW; // +8: s_st 8B rounding
+    return N*KVQ_LDT_P*sizeof(half) + TILE*KVQ_LDT_P*sizeof(half) + N*(TILE + 8)*sizeof(half)
+        + (size_t) TILE*N*sizeof(float) + N*sizeof(float) + TILE*sizeof(int) + 8 + (size_t) TILE*KVQ_Q8_ROW; // +8: s_st 8B rounding
+}
+
+// gh #65/#66: RDNA LDS is hard-capped at 64 KiB (the probe: optin = sharedMemPerBlock = 65536,
+// and kvq_set_smem is a HIP no-op). D=256 N=16 asks 65672 B at TILE=64 -> dispatch aborts with
+// HSA invalid-allocation (the gh #65 IMA), so halve the tile until the footprint fits. The
+// online softmax is per rows_blk block with a rescale per tile, so smaller tiles keep the same
+// partial semantics; only shapes that could never launch change (TILE=64 kept when it fits).
+// CUDA keeps TILE=64: NVIDIA opts in up to smpbo and the shipped e2e numerics ride that path.
+template <int KVQ_D, int N>
+static constexpr int kvq_precise_simt_tile() {
+#if defined(GGML_USE_HIP)
+    // the dispatch adds the kernel's static shared (256 B here) to the dynamic request: keep a 1 KiB margin
+    constexpr size_t lds_cap = 64*1024 - 1024;
+    if (kvq_precise_simt_smem<KVQ_D, N, 64>() <= lds_cap) return 64;
+    if (kvq_precise_simt_smem<KVQ_D, N, 32>() <= lds_cap) return 32;
+    return 16;
+#else
+    return KVQ_T;
+#endif
 }
 
 // precise threads: one V cell <= 16 per thread (CA-14 R1 register budget), capped at the 1024
@@ -688,8 +711,9 @@ static void kvq_launch_precise_simt(const kvq_args & a, const kvq_src & src, con
         return;
     }
     constexpr int NTH_P = kvq_precise_simt_threads<KVQ_D, N>();
-    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, ATTN, RES, MS>>();
-    kvq_precise_simt<KVQ_D, N, NTH_P, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, kvq_precise_simt_smem<KVQ_D, N>(), stream>>>(a, src, part0, rows_blk);
+    constexpr int TILE  = kvq_precise_simt_tile<KVQ_D, N>();
+    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS>>();
+    kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, kvq_precise_simt_smem<KVQ_D, N, TILE>(), stream>>>(a, src, part0, rows_blk);
 }
 
 // KVQ_SIMT_TIMING=1: cudaEvent split of the coarse vs precise launch groups per call, printed to

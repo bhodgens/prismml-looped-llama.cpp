@@ -3323,7 +3323,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // gate: FA-only, single stream, cache-layout v, no kq_b/v_mla/sinks/soft-cap/
     // posmask - those features have no kvq contract yet (CA-2 keeps posmask
     // orthogonal, dense wins)
-    if (kvq_active() != nullptr && use_flash_attn && !use_posmask && !v_trans &&
+    // gh #66: the host-ring store overrides the posmask gate. In ring mode the KV cells
+    // live in pinned host memory (move_bufs), so the dense FA - posmask or not - pulls the
+    // whole context back over PCIe every token (~4.1 ms/token per 1K cells, the gh #66
+    // slope). The packed node is the only path that reads the device-resident tiers.
+    // LLAMA_KVQ_DENSE_FALLBACK restores the old dense behavior (numerics of the q8-identical
+    // fallback) for the invariance cells.
+    const bool kvq_ring_override = kvq_store != nullptr && kvq_store->ring_tier() &&
+            getenv("LLAMA_KVQ_DENSE_FALLBACK") == nullptr;
+    if (kvq_active() != nullptr && use_flash_attn && (kvq_ring_override || !use_posmask) && !v_trans &&
             kq_b == nullptr && v_mla == nullptr && sinks == nullptr &&
             k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
             n_stream == 1 && !hparams.attn_soft_cap && !cparams.training) {

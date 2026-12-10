@@ -701,6 +701,7 @@ private:
         int32_t n_host   = 0;
         int32_t st_ok    = 0; // decode thread: the host store holds the rows of the positions [n_host, st_ok)
         int32_t rg_ok    = 0; // decode thread: the host ring holds the rows of the positions [n_host, rg_ok)
+        int64_t tb_wm    = -1; // gh #66: the device tail buffer holds [n_coarse, tb_wm) of the ring
         int32_t hc_hi    = 0;
         std::vector<int32_t> page_tab; // chunk -> page, -1: none
         int32_t              n_page = 0;

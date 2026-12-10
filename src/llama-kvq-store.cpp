@@ -658,6 +658,10 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         bufs[b].rkv = ggml_new_tensor_4d(ctx_alias.get(), GGML_TYPE_Q8_0, D, cap_tot, G, 2*n_str);
         GGML_ASSERT(ggml_nbytes(bufs[b].rkv) == (size_t) 2*G*cap_tot*n_str*ROW);
         ggml_format_name(bufs[b].rkv, "kvq_rkv-b%d", (int) b);
+        // gh #65: bind the alias at the start of rkv_h - without this the op reads rkv->data (null)
+        if (ggml_backend_tensor_alloc(buf_dev.get(), bufs[b].rkv, bufs[b].rkv_h->data) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to alias kvq_rkv onto kvq_rkv_h");
+        }
     }
     for (auto & l : layers) {
         l.t.rkv = bufs[l.buf].rkv;
@@ -1312,8 +1316,15 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
         // tier by publish_chunks (T=1 residency), the rest rides the tail window.
         q.rg_ok = p1;
         q.st_ok = p1;
-        tb_lo[0].store(0);
+        // gh #66: the graphs read the tail window [n_coarse, p1) only (published rows
+        // live in kc/vc). While positions continue from the last upload, the device
+        // tail buffer already holds [n_coarse, tb_wm), so push just [tb_wm, p1); any
+        // discontinuity re-uploads the window once. The old full-window upload cost
+        // ~4.1 ms/token per 1K ring cells over the host ring.
+        const int64_t prev = q.tb_wm;
+        tb_lo[0].store(p0 == prev ? prev : std::min<int64_t>(q.n_coarse, p1));
         tb_hi[0].store(p1);
+        q.tb_wm = p1;
         for (auto & l : layers) {
             l.tb_rec = false; // one tail upload per graph, fired by the join trigger
         }
