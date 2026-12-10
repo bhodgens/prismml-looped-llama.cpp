@@ -40,7 +40,7 @@ Fleet: socrates V100 32GB sm_70, CUDA 12/13, NO Triton; per-tree dir ~/git/kvq-e
 - [ggml/src/ggml-cuda/fattn-tile.cu / fattn-mma-f16.cuh:781] existing Volta branches in this fork (style reference)
 - [ggml/src/ggml-cuda/kvq-attn.cuh] seam created by 02a (kvq_args, kvq_attn_supported_cc, sm70 entry)
 - [ggml/src/ggml-cuda/kvq-coarse-sm70.cu] stub created by 02a T3 (this leaf's file)
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:625-989] coarse kernel reference (tile loop, resmap mask, online softmax)
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:625-989] coarse kernel reference (tile loop, resmap mask, online softmax)
 - [ggml/src/ggml-cuda/cp-async.cuh] the sm80 dependency you must NOT call on sm70
 
 ## Interface Contracts (From Parent)

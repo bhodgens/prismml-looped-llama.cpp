@@ -58,8 +58,8 @@ All -inf row -> output 0 semantics: match vendor doc line ("an all -inf row of w
 - [ggml/src/ggml-cpu/ops.cpp] case GGML_OP_FLASH_ATTN_EXT - CPU forward placement pattern
 - [ggml/include/ggml-backend.h:200] posmask capability marker - add kvq twin directly below
 - [ggml/src/ggml-backend.cpp:793] dev_supports_flash_attn_posmask impl - mirror
-- [/Users/caimlas/kvq-survey/llama-kvq-codec.h:34-47] C3 exact signatures
-- [/Users/caimlas/kvq-survey/tests/kvq-ref.h] reference math source (already ported by 00T to tests/)
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-codec.h:34-47] C3 exact signatures
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/tests/kvq-ref.h] reference math source (already ported by 00T to tests/)
 
 ## Interface Contracts (From Parent)
 ### What This Leaf Exposes

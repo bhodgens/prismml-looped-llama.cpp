@@ -45,7 +45,7 @@ the window.
 ## Verified Anchors
 - [ggml/src/ggml-hip/CMakeLists.txt:60-63] glob of ggml-cuda *.cuh/*.cu (no hipify step - posmask findings)
 - [ggml/src/ggml-cuda/cp-async.cuh:7,24-25] CP_ASYNC_AVAILABLE guard (define false under HIP - verify)
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:171-194] mma + cp.async asm sites to shim
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:171-194] mma + cp.async asm sites to shim
 - [ggml/src/ggml-cuda/fattn-mma-f16.cuh] this fork's HIP/RDNA3 branch (style + macro reference)
 - [plans/posmask master Completion row fe25cc4ac..+2] "AMD tile rows" precedent: HIP gate quirks land via amendments
 

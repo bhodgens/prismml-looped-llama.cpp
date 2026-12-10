@@ -18,7 +18,7 @@
 
 ## Goal
 Land the acceptance surface BEFORE any implementation:
-1. Port the vendor CPU reference codec + attention (`/Users/caimlas/kvq-survey/kvq-ref.h`, 317 lines) to
+1. Port the vendor CPU reference codec + attention (`/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-ref.h`, 317 lines) to
    `tests/kvq-ref.h` verbatim-MIT-attributed - this is the correctness oracle for every later leaf and the
    ONLY way to run vendor kvq math on our fleet (no sm_80+ GPU exists here).
 2. Build the teacher-forcing fidelity harness `tests/test-kvq-fidelity.cpp` + `scripts/kvq-fidelity.sh`:
@@ -51,9 +51,9 @@ V, qwen35.cpp:832-835) are already rotated in the prism.hadamard basis - measure
 collapse to near-identity?) with a diagnostic in the harness: report ||F_K - diag||_F / ||F_K||_F on real
 captured chunks.
 
-- /Users/caimlas/kvq-survey/kvq-ref.h - the CPU reference to port (owner: tests/)
-- /Users/caimlas/kvq-survey/llama-kvq-codec.h - C3 signatures (47 lines)
-- /Users/caimlas/kvq-survey/theirs-ggml.h:2585-2700 - C1 op contract doc to mirror in stubs
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-ref.h - the CPU reference to port (owner: tests/)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-codec.h - C3 signatures (47 lines)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/theirs-ggml.h:2585-2700 - C1 op contract doc to mirror in stubs
 - tests/CMakeLists.txt - exec_tests pattern; add targets here only.
 
 ## Verified Anchors
@@ -63,7 +63,7 @@ captured chunks.
 - [scripts/posmask-parity-gpu.sh] - activation-proof + paired-cell scripting pattern to copy
 - [tests/test-flash-attn-posmask.cpp] - stub-header + RED-BY-API pattern to copy
 - [common/arg.cpp:2464] -ctk block - CLI precedent for --kvq flags (03 builds them; you only note)
-- /Users/caimlas/posmask-survey/kvq-algorithm.md (196 lines) - algorithm doc; chunk/prefetch numbers
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md (196 lines) - algorithm doc; chunk/prefetch numbers
 
 ## Interface Contracts (From Parent)
 ### What This Leaf Exposes

@@ -553,11 +553,13 @@ QUALITY BAND (2026-12-08, CA-30/31/33 + owner ruling): status =
 
 | cell | KLD (bar <= 0.005) | top-1 (bar >= 0.99, frozen C5b) | flips | max pre-flip margin (bar <= 12.0) | verdict |
 |---|---|---|---|---|---|
-| whole-model 32K sim, first REAL (CA-30) | 0.004235 PASS | 0.9840 (525 flips; 88% margin-under-1 near-ties) | 525 | 11.60 PASS | frozen bar top-1 >= 0.99 MISSED by 1.6 pts; STOP branch (< 0.90) NOT met |
+| whole-model 32K sim, first REAL (CA-30) | 0.004235 PASS | 0.9840 (525 flips; 88% margin-under-1 near-ties) | 525 | 11.60 PASS | frozen bar top-1 >= 0.99 MISSED by 1.6 pts; STOP branch (< 0.90) NOT met [RE-LABEL 2026-12-10: K2-ONLY cell - the fit never wrote V back, pass 2 attended exact V; see plan/sealkv /Users/caimlas/sealkv-fold-report.md. Fair K2V1 32K: 0.9779 / KLD 0.006156 / 723 flips; best fair +shaping (BMS-K + sink128/window256): 0.9803 / 0.005120] |
 | q8_0-vs-f16 floor, same harness (context) | 0.000760 | 0.9969 | 102 / 32768 | 11.60 | reference |
 
-Owner ruling 2026-12-08: HOLD pending the 128K floor + sim cells on the fast harness
-(range-based sim IO, 3.0x, e2d0ec6ae, CA-33; full-table ETA 2026-12-09 evening). Citation
+Owner ruling 2026-12-09: C5b AMENDED to TOP1_MIN 0.98 (option A, a46bbb5c7), conditional on
+the 128K sim cell >= 0.98 - and, post-v-writeback finding, conditional on the #27 shaping fold
+in the ship path; the 128K cell must run with v-writeback ON. (Supersedes the 2026-12-08 HOLD;
+128K cells ran on the fast harness: range-based sim IO, 3.0x, e2d0ec6ae, CA-33.) Citation
 trap: socrates sim32c/compare32C.txt prints 'gate: PASS' from a placeholder-threshold run -
 the frozen-bars verdict is GATE FAIL at top-1; cite ~/kvq-audit/c5b-evidence.md (CA-31
 bundle), not that file.
@@ -585,7 +587,8 @@ ruling above (HOLD), not missing code.
 
 ### 7.5 kvq upstream/rebase surface (R4; facts: /Users/caimlas/kvq-audit/rebase-surface.md, 2026-12-05, CA-15)
 
-- kvq -> looped-qwen35: 0 expected conflicts. The kvq base (efdcad36c) is 4 commits
+- kvq -> looped-qwen35: 3 expected conflicts, all trivial, resolutions rehearsed (CA-35;
+  the original 0-expected claim was wrong). The kvq base (efdcad36c) is 4 commits
   behind the looped tip and none of the 4 touch kvq-owned files. This is the throwaway
   merge target per R4.
 - kvq -> upstream/prism directly: that is a FULL FORK MERGE, not a kvq rebase (the fork
