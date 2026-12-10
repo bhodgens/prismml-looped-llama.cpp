@@ -359,6 +359,19 @@ static int run_layer1(const std::string & path) {
 
 // --- engine runs + layer 2 --------------------------------------------------
 
+// issue #38: layer-2 pins are host-CPU-arch specific (arm64 NEON vs x86 AVX
+// reduce in different orders), so the manifest is keyed by arch and the rows
+// live in rows-<arch>/. Arch comes from a CMake define (CMAKE_SYSTEM_PROCESSOR);
+// WS_GOLDEN_ARCH overrides it in the test to prove the SKIP path.
+#ifndef LOOPED_GOLDEN_ARCH
+#define LOOPED_GOLDEN_ARCH "unknown"
+#endif
+
+static std::string golden_arch() {
+    const char * env = getenv("WS_GOLDEN_ARCH");
+    return env && *env ? env : LOOPED_GOLDEN_ARCH;
+}
+
 static std::vector<std::string> g_logs;
 
 static void log_capture(enum ggml_log_level level, const char * text, void * user_data) {
@@ -486,8 +499,31 @@ static run_result run_case(const std::string & model_path, int T, bool thinking)
 
 static int run_layer2(const std::string & pins_path) {
     json p = jload(pins_path);
+    const std::string arch = golden_arch();
+
+    // issue #38: pick the pin set generated for this CPU arch; a host with no
+    // matching set cannot reproduce the rows bit-exactly -> SKIP, not FAIL.
+    const json * arch_set = nullptr;
+    if (p.contains("arches") && p["arches"].contains(arch)) {
+        arch_set = &p["arches"][arch];
+    }
+    if (!arch_set) {
+        std::string have;
+        if (p.contains("arches")) {
+            for (auto it = p["arches"].begin(); it != p["arches"].end(); ++it) {
+                if (!have.empty()) {
+                    have += ", ";
+                }
+                have += it.key();
+            }
+        }
+        printf("SKIP issue #38: no layer-2 pin set for arch '%s' (generated for: %s)\n",
+               arch.c_str(), have.empty() ? "none" : have.c_str());
+        return 77;
+    }
+    const json & pin_cases = (*arch_set)["cases"];
     const std::filesystem::path rows_dir =
-        std::filesystem::path(pins_path).parent_path() / "rows";
+        std::filesystem::path(pins_path).parent_path() / ("rows-" + arch);
 
     struct pin_case { const char * name; const char * fixture; int T; bool thinking; };
     const std::vector<pin_case> cases = {
@@ -501,7 +537,7 @@ static int run_layer2(const std::string & pins_path) {
 
     for (const auto & pc : cases) {
         const json * want = nullptr;
-        for (const auto & c : p["cases"]) {
+        for (const auto & c : pin_cases) {
             if (c["name"] == pc.name) {
                 want = &c;
                 break;
@@ -659,7 +695,12 @@ int main(int argc, char ** argv) {
     g_mix = argv[5];
     g_loop = argv[6];
     run_layer1(argv[2]);
-    run_layer2(argv[3]);
+    const int l2 = run_layer2(argv[3]);
+    if (l2 == 77 && fails == 0) {
+        printf("issue #20 golden harness: layer 1 passed, layer 2 SKIP (arch %s)\n",
+               golden_arch().c_str());
+        return 77;
+    }
     printf("issue #20 golden harness: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }

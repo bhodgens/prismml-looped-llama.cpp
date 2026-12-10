@@ -16,12 +16,12 @@
 >
 > **Status (2026-12-09): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
 > live (#19 fixed, 8deeeddc5); MTP drafts on the legacy route by default (#21 staged route
-> regressed acceptance - see issue #37; opt back in with LLAMA_MTP_STAGED=1).**
+> regressed acceptance - issue #37 closed by ws81: legacy route is final).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
-> Radeon R9700 (gfx1201) MTP-off ladder measured at 818a39c: 57.2 / 56.3 / 32.6 / 20.8
-> (stock->T=3, ws71; the 126/92/75 PT-planar-era rows are retired, MTP cells re-measuring);
-> Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
+> Radeon R9700 (gfx1201) 57.2 vanilla -> **80.2 / 64.2 / 57.0** tg cli (MTP 1.4-2.5x,
+> legacy route, ws78 @ 6a36275 - supersedes retired PT-planar rows; pp ladder
+> 1233/1191/875/701 at ws71); Strix Halo iGPU 28.3 -> 47 / 38 / 32. LiveCodeBench
 > (18 easy, 2 medium) n=20, executed-test grading: V100 vanilla 16/20, looped T=3+MTP
 > 17/20 on the fixed binary (ws55/ws56); Strix same-build ladder 18/18/17/17 (vanilla->T=3, no MTP) and
 > 16/15 with MTP (ws57, adapter-null) - retired. n=75 easy quality ladder: the ws59
@@ -30,6 +30,10 @@
 > T=2 72, T=3 72 vs LoRA-off anchors 68-70 (all /75; easy tier saturated at 96%, so no
 > single cell is significant; medium-40 (ws63) verdict: depth FLAT (T=1 28 / T=2 30 / T=3 29
 > of 40) but LoRA-live at T=3 beats LoRA-off by +5 (24->29, p=0.063) - the adapter is the win).
+> Medium-40 thinking matrix (ws72, 7/8 arms): depth is null with thinking off too (T=1 33 vs
+> T=3 30, p=0.45) AND --reasoning-budget 4096 at T=1 scores 37/40 - +9/0 vs free thinking
+> (p=0.0039), the campaign's first significant quality result, and it needs no loop at all.
+> Budget curve (ws79, T=1 medium-40): 1024=23, 2048=30, 3072=34, 4096=37, 6144=37, 8192=36, 10240=38, 12288=37 (seed-43 replicate 36) - plateau from 4096 up; easy-75 regression gate PASSED (73/75 vs 70 baseline); validated coding default: T=1 --reasoning-budget 4096 (docs/looped-deployment.md).
 > Issue #19 (loop LoRAs loaded but not applied by the graph): FIXED, merged 8deeeddc5
 > (2026-12-07). All /20 quality rows are adapter-null and superseded by the ws59/ws62
 > n=75 tables.

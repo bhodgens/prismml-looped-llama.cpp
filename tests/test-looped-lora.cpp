@@ -12,9 +12,13 @@
 //      are actually selected per pass)
 //   E. the load-time proof line 'loop lora: core=24 coda=12 ...' is emitted
 //      (tiny geometry: 4 core slots x 6 families + 2 coda slots x 6)
+//   G. issue #2 O3 gain knob: T=1 is gain-invariant (bit-identical sweep),
+//      gain=1.0/unset are identical, T>=2 outputs move with gain, and a
+//      garbage value falls back to 1.0
 // The in-graph coverage kill-circuit (every loaded family must be applied)
 // is a GGML_ASSERT in the shared builders: a violation aborts these runs.
 
+#include "common.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -68,8 +72,18 @@ struct run_result {
     std::vector<llama_token> gen; // greedy continuation
 };
 
+static run_result run_case_dev(const char * model_path, int T, bool disable_lora, int n_gen, bool cpu_only);
+
 // one deterministic run: prefill PROMPT, capture logits, greedy-decode N more
+// issue #38: gates A-G compare two runs on THIS machine for bit-equality, so
+// they must not depend on the default backend choice: pin CPU + 1 thread
+// (pattern: test-looped-golden / test-looped-mtp cpu_devs). GPU coverage is a
+// separate non-bit smoke below.
 static run_result run_case(const char * model_path, int T, bool disable_lora, int n_gen) {
+    return run_case_dev(model_path, T, disable_lora, n_gen, /*cpu_only=*/true);
+}
+
+static run_result run_case_dev(const char * model_path, int T, bool disable_lora, int n_gen, bool cpu_only) {
     run_result out;
 
     if (disable_lora) {
@@ -79,6 +93,17 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     }
 
     llama_model_params mparams = llama_model_default_params();
+    static ggml_backend_dev_t cpu_devs[2] = { nullptr, nullptr };
+    if (cpu_only) {
+        if (!cpu_devs[0]) {
+            cpu_devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        if (cpu_devs[0]) {
+            cpu_devs[1] = nullptr;
+            mparams.devices = cpu_devs;
+        }
+        mparams.n_gpu_layers = 0;
+    }
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     if (model == nullptr) {
         fprintf(stderr, "FAIL run_case: model load failed for %s\n", model_path);
@@ -89,6 +114,10 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx     = 64;
     cparams.n_batch   = 32;
+    if (cpu_only) {
+        cparams.n_threads = 1;         // fixed reduction order for bit-exact gates
+        cparams.n_threads_batch = 1;
+    }
 
     char tbuf[16];
     snprintf(tbuf, sizeof(tbuf), "%d", T);
@@ -135,6 +164,27 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     llama_free(ctx);
     llama_model_free(model);
     return out;
+}
+
+// issue #2 O3: gain arms. run_case reads env per graph build, so set/unset
+// around the call (same shape as the LLAMA_LOOPED_PASSES knob).
+static run_result run_gain(const char * model_path, int T, const char * gain, int n_gen) {
+    if (gain) {
+        setenv("LLAMA_LOOPED_LORA_GAIN", gain, 1);
+    } else {
+        unsetenv("LLAMA_LOOPED_LORA_GAIN");
+    }
+    run_result r = run_case(model_path, T, false, n_gen);
+    unsetenv("LLAMA_LOOPED_LORA_GAIN");
+    return r;
+}
+
+static double logits_l1(const float * a, const float * b, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; i++) {
+        s += std::fabs((double) a[i] - (double) b[i]);
+    }
+    return s;
 }
 
 int main(int argc, char ** argv) {
@@ -216,6 +266,25 @@ int main(int argc, char ** argv) {
     CHECK_BOOL("B disabled_env T=3 == mixer-only T=3 bits",
             logits_equal(nz_t3d.logits.data(), mix_t3.logits.data(), (int) nz_t3d.logits.size()), true);
 
+    // issue #38 GPU-path smoke: the kill-switch must also work on the default
+    // device, but only as a functional check - cross-backend bit-equality is
+    // NOT the contract (CUDA FA/norm instances differ by ULPs), which is why
+    // gates A-G above now run CPU-pinned.
+    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        run_result nz_t2_gpu  = run_case_dev(nz, 2, false, 8, /*cpu_only=*/false);
+        run_result nz_t2d_gpu = run_case_dev(nz, 2, true, 8, /*cpu_only=*/false);
+        run_result mix_t2_gpu = run_case_dev(mixer, 2, false, 8, /*cpu_only=*/false);
+        const int nvg = (int) nz_t2_gpu.logits.size();
+        CHECK_BOOL("B-gpu smoke: lora live on GPU path (nz != disabled)",
+                logits_differ(nz_t2_gpu.logits.data(), nz_t2d_gpu.logits.data(), nvg), true);
+        const double d = logits_l1(nz_t2d_gpu.logits.data(), mix_t2_gpu.logits.data(), nvg);
+        printf("GPU-path smoke: kill-switch L1 vs mixer-only = %.9f\n", d);
+        CHECK_BOOL("B-gpu smoke: disabled_env T=2 near mixer-only (non-bit)", d < 1e-2, true);
+        CHECK_BOOL("B-gpu smoke: disabled_env gen tokens == mixer-only", nz_t2d_gpu.gen == mix_t2_gpu.gen, true);
+    } else {
+        printf("GPU-path smoke: no GPU backend, skipped\n");
+    }
+
     // C: T=1 stays LoRA-free (reference windows: core p>=1, coda T>1)
     CHECK_BOOL("C nonzero T=1 == zero T=1 bits",
             logits_equal(nz_t1.logits.data(), zero_t1.logits.data(), (int) nz_t1.logits.size()), true);
@@ -233,6 +302,53 @@ int main(int argc, char ** argv) {
     // is a lora effect; on zero adapters T=2 == T=3 stays identity-ish)
     CHECK_BOOL("D nonzero T=3 != zero T=3 (lora live at T=3 too)",
             logits_differ(nz_t3.logits.data(), zero_t3.logits.data(), (int) nz_t3.logits.size()), true);
+
+    // G (issue #2 O3): LoRA gain knob.
+    // G1: T=1 is gain-invariant by construction (core p>=1 gated, coda T>1):
+    //     sweep arms must be bit-identical to the unset-gain T=1 run.
+    run_result nz_t1_g05 = run_gain(nz, 1, "0.5", 8);
+    run_result nz_t1_g20 = run_gain(nz, 1, "2.0", 8);
+    const int nvp = (int) nz_t1.logits.size();
+    CHECK_BOOL("G1 T=1 gain=0.5 == T=1 gain-unset bits",
+            logits_equal(nz_t1_g05.logits.data(), nz_t1.logits.data(), nvp), true);
+    CHECK_BOOL("G1 T=1 gain=2.0 == T=1 gain-unset bits",
+            logits_equal(nz_t1_g20.logits.data(), nz_t1.logits.data(), nvp), true);
+    CHECK_BOOL("G1 T=1 gain arms greedy tokens == unset",
+            nz_t1_g05.gen == nz_t1.gen && nz_t1_g20.gen == nz_t1.gen, true);
+
+    // G2: unset == explicit 1.0 (default is a no-op multiplier)
+    run_result nz_t2_g10 = run_gain(nz, 2, "1.0", 8);
+    CHECK_BOOL("G2 T=2 gain=1.0 == gain-unset bits",
+            logits_equal(nz_t2_g10.logits.data(), nz_t2.logits.data(), nvp), true);
+
+    // G3: T>=2 output changes with gain (nonzero-LoRA fixture)
+    run_result nz_t2_g05 = run_gain(nz, 2, "0.5", 8);
+    run_result nz_t2_g20 = run_gain(nz, 2, "2.0", 8);
+    run_result nz_t3_g20 = run_gain(nz, 3, "2.0", 8);
+    CHECK_BOOL("G3 T=2 gain=0.5 != gain-unset bits",
+            logits_differ(nz_t2_g05.logits.data(), nz_t2.logits.data(), nvp), true);
+    CHECK_BOOL("G3 T=2 gain=2.0 != gain-unset bits",
+            logits_differ(nz_t2_g20.logits.data(), nz_t2.logits.data(), nvp), true);
+    CHECK_BOOL("G3 T=3 gain=2.0 != gain-unset bits",
+            logits_differ(nz_t3_g20.logits.data(), nz_t3.logits.data(), nvp), true);
+
+    // G4: direction/magnitude sanity - delta scales ~linearly with gain, so
+    // distance(|1-0.5| = |2.0-1.0| = 0.5) is near-equal and both clearly
+    // exceed the near-identity arm |1-1.05|.
+    run_result nz_t2_g105 = run_gain(nz, 2, "1.05", 8);
+    const double d05  = logits_l1(nz_t2_g05.logits.data(),  nz_t2.logits.data(), nvp);
+    const double d20  = logits_l1(nz_t2_g20.logits.data(),  nz_t2.logits.data(), nvp);
+    const double d105 = logits_l1(nz_t2_g105.logits.data(), nz_t2.logits.data(), nvp);
+    printf("G4 L1 vs gain=1: 0.5->%.6f 2.0->%.6f 1.05->%.6f\n", d05, d20, d105);
+    CHECK_BOOL("G4 gain=2.0 further from 1.0 than gain=1.05", d20 > d105, true);
+    CHECK_BOOL("G4 gain=0.5 further from 1.0 than gain=1.05", d05 > d105, true);
+    // 0.5 and 2.0 are equal-distance multiplier arms; linear regime -> same order
+    CHECK_BOOL("G4 gain=0.5 and 2.0 same order of divergence", d05 * 0.2 < d20 && d20 * 0.2 < d05, true);
+
+    // G5: a bad gain value falls back to 1.0 (warn + ignore), never breaks the run
+    run_result nz_t2_bad = run_gain(nz, 2, "not-a-number", 8);
+    CHECK_BOOL("G5 T=2 gain=garbage == gain-unset bits",
+            logits_equal(nz_t2_bad.logits.data(), nz_t2.logits.data(), nvp), true);
 
     // issue #23: the three overlay weight-norm sites (ws norm_s/norm_a, mixer
     // norm) normalize at 1e-5 like the reference (plugin.zig:668-669,699); the
@@ -252,6 +368,39 @@ int main(int argc, char ** argv) {
         }
     }
     CHECK_BOOL("P23 all three overlay norm sites route via 1e-5", overlay_sites, 3);
+
+    // issue #15: init from unparsed common_params must not blow up the output/
+    // threadpool sizing. Before the fix this aborted with a ~16 TB allocation
+    // (n_threads = -1 sentinel reaches ggml_threadpool_new_impl unchecked).
+    {
+        common_params p15;                    // struct defaults only, no CLI parsing
+        p15.model.path = zero;
+
+        common_init_result_ptr init15(common_init_from_params(p15));
+        llama_context * ctx15 = init15 ? init15->context() : nullptr;
+        CHECK_BOOL("I15 common_init_from_params without arg parsing succeeds", ctx15 != nullptr, true);
+
+        if (ctx15) {
+            // buffer sanity: batch sizing stayed bounded by the tiny model
+            // capacity (fixture n_ctx_train = 64), not the raw 2048 default
+            const uint32_t nb15 = llama_n_batch(ctx15);
+            CHECK_BOOL("I15 n_batch derived from model capacity", nb15 >= 1 && nb15 <= 64, true);
+
+            llama_token t15[4] = { 1, 2, 3, 4 };
+            llama_batch b15 = llama_batch_get_one(t15, 4);
+            bool ok15 = llama_decode(ctx15, b15) == 0;
+            CHECK_BOOL("I15 decode after unparsed init", ok15, true);
+            if (ok15) {
+                const int nvp15 = (int) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx15)));
+                const float * lg15 = llama_get_logits_ith(ctx15, 3);
+                bool finite15 = lg15 != nullptr;
+                for (int i = 0; finite15 && i < nvp15; i++) {
+                    finite15 = std::isfinite(lg15[i]);
+                }
+                CHECK_BOOL("I15 logits finite after unparsed init", finite15, true);
+            }
+        }
+    }
 
     printf("issue #19 loop-lora gates: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;

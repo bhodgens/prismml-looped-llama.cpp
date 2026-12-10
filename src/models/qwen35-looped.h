@@ -88,6 +88,9 @@ int loop_proj_bit_of(const char * proj);
 // so T=1 stays LoRA-free and the T=1 == stock identity survives #19.
 struct loop_lora_ctx {
     const std::unordered_map<std::string, loop_proj_lora> * by_proj = nullptr;
+    // issue #2 O3: per-family runtime gain, multiplied into l.scale at apply.
+    // 1.0 = no change (bit-exact default); read per graph build from env.
+    float gain = 1.0f;
     int p_idx = -1;    // >=0 with a live core pass-gate
     int rem_idx = -1;
     int max_slot = 0;  // row clamp, spec section 3 (T_max - 2)

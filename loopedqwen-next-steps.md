@@ -55,10 +55,33 @@ supersede it:
    resolve it statistically - 72/75 = 96% pass is saturated." All deltas are still within
    n=75 jitter (sign-test p = 0.219-0.688; no cell significant). ws58's seed-jitter +1-2 at
    n=20 and ws57's "depth COSTS quality" read are both superseded by the n=75 tables.
-   DECISIVE NEXT: medium-40 ladder (ws63, RUNNING) on the unsaturated medium tier decides
-   significance. Ship default is LoRAs-live (kill-switch env LLAMA_LOOPED_DISABLE_LORA=1;
+   DECISIVE NEXT (LANDED 2026-12-09): medium-40 ladder ws63 FINAL - depth FLAT by the
+   pre-registered rule (X1 T=1 28 / X3 T=2 30 / X2 T=3 29 / X4 T=3-LoRAoff 24 of 40; net
+   depth +1/+2), but LoRA-live at T=3 beats LoRA-off T=3 by +5 (24->29, p=0.063) and T=3's
+   wins over T=1 were all 8192-cap truncation conversions (0 new capability). Headline: the
+   adapter is the win, extra passes are marginal. Oracle-router bound: 32/40 (issue #35).
+   Ship default is LoRAs-live (kill-switch env LLAMA_LOOPED_DISABLE_LORA=1;
    proof line at -v: "loop lora: core=96 coda=72 gated=yes disabled_env=0").
    Reports: /Users/caimlas/loopedqwen-ws59-n75.md, /Users/caimlas/loopedqwen-ws62-reladder.md.
+9. SPEED/ROUTE STATE (2026-12-09): R9700 measured at HEAD (ws71/ws78): pp ladder
+   1233/1191/875/701 (stock->T=3); MTP-on tg 80.2/64.2/57.0 = 1.43-2.45x (T=3+MTP ~= vanilla
+   speed - first card where deep looping is speed-free). PT-planar 126/92/75 rows retired.
+   MTP route: LEGACY is the ship default (cb8e20715) - staged (#21/#37) fails the tau bar on
+   the ship model (1.36 vs 3.19; p_pos>=1 degenerate; basis fix 6a3627510 partial, issue #37
+   open for the self-feedback leg). draft_n: 2 on V100, 3 on AMD (tails are card-specific).
+   Draft-skip: neutral, not a lever (ws56 + ws78). Thinking/budget ladders ws72/ws75 running
+   on socrates GPU0; staged-MTP triage full data: /Users/caimlas/loopedqwen-ws73-stagedtriage.md.
+   Reports: loopedqwen-ws71-r9700.md, loopedqwen-ws78-amdmtp.md.
+10. THINKING/BUDGET FINAL (ws72, 2026-12-09, 7/8 arms, medium-40 @ cb8e20715): depth adds
+   nothing once thinking is off (A2 T1-off 33 vs A4 T3-off 30, p=0.45) - the depth-quality
+   chapter closes FLAT in both thinking regimes. The winner lever is the in-tree reasoning
+   budget: B2 T1+budget4096 = 37/40, +9 net / 0 losses vs free-think A1 (p=0.0039) - first
+   significant quality result of the campaign, zero code, server flag only. B1 (budget 2048)
+   ~= think-off cost/quality; B3 budget2048-at-T3 = 32. Ship-config recommendation:
+   T=1 --reasoning-budget 4096 for quality-max coding; T=1 think-off for latency; looping
+   (T>=2) for adapter-fidelity/latent-value cases, not for quality uplift. B4 (T3+budget4096)
+   pending - stacking check only, don't block on it. Reports:
+   /Users/caimlas/loopedqwen-ws72-final.md, issues #33/#36.
 Unchanged: the ship-flag table's CUDA/Metal decode rows, converter gates,
 and the defect-history sections remain accurate.
 
@@ -288,8 +311,11 @@ Do not push without it.
 Issues #1-#6 on bhodgens/prismml-looped-llama.cpp, all OPEN:
 1. MTP acceptance collapse at T>=2 long gens - CUDA channel CLOSED by the
    -fa off policy (flat curves); kept open as regression tracker.
-2. Ternary adapter recalibration on the n=20 harness - mixer-recal demoted
-   (FA artifact, ws32); low priority.
+2. Ternary adapter recalibration - CLOSED 2026-12-10 (issue #2): O0 re-adjudication
+   on the LoRA-live binary, 20 paired medium-40 cells: recal ckpt_200 net -2 vs ship
+   adapter (p=0.50) -> NEUTRAL CONFIRMED, do-not-ship stands on valid evidence; O1
+   retrain not recommended (plan docs/adapter-recal-plan.md K1). Revisit only for a
+   task-driven (RLVR/LCB-signal) adapter objective. Report /Users/caimlas/loopedqwen-o0-report.md.
 3. llama-bench: -t 0 asserts on ROCm builds - tooling, open.
 4. ggml-hip: flaky pq2_0 MUL_MAT on RDNA (test-backend-ops) - tooling,
   open, not a looped ship blocker.

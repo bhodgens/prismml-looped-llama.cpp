@@ -13,6 +13,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -574,13 +575,26 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(c
         // issue #21: staged-hidden draft (head consumes the looped final hidden
         // staged over embd_state, no nextn block re-run). ws73 measured draft
         // acceptance collapse on the ship model (tau 2.3 -> 1.18, tg -50%):
-        // wrong hidden basis for the calibrated head. Default = legacy route;
-        // LLAMA_MTP_STAGED=1 opts in pending the norm-basis fix.
+        // the published hidden was post output_norm, the head wants pre
+        // (issue #37, fixed: STAGED=1 now publishes the pre-norm row). Default
+        // stays legacy until the ws78 ship-model A/B clears the tau bar.
+        // issue #37 round 2 (ws78): STAGED=1 still fails the bar (tau 1.36 vs
+        // 3.19, p_pos2 0.000) - the blockless head is miscalibrated on the
+        // block-trained ship sidecar and its feedback row was off-basis.
+        // STAGED=2 keeps the trunk pre-norm publication but routes the draft
+        // through the stock block graph (legacy math, calibrated feedback).
         // read per build, not static: the gate tests A/B both routes in-process
         const char * se = getenv("LLAMA_MTP_STAGED");
-        const bool staged_on = se && atoi(se) != 0;
+        const bool staged_on = se && atoi(se) == 1;
         if (staged_on) {
             return std::make_unique<graph_mtp>(*this, params, /*from_staged_hidden=*/ true);
+        }
+        if (se && atoi(se) == 2) {
+            static bool logged2 = false;
+            if (!logged2) {
+                logged2 = true;
+                LLAMA_LOG_INFO("%s: mtp draft: block graph on pre-norm staged hidden (issue #37 r2)\n", __func__);
+            }
         }
         return llama_model_qwen35::build_arch_graph(params);
     }
@@ -650,6 +664,36 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // T=1 == stock identity holds with loras live.
     const bool lora_disabled_env = m.loop_lora_disabled_env;
     const bool lora_live = !lora_disabled_env && passes > 1;
+
+    // issue #2 O3: per-family LoRA gain. Read per build (LLAMA_MTP_STAGED
+    // pattern) so gate tests A/B arms in-process. Global LLAMA_LOOPED_LORA_GAIN,
+    // per-family LLAMA_LOOPED_LORA_GAIN_CORE/_CODA override it. 1.0 (unset or
+    // unparseable) keeps the graph bit-identical to pre-O3; T=1 attaches no ctx
+    // at all (lora_live requires passes > 1), so gain is T=1-invariant by
+    // construction. Negative/zero rejected (0 duplicates the kill-switch).
+    auto looped_lora_gain_env = [](const char * name) -> float {
+        const char * e = getenv(name);
+        if (e == nullptr) {
+            return -1.0f; // absent sentinel
+        }
+        char * end = nullptr;
+        const float v = strtof(e, &end);
+        if (end == e || !std::isfinite(v) || v <= 0.0f) {
+            LLAMA_LOG_WARN("%s: %s='%s' rejected, using 1.0\n", __func__, name, e);
+            return 1.0f;
+        }
+        return v;
+    };
+    const float gain_global = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN");
+    float gain_core = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CORE");
+    float gain_coda = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CODA");
+    if (gain_core < 0.0f) {
+        gain_core = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+    if (gain_coda < 0.0f) {
+        gain_coda = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+
     loop_lora_ctx core_ctx;
     loop_lora_ctx coda_ctx;
     if (lora_live) {
@@ -657,6 +701,8 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         core_ctx.counter = &m.core_lora_applied;
         core_ctx.gated_counter = &m.core_lora_deltas;
         coda_ctx.counter = &m.coda_lora_applied;
+        core_ctx.gain = gain_core;
+        coda_ctx.gain = gain_coda;
     }
 
     // thinking flag: off -> omega_eff 0 -> LoopCD short-circuits (spec section 4)
@@ -830,9 +876,17 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         ggml_build_forward_expand(gf, cap);
     }
 
+    // issue #37: the looped nextn head is calibrated on the pre-final-norm hidden
+    // (reference plugin.zig mtp_pre_norm=true), while the default published row
+    // stays post-norm for stock-compat consumers (upstream #24025 convention).
+    // Flip the published basis only when the staged draft route is selected (same
+    // env build_arch_graph uses), so the legacy route keeps today's bits.
+    const char * pub_env = getenv("LLAMA_MTP_STAGED");
+    const bool staged_pub = pub_env && atoi(pub_env) != 0;
+    ggml_tensor * h_pre = cur;
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
+    res->t_h_nextn = staged_pub ? h_pre : cur;
 
     // the in-loop narrow_last crop was deferred to here (loop slots must keep
     // full token width through the core). narrows on both stock paths:

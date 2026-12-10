@@ -496,20 +496,37 @@ if (Python3_Interpreter_FOUND)
     # regression pins of the engine on these same fixtures. Goldens live in
     # tools/loopedqwen-convert/tests/goldens/ (checked in); refresh flow in
     # that dir's README.
+    # issue #38: layer-2 pins are CPU-arch specific (NEON vs AVX reduction
+    # order). The manifest is keyed by arch (rows-<arch>/); the host arch is
+    # baked in via CMAKE_SYSTEM_PROCESSOR, and a host with no pin set SKIPs
+    # (exit 77) instead of failing with 1-4 ULP drift.
+    set(LOOPED_PIN_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+    if (LOOPED_PIN_ARCH MATCHES "^(aarch64|arm64|ARM64)$")
+        set(LOOPED_PIN_ARCH "aarch64")
+    elseif (LOOPED_PIN_ARCH MATCHES "^(x86_64|AMD64|amd64)$")
+        set(LOOPED_PIN_ARCH "x86_64")
+    endif()
     set(GOLDENS_DIR "${PROJECT_SOURCE_DIR}/tools/loopedqwen-convert/tests/goldens")
     llama_build_and_test(test-looped-golden.cpp LABEL behavior ARGS
         "--check" "${GOLDENS_DIR}/overlay_goldens.json" "${GOLDENS_DIR}/engine_pins.json"
         "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}")
     add_dependencies(test-looped-golden looped-lora-fixtures)
     target_link_libraries(test-looped-golden PRIVATE vendor::nlohmann)
+    target_compile_definitions(test-looped-golden PRIVATE
+        LOOPED_GOLDEN_ARCH="${LOOPED_PIN_ARCH}")
+    set_tests_properties(test-looped-golden PROPERTIES
+        SKIP_REGULAR_EXPRESSION "issue #38: no layer-2 pin set")
 
     # regeneration helper (not a ctest): rebuild this target after #23 eps or
-    # any overlay-math change, then commit the goldens dir
+    # any overlay-math change, then commit the goldens dir. issue #38: pins are
+    # arch-specific, so the fold writes rows-<arch>/ and merges the arch entry
+    # into engine_pins.json without touching other arches' sets.
     add_custom_target(looped-goldens-refresh
         COMMAND $<TARGET_FILE:test-looped-golden> --dump "${CMAKE_CURRENT_BINARY_DIR}/goldens-dump"
             "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}"
         COMMAND Python3::Interpreter "${GOLDENS_DIR}/make_goldens.py"
             --pins-from "${CMAKE_CURRENT_BINARY_DIR}/goldens-dump"
+            --arch "${LOOPED_PIN_ARCH}"
             --out "${GOLDENS_DIR}"
         DEPENDS test-looped-golden looped-lora-fixtures
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -540,6 +557,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-posmask-reuse-lifetime.cpp posmask-stubs/posmask-stubs.cpp
         LABEL posmask LINK llama)
     target_include_directories(test-llama-posmask-reuse-lifetime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # issue #16: build_attn_mha must warn when FA was requested but the node
+    # falls back to the dense mul_mat path (graph-build decision, CPU observable)
+    llama_build_and_test(test-llama-fa-fallback-warn.cpp
+        LABEL "behavior fa-fallback" LINK llama)
+    target_include_directories(test-llama-fa-fallback-warn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 if (TARGET gguf-model-data)

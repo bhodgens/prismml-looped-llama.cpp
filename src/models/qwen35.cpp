@@ -994,11 +994,16 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
 // issue #21: staged-hidden MTP draft for the looped graph. The stock single-step
 // graph re-runs its nextn decoder block in the draft ctx on a hidden the looped
-// calibration never saw; the looped head consumes the staged looped final hidden
-// (res->t_h_nextn of the looped graph, carried in ubatch.embd_state) directly:
-// enorm/hnorm -> concat -> eh_proj -> shared head norm -> LM head, no decoder
-// block, no KV in the draft ctx. Drafts stay lossless: the target still verifies
-// every draft token.
+// calibration never saw; the looped head consumes the staged looped pre-final-norm
+// hidden (res->t_h_nextn of the looped graph, carried in ubatch.embd_state)
+// directly: enorm/hnorm -> concat -> eh_proj -> shared head norm -> LM head, no
+// decoder block, no KV in the draft ctx. Drafts stay lossless: the target still
+// verifies every draft token. Issue #37: the staged input must be the PRE-norm
+// hidden (vendor mtp_pre_norm=true) - the looped graph publishes it pre-norm when
+// LLAMA_MTP_STAGED is on. Issue #37 round 2: this graph republishes the hidden row
+// it consumed (not its own fc/norm output) as the feedback row, so the driver's
+// multi-step loop freezes the target hidden across draft steps, as the reference
+// driver (speculative.py, pre_norm mode) does.
 void llama_model_qwen35::graph_mtp::build_staged(const llama_model & model) {
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
@@ -1040,6 +1045,7 @@ void llama_model_qwen35::graph_mtp::build_staged(const llama_model & model) {
     ggml_set_name(inp->h, "mtp_h_input");
 
     ggml_tensor * h_embd = inp->h;
+    ggml_tensor * h_feed = inp->h; // issue #37: republished as the draft feedback row
 
     res->add_input(std::move(inp));
 
@@ -1076,14 +1082,24 @@ void llama_model_qwen35::graph_mtp::build_staged(const llama_model & model) {
 
     cb(cur, "h_nextn", -1);
 
+    // issue #37 round 2: the feedback row fed to draft steps >=1 must be the hidden row this
+    // step consumed (target-basis, mtp_pre_norm), not this head's pre-logit feature row. the
+    // reference driver (speculative.py _draft_with_mtp, pre_norm mode) freezes the target hidden
+    // across chain steps; the old publish looped fc/norm output back through hnorm - a tensor
+    // the head never trained on (ws78: p_pos1 0.027, p_pos2 0.000).
     // publish rows like the single-step graph: masked copies take the output rows only
+    ggml_tensor * h_pub;
     if (cparams.embeddings_nextn_masked) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-        res->t_h_nextn = cur;
+        h_pub = ggml_get_rows(ctx0, h_feed, inp_out_ids);
+        res->t_h_nextn = h_pub;
     } else {
-        res->t_h_nextn = cur;
+        h_pub = ggml_cont(ctx0, h_feed);
+        res->t_h_nextn = h_pub;
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
+    ggml_build_forward_expand(gf, h_pub);
+    cb(h_pub, "mtp_h_feedback", -1);
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;

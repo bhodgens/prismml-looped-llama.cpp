@@ -28,11 +28,17 @@ import argparse
 import hashlib
 import json
 import math
+import platform
 import struct
 import sys
 from pathlib import Path
 
 GOLDENS_DIR = Path(__file__).resolve().parent
+
+
+def norm_arch(a: str) -> str:
+    # issue #38: same key space as the C++ test (tests/CMakeLists.txt)
+    return {"arm64": "aarch64", "AMD64": "x86_64"}.get(a, a)
 
 N = 64          # synthetic hidden width (matches tiny fixture n_embd)
 RANK = 16       # synthetic adapter rank (matches R in make_tiny_gguf.py)
@@ -360,9 +366,9 @@ PIN_CASES = [
 ]
 
 
-def fold_pins(pins_from: Path):
+def fold_pins(pins_from: Path, arch: str):
     cases = []
-    rows_dir = GOLDENS_DIR / "rows"
+    rows_dir = GOLDENS_DIR / f"rows-{arch}"
     rows_dir.mkdir(exist_ok=True)
     for name, T, dis, think in PIN_CASES:
         raw = pins_from / f"{name}.f32"
@@ -382,10 +388,7 @@ def fold_pins(pins_from: Path):
                       "sha256_row": hashlib.sha256(blob[4:4 + 4 * n_vocab]).hexdigest(),
                       "gen_tokens": toks})
         (rows_dir / f"{name}.f32").write_bytes(blob[4:4 + 4 * n_vocab])
-    return {"meta": {"kind": "engine regression pins (NOT a reference oracle)",
-                     "generated_by": "test-looped-golden --gen-dumps + make_goldens.py --pins-from",
-                     "dtype": "float32", "endian": "little", "n_gen": N_GEN},
-            "cases": cases}
+    return cases
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +397,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", default=str(GOLDENS_DIR), help="goldens directory")
     ap.add_argument("--pins-from", help="directory with engine --gen-dumps .f32 files")
+    ap.add_argument("--arch", default=platform.machine(),
+                    help="CPU arch tag for the folded pins (issue #38; default platform.machine())")
     ap.add_argument("--source-rev", default="unknown", help="git rev of engine build used for pins")
     args = ap.parse_args()
     out = Path(args.out)
@@ -416,9 +421,19 @@ def main():
 
     pins = None
     if args.pins_from:
-        pins = fold_pins(Path(args.pins_from))
-        pins["meta"]["source_rev"] = args.source_rev
-        (out / "engine_pins.json").write_text(json.dumps(pins) + "\n")
+        arch = norm_arch(args.arch)
+        cases = fold_pins(Path(args.pins_from), arch)
+        # issue #38: merge into the per-arch manifest; other arches' sets stay
+        pins_path = out / "engine_pins.json"
+        doc = json.loads(pins_path.read_text()) if pins_path.exists() else {}
+        doc.setdefault("meta", {"kind": "engine regression pins (NOT a reference oracle)",
+                                "generated_by": "test-looped-golden --dump + make_goldens.py --pins-from",
+                                "dtype": "float32", "endian": "little", "n_gen": N_GEN})
+        doc.setdefault("arches", {})[arch] = {"source_rev": args.source_rev,
+                                              "generated_on": platform.platform(),
+                                              "cases": cases}
+        pins = doc
+        (out / "engine_pins.json").write_text(json.dumps(doc) + "\n")
 
     manifest = {"files": {}, "python": sys.version.split()[0],
                 "oracle": "stdlib-only double-precision python (no numpy/torch)"}
@@ -428,10 +443,11 @@ def main():
             manifest["files"][f] = {
                 "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
                 "bytes": p.stat().st_size}
-    for f in sorted((out / "rows").glob("*.f32")) if (out / "rows").exists() else []:
-        manifest["files"][f"rows/{f.name}"] = {
-            "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
-            "bytes": f.stat().st_size}
+    for rd in sorted(out.glob("rows-*")):
+        for f in sorted(rd.glob("*.f32")):
+            manifest["files"][f"{rd.name}/{f.name}"] = {
+                "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+                "bytes": f.stat().st_size}
     if args.pins_from:
         manifest["source_rev"] = args.source_rev
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
