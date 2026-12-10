@@ -41,16 +41,37 @@ struct llama_sampler * common_reasoning_budget_init(
         int32_t                           budget,
         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
 
-// Adaptive thinking stop (issue #42 v0): while inside a thinking block, watch the
-// model's softmax probability of the first end-tag token; if it stays >= threshold
-// for `run` consecutive sampling steps (after at least `minrun` counted tokens),
+// Adaptive thinking stop (issue #42): while inside a thinking block, watch the
+// model's evidence for the first end-tag token (the close token); if it holds for
+// `run` consecutive sampling steps (after at least `minrun` counted tokens),
 // trigger the same force-close path as budget expiry. The budget flag remains the
-// ceiling, so the block ends at min(evidence, budget). threshold = 0 disables.
+// ceiling, so the block ends at min(evidence, budget).
+//
+// Evidence per step, over the full candidate list (ws83: under greedy, p_close is a
+// single-step spike, so an absolute-probability streak cannot fire; rank and logit
+// gap lead the flip earlier):
+//   PROB: p_close >= threshold            (v0 semantics)
+//   RANK: close token within the top `topk` logits
+//   GAP:  top1_logit - close_logit <= gap
+enum common_reasoning_budget_trigger {
+    REASONING_BUDGET_TRIGGER_PROB = 0, // enabled when threshold > 0
+    REASONING_BUDGET_TRIGGER_RANK = 1, // always enabled (needs a close token)
+    REASONING_BUDGET_TRIGGER_GAP  = 2, // always enabled (needs a close token)
+};
 struct common_reasoning_budget_adaptive_opts {
-    float   threshold = 0.0f; // p_close >= threshold counts as evidence; 0 = disabled
+    common_reasoning_budget_trigger trigger   = REASONING_BUDGET_TRIGGER_PROB;
+    float   threshold = 0.0f; // PROB mode: p_close >= threshold counts as evidence; 0 = disabled
     int32_t minrun    = 256;  // minimum counted tokens before monitoring starts
     int32_t run       = 3;    // consecutive evidence steps needed to trigger the close
+    int32_t topk      = 2;    // RANK mode: close rank <= topk counts as evidence
+    float   gap       = 0.0f; // GAP mode: top1-close logit gap <= gap counts as evidence
 };
+
+// Set via env LLAMA_REASONING_TRAJECTORY=1: while counting, log one DBG line per
+// sampling step with the close token's softmax prob, rank, and logit gap, plus a
+// line when the model naturally emits the close token. Measurement only, no behavior
+// change.
+bool common_reasoning_budget_trajectory_enabled();
 
 // Same as common_reasoning_budget_init with adaptive options. If no close token
 // can be resolved from the end sequences, adaptive is disabled with a warning.

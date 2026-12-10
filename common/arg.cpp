@@ -3825,6 +3825,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_RUN"));
     add_opt(common_arg(
+        {"--reasoning-budget-adaptive-trigger"}, "MODE",
+        "adaptive evidence mode: 'prob' (p_close >= threshold, v0), 'rank' (close token within top-K), 'gap' (top1-close logit gap <= G). (default: prob)",
+        [](common_params & params, const std::string & value) {
+            if (value == "prob") {
+                params.sampling.reasoning_budget_adaptive_trigger = 0;
+            } else if (value == "rank") {
+                params.sampling.reasoning_budget_adaptive_trigger = 1;
+            } else if (value == "gap") {
+                params.sampling.reasoning_budget_adaptive_trigger = 2;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_TRIGGER"));
+    add_opt(common_arg(
+        {"--reasoning-budget-adaptive-topk"}, "N",
+        string_format("rank trigger: close token within the top N logits counts as evidence (default: %d)", params.sampling.reasoning_budget_adaptive_topk),
+        [](common_params & params, int value) {
+            if (value < 1) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_adaptive_topk = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_TOPK"));
+    add_opt(common_arg(
+        {"--reasoning-budget-adaptive-gap"}, "G",
+        string_format("gap trigger: top1-close logit gap <= G counts as evidence (default: %.2f)", (double) params.sampling.reasoning_budget_adaptive_gap),
+        [](common_params & params, const std::string & value) {
+            float f = std::stof(value);
+            if (f < 0.0f) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_budget_adaptive_gap = f;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_ADAPTIVE_GAP"));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {

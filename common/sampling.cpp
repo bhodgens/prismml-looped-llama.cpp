@@ -499,11 +499,16 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_budget_adaptive > 0.0f)) {
+    const bool adaptive_enabled = params.reasoning_budget_adaptive_trigger != 0
+        || params.reasoning_budget_adaptive > 0.0f;
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || adaptive_enabled)) {
         common_reasoning_budget_adaptive_opts adaptive;
+        adaptive.trigger   = (common_reasoning_budget_trigger) params.reasoning_budget_adaptive_trigger;
         adaptive.threshold = params.reasoning_budget_adaptive;
         adaptive.minrun    = params.reasoning_budget_adaptive_minrun;
         adaptive.run       = params.reasoning_budget_adaptive_run;
+        adaptive.topk      = params.reasoning_budget_adaptive_topk;
+        adaptive.gap       = params.reasoning_budget_adaptive_gap;
 
         rbudget = common_reasoning_budget_init_adaptive(
             vocab,
