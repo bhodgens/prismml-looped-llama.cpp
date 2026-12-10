@@ -602,6 +602,31 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   --window 256 --v-writeback 1, built + launching tonight) - if the ship candidate is 'fair with
   shaping', that row is the number that must clear the bar, not plain K2V1.
   Deck slide 6 updated with the breach; awaiting owner decision before merge.
+- CA-43 (W2 GPU campaign, lane deleg_0fa953c1, build b12418 @ d88e97a9b, borg R9700):
+  CELL1 PASS: async-publish determinism -n 64: 5 runs (3 async + 2 sync baseline) RC=0, ONE md5
+  807fbf90a0d633cc5d9c1773c7de44f4 (fresh -n 64 baseline recipe; f27e4ed6 was -n 32-scoped),
+  chunks_fit=1, publish 11.3-13.1 s/chunk matches #64 figure.
+  CELL2 ROOT CAUSE (gh #40 refined): pf_placed=0 with 'graphs reused = 0' (all fresh builds) and
+  zero kvq_trig nodes -> NOT graph freeze: STRUCTURAL - qwen35 full_attention_interval=4 registers
+  layers {3,7,11,...}; kvq_test_pf_place requires il+lead (lead=2) to be a REGISTERED layer; il+2
+  is always a LINEAR layer -> anchor branch unreachable for this model at lead=2. Fix =
+  interval-aware lead (snap to next registered layer, e.g. 4) or register prefetch views for
+  non-kvq layers. Filed in #40 comment.
+  CELL3 W1 ladder (vendorhead hip:0): pp512 352.13+-9.49, pp2048 348.31+-0.90, pp4096 343.70+-2.74,
+  tg128 13.81+-0.22 t/s - load rose 7.5->15.5 mid-run, rows DIRECTIONAL, tg128 needs quiet re-run
+  before slide 4. (CSV model-size note: 6467491840 vs file 6478667808 - GGUF header accounting.)
+  CELL4 CATASTROPHIC MISS (the gh #9 bar): ~128K depth (127506 prompt, load-gated reps): kvq tg128
+  1.48/1.47/1.50 t/s vs q8 20.20/20.58/20.62 = 0.072x (675 vs 48.6 ms/token) - bar is 1.15x,
+  missed ~16x in the wrong direction. published 15 chunks n_coarse=122880, prefill parity ~ok
+  (281 vs 275 pp). NEW CRASH (gh #65): CA-2 ship mode LLAMA_ATTN_POS_MASK_DISABLE=1 + --kvq =
+  HSA invalid-allocation -> illegal memory access at every ctx tested (16K..256K) - the numbers
+  above are posmask-ON. v1 arm bug (32.06 t/s 'kvq' ran without --kvq, script arg-drop) discarded.
+  CONSEQUENCE: as measured, tier-2 on AMD is NOT shippable; #9 bar unreachable in current state.
+  Open question driving #66: pathology vs hardware-fit - R9700 runs the 06 SIMT fallback (no WMMA);
+  02a native Ampere MMA path exists (user's 3090/3060 sm_86 = the vendor's target arch!). Lane:
+  profile coarse/precise launch times + per-token store-poll syncs; 3060 32K proxy cell for MMA
+  throughput. Verdict decides: fix-and-re-measure vs STOP-with-evidence (band breach CA-42 + perf
+  breach now stack against shipping on this hardware).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
