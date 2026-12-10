@@ -58,14 +58,6 @@ static bool logits_differ(const float * a, const float * b, int n) {
     return !logits_equal(a, b, n);
 }
 
-static double logits_l1(const float * a, const float * b, int n) {
-    double s = 0.0;
-    for (int i = 0; i < n; i++) {
-        s += std::fabs((double) a[i] - (double) b[i]);
-    }
-    return s;
-}
-
 static std::vector<std::string> g_logs;
 
 static void log_capture(enum ggml_log_level level, const char * text, void * user_data) {
@@ -79,8 +71,18 @@ struct run_result {
     std::vector<llama_token> gen; // greedy continuation
 };
 
+static run_result run_case_dev(const char * model_path, int T, bool disable_lora, int n_gen, bool cpu_only);
+
 // one deterministic run: prefill PROMPT, capture logits, greedy-decode N more
+// issue #38: gates A-G compare two runs on THIS machine for bit-equality, so
+// they must not depend on the default backend choice: pin CPU + 1 thread
+// (pattern: test-looped-golden / test-looped-mtp cpu_devs). GPU coverage is a
+// separate non-bit smoke below.
 static run_result run_case(const char * model_path, int T, bool disable_lora, int n_gen) {
+    return run_case_dev(model_path, T, disable_lora, n_gen, /*cpu_only=*/true);
+}
+
+static run_result run_case_dev(const char * model_path, int T, bool disable_lora, int n_gen, bool cpu_only) {
     run_result out;
 
     if (disable_lora) {
@@ -90,6 +92,17 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     }
 
     llama_model_params mparams = llama_model_default_params();
+    static ggml_backend_dev_t cpu_devs[2] = { nullptr, nullptr };
+    if (cpu_only) {
+        if (!cpu_devs[0]) {
+            cpu_devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        if (cpu_devs[0]) {
+            cpu_devs[1] = nullptr;
+            mparams.devices = cpu_devs;
+        }
+        mparams.n_gpu_layers = 0;
+    }
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     if (model == nullptr) {
         fprintf(stderr, "FAIL run_case: model load failed for %s\n", model_path);
@@ -100,6 +113,10 @@ static run_result run_case(const char * model_path, int T, bool disable_lora, in
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx     = 64;
     cparams.n_batch   = 32;
+    if (cpu_only) {
+        cparams.n_threads = 1;         // fixed reduction order for bit-exact gates
+        cparams.n_threads_batch = 1;
+    }
 
     char tbuf[16];
     snprintf(tbuf, sizeof(tbuf), "%d", T);
@@ -159,6 +176,14 @@ static run_result run_gain(const char * model_path, int T, const char * gain, in
     run_result r = run_case(model_path, T, false, n_gen);
     unsetenv("LLAMA_LOOPED_LORA_GAIN");
     return r;
+}
+
+static double logits_l1(const float * a, const float * b, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; i++) {
+        s += std::fabs((double) a[i] - (double) b[i]);
+    }
+    return s;
 }
 
 int main(int argc, char ** argv) {
@@ -239,6 +264,25 @@ int main(int argc, char ** argv) {
             nz_t2d.gen == mix_t2.gen, true);
     CHECK_BOOL("B disabled_env T=3 == mixer-only T=3 bits",
             logits_equal(nz_t3d.logits.data(), mix_t3.logits.data(), (int) nz_t3d.logits.size()), true);
+
+    // issue #38 GPU-path smoke: the kill-switch must also work on the default
+    // device, but only as a functional check - cross-backend bit-equality is
+    // NOT the contract (CUDA FA/norm instances differ by ULPs), which is why
+    // gates A-G above now run CPU-pinned.
+    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+        run_result nz_t2_gpu  = run_case_dev(nz, 2, false, 8, /*cpu_only=*/false);
+        run_result nz_t2d_gpu = run_case_dev(nz, 2, true, 8, /*cpu_only=*/false);
+        run_result mix_t2_gpu = run_case_dev(mixer, 2, false, 8, /*cpu_only=*/false);
+        const int nvg = (int) nz_t2_gpu.logits.size();
+        CHECK_BOOL("B-gpu smoke: lora live on GPU path (nz != disabled)",
+                logits_differ(nz_t2_gpu.logits.data(), nz_t2d_gpu.logits.data(), nvg), true);
+        const double d = logits_l1(nz_t2d_gpu.logits.data(), mix_t2_gpu.logits.data(), nvg);
+        printf("GPU-path smoke: kill-switch L1 vs mixer-only = %.9f\n", d);
+        CHECK_BOOL("B-gpu smoke: disabled_env T=2 near mixer-only (non-bit)", d < 1e-2, true);
+        CHECK_BOOL("B-gpu smoke: disabled_env gen tokens == mixer-only", nz_t2d_gpu.gen == mix_t2_gpu.gen, true);
+    } else {
+        printf("GPU-path smoke: no GPU backend, skipped\n");
+    }
 
     // C: T=1 stays LoRA-free (reference windows: core p>=1, coda T>1)
     CHECK_BOOL("C nonzero T=1 == zero T=1 bits",
