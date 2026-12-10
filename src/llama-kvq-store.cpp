@@ -315,6 +315,7 @@ struct llama_kvq_store::worker {
     std::condition_variable cv_job;
     std::condition_variable cv_done;
     std::deque<layer *>     jobs;
+    bool                    pub_job = false; // gh #64: an async publish waits in the queue
     bool                    stop = false;
     std::thread             th;
 
@@ -333,7 +334,26 @@ struct llama_kvq_store::worker {
     void loop() {
         std::unique_lock<std::mutex> lk(m);
         while (true) {
-            cv_job.wait(lk, [&]() { return stop || !jobs.empty(); });
+            cv_job.wait(lk, [&]() { return stop || !jobs.empty() || pub_job; });
+            // the publish waits in the queue behind the prefetch jobs of the round
+            // that armed it: same worker, no concurrency with the join paths
+            if (pub_job && jobs.empty()) {
+                if (stop) {
+                    return; // a publish queued at teardown drops, nobody joins it
+                }
+                pub_job = false;
+                lk.unlock();
+                st.publish_fit_range(st.pub_fit_n,
+                        st.pub_prof ? st.pub_ph.data() : nullptr, st.pub_prof, st.pub_fit_ok);
+                const bool ok = st.pub_fit_ok.load(std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk2(st.pub_m);
+                    st.pub_state.store(ok ? 2 : 3, std::memory_order_release);
+                }
+                st.pub_cv.notify_all(); // the decode thread applies it in join_publish
+                lk.lock();
+                continue;
+            }
             if (jobs.empty()) {
                 return;
             }
@@ -375,6 +395,15 @@ struct llama_kvq_store::worker {
             l.mir_busy = true;
             l.joined   = false;
             jobs.push_back(&l);
+        }
+        cv_job.notify_one();
+    }
+
+    // gh #64: an async publish fit queued behind the prefetch jobs
+    void submit_publish() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            pub_job = true;
         }
         cv_job.notify_one();
     }
@@ -1024,6 +1053,7 @@ void llama_kvq_store::set_n_host(int32_t seq, int32_t n) {
 }
 
 void llama_kvq_store::set_n_coarse(int32_t seq, int32_t n) {
+    join_publish(); // gh #64: never roll back past an in-flight publish
     seq_state & q = seqs[seq];
     GGML_ASSERT(n >= 0 && n <= n_rows_ && n <= std::max(q.n_host, q.n_coarse));
     if (n == q.n_coarse) {
@@ -1724,6 +1754,7 @@ bool llama_kvq_store::reserve(int32_t seq, int32_t n_pos) {
 
 // CA-16: pages free ONLY after synchronize (freeing pinned memory syncs the device)
 void llama_kvq_store::release_from(int32_t seq, int32_t c0) {
+    join_publish(); // gh #64: the worker's fit reads the pages being let go
     seq_state & q = seqs[seq];
     c0 = std::max(c0, 0);
     if (c0 >= q.n_page) {
@@ -1785,6 +1816,12 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     if (!ring || (int64_t) ub_hi[0] > n_cell) {
         return; // no ring, or the window wraps: everything stays precise
     }
+    if (pub_state.load(std::memory_order_acquire) != 0) {
+        if (pub_state.load(std::memory_order_relaxed) == 1) {
+            return; // still fitting on the worker: new rows ride the precise tail (gh #64)
+        }
+        join_publish(); // a finished publish: apply / clear it before extending
+    }
     const int32_t bound = kvq_test_publish_boundary(ub_lo[0], n_crow);
     if (bound <= q.n_coarse || bound > n_rows_) {
         return;
@@ -1795,17 +1832,18 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     }
 
     const double t0 = kvq_now();
-    std::vector<float> x((size_t) n_crow*D);
-    int32_t n_pub_chunks = 0;
+    const bool prof = getenv("LLAMA_KVQ_FIT_PROFILE") != nullptr; // gh #64 phase histogram
+    const int32_t c0 = q.n_coarse/n_crow, c1 = bound/n_crow;
+    pub_pages.assign(q.page_tab.begin() + c0, q.page_tab.begin() + c1);
+    pub_seq = seq;
 
-    for (int32_t c = q.n_coarse/n_crow; c < bound/n_crow; ++c) {
-        const int32_t page = q.page_tab[c];
-        GGML_ASSERT(page >= 0);
-        const int32_t p0 = c*n_crow;
-
-        for (auto & l : layers) {
-            const size_t nb1 = (size_t) G*ROW;
-            // q8_0 rows of the chunk: ring cells -> page rows section [G][C][2*ROW]
+    for (auto & l : layers) {
+        const size_t nb1 = (size_t) G*ROW;
+        // q8_0 rows of the chunk: ring cells -> page rows section [G][C][2*ROW]
+        for (int32_t c = c0; c < c1; ++c) {
+            const int32_t page = pub_pages[c - c0];
+            GGML_ASSERT(page >= 0);
+            const int32_t p0 = c*n_crow;
             for (int32_t r = 0; r < n_crow; ++r) {
                 const int64_t cell = (p0 + r) % n_cell;
                 for (int32_t g = 0; g < G; ++g) {
@@ -1814,96 +1852,77 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
                     memcpy(dst + ROW, (const uint8_t *) l.v_cache->data + cell*nb1 + g*ROW, ROW);
                 }
             }
-            // fit + encode per (kv head, K/V), into the page code/table sections
-            for (int32_t g = 0; g < G; ++g) {
-                llama_kvq_table tk;
-                llama_kvq_table tv;
-                for (int is_v = 0; is_v < 2; ++is_v) {
-                    llama_kvq_table & t = is_v ? tv : tk;
-                    t.il = l.il;
-                    t.head = g;
-                    t.is_v = is_v != 0;
-                    std::vector<float> mu(D, 0.0f);
-                    std::vector<double> cov((size_t) D*D, 0.0);
-                    for (int32_t r = 0; r < n_crow; ++r) {
-                        // gh #62: the rows section is [G][C][2*ROW] (the writer above); the old
-                        // g*2*ROW stride read the wrong rows for G > 1 or C > 1
-                        const uint8_t * row = pages->rows_ptr(page, (int32_t) l.li)
-                            + (size_t) (g*n_crow + r)*2*ROW + (is_v ? ROW : 0);
-                        kvq_test_dequant_row(row, (int32_t) D, x.data() + (size_t) r*D);
-                    }
-                    for (int32_t r = 0; r < n_crow; ++r) {
-                        for (int i = 0; i < D; i++) {
-                            mu[i] += x[(size_t) r*D + i];
-                        }
-                    }
-                    for (int i = 0; i < D; i++) {
-                        mu[i] /= (float) n_crow;
-                    }
-                    for (int32_t r = 0; r < n_crow; ++r) {
-                        for (int i = 0; i < D; i++) {
-                            for (int j = 0; j <= i; j++) {
-                                cov[(size_t) i*D + j] += (double) (x[(size_t) r*D + i] - mu[i])*(x[(size_t) r*D + j] - mu[j]);
-                            }
-                        }
-                    }
-                    for (int i = 0; i < D; i++) {
-                        for (int j = 0; j < i; j++) {
-                            cov[(size_t) i*D + j] = cov[(size_t) j*D + i];
-                        }
-                    }
-                    std::vector<double> metric((size_t) D*D, 0.0);
-                    for (int i = 0; i < D; i++) {
-                        metric[(size_t) i*D + i] = 1.0;
-                    }
-                    if (!llama_kvq_fit_cov(t, mu.data(), cov.data(), n_crow, (int32_t) D, metric.data(), t.is_v)) {
-                        return;
-                    }
-                    // V: the shape scale of y / g, same pass as the fit oracle
-                    if (t.is_v) {
-                        std::vector<double> sq(D, 0.0);
-                        std::vector<float> y((size_t) D);
-                        for (int32_t r = 0; r < n_crow; ++r) {
-                            const float * xr = x.data() + (size_t) r*D;
-                            for (int c2 = 0; c2 < D; c2++) {
-                                y[c2] = 0.0f;
-                            }
-                            for (int i = 0; i < D; i++) {
-                                const double xi = (double) xr[i] - mu[i];
-                                for (int c2 = 0; c2 < D; c2++) {
-                                    y[c2] += (float) (xi*t.fwd[(size_t) i*D + c2]);
-                                }
-                            }
-                            double ss = 0.0;
-                            for (int c2 = 0; c2 < D; c2++) {
-                                ss += (double) y[c2]*y[c2];
-                            }
-                            const float gsc = (float) std::sqrt(ss/t.gain_den) + 1e-8f;
-                            for (int c2 = 0; c2 < D; c2++) {
-                                const float v2 = y[c2]/gsc;
-                                sq[c2] += (double) v2*v2;
-                            }
-                        }
-                        for (int c2 = 0; c2 < D; c2++) {
-                            t.sigma[c2] = (float) std::sqrt(sq[c2]/n_crow);
-                        }
-                    }
-                    llama_kvq_fit_bits(t, t.is_v ? (float) params.bits_v : (float) params.bits_k);
-                    // table into the page tab section, same slot map as the op
-                    uint8_t * tab_row = pages->tab_ptr(page, (int32_t) l.li) + (size_t) (2*g + is_v)*TAB_SLOT;
-                    llama_kvq_pack_table(t, (int8_t *) tab_row, (float *) (tab_row + (size_t) D*D));
-                    // codes per row
-                    const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
-                    uint8_t * dst = is_v ? pages->vc_ptr(page, (int32_t) l.li) : pages->kc_ptr(page, (int32_t) l.li);
-                    for (int32_t r = 0; r < n_crow; ++r) {
-                        float gain = 1.0f;
-                        int32_t * words = (int32_t *) (dst + ((size_t) g*n_crow + r)*row_b);
-                        std::fill(words, words + (is_v ? nwv_row : nwk), 0);
-                        kvq_test_encode_row(t, x.data() + (size_t) r*D, words, t.is_v ? &gain : nullptr);
-                    }
+        }
+    }
+
+    const int32_t n_work = (int32_t) layers.size()*G*2; // (layer, head, K/V) fit units
+    const bool    asy    = getenv("LLAMA_KVQ_ASYNC_PUBLISH") != nullptr && work;
+    if (asy) {
+        // gh #64 async handoff: the rows are in the pages (synchronous above); the
+        // fit + upload + n_coarse bump run on the worker, poll just signals. Until
+        // the join, the unpublished rows ride the precise tail window (fetch_state
+        // reads the old n_coarse): never half-published pages.
+        pub_seq   = seq;
+        pub_bound = bound;
+        pub_n     = c1 - c0;
+        pub_prof  = prof;
+        pub_ph.assign(prof ? (size_t) n_work*6 : 0, 0.0);
+        pub_fit_ok.store(true);
+        pub_fit_n = kvq_test_fit_threads(n_work);
+        pub_t0 = t0;
+        pub_state.store(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(pub_m);
+        work->submit_publish();
+        return;
+    }
+
+    const int32_t nth = kvq_test_fit_threads(n_work);
+    std::vector<double> ph_acc(prof ? (size_t) n_work*6 : 0, 0.0); // per-unit slots: no race
+    std::atomic<bool> fit_ok{ true };
+    publish_fit_range(nth, ph_acc.data(), prof, fit_ok);
+    if (!fit_ok) {
+        return;
+    }
+    finish_publish(bound, c1 - c0, ph_acc.data(), prof, t0, nth);
+}
+
+// the fit fan + device uploads of the queued pages (gh #64): the decode thread
+// (nth > 0) or the worker thread (async). Each unit reads its own rows and writes
+// its own tab slot + code rows, so the fan is bit-exact against the serial order
+// (unit cell T17); n_coarse - the bound the graphs read - only moves in
+// finish_publish, after every section of the page is on the device.
+void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof, std::atomic<bool> & fit_ok) {
+    const int32_t n_work = (int32_t) layers.size()*G*2;
+    for (size_t ci = 0; ci < pub_pages.size(); ++ci) {
+        const int32_t page = pub_pages[ci];
+        kvq_test_fan_units(n_work, std::max(nth, 1), [&](int32_t w) {
+            const int32_t g    = (w/2) % G;
+            const int32_t is_v = w % 2;
+            layer & l = layers[w/(2*G)];
+            uint8_t * rows = pages->rows_ptr(page, (int32_t) l.li);
+            uint8_t * tab_row = pages->tab_ptr(page, (int32_t) l.li) + (size_t) (2*g + is_v)*TAB_SLOT;
+            const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+            uint8_t * dst = (is_v ? pages->vc_ptr(page, (int32_t) l.li) : pages->kc_ptr(page, (int32_t) l.li))
+                + (size_t) g*n_crow*row_b;
+            double local[6];
+            if (!kvq_test_fit_unit(rows, g, is_v, n_crow, (int32_t) D, ROW,
+                        nwk, nwv_row, is_v ? (float) params.bits_v : (float) params.bits_k,
+                        tab_row, dst, prof ? local : nullptr)) {
+                fit_ok = false;
+                return;
+            }
+            if (prof) {
+                for (int i = 0; i < 6; i++) {
+                    ph_acc[(size_t) w*6 + i] += local[i];
                 }
             }
-            // one upload per layer of the whole page: kc, vc, tab
+        });
+        if (!fit_ok) {
+            return;
+        }
+        // one upload per layer of the whole page: kc, vc, tab (blocking set:
+        // the same call poll made; stream-free, no race with join paths)
+        for (auto & l : layers) {
             const size_t kc_b  = (size_t) G*n_crow*nwk*sizeof(int32_t);
             const size_t vc_b  = (size_t) G*n_crow*nwv_row*sizeof(int32_t);
             const size_t tab_b = (size_t) 2*G*TAB_SLOT;
@@ -1911,15 +1930,46 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
             ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
             ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
         }
-        n_pub_chunks++;
     }
+}
 
-    q.n_coarse = bound;
-    stat_fit += n_pub_chunks;
+// the coarse region moves to bound only here, after every section is on the device
+void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const double * ph_acc,
+        bool prof, double t0, int32_t nth) {
+    seqs[pub_seq].n_coarse = bound;
+    stat_fit += n_chunks;
     residency = true;
-    LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row)\n",
-            n_pub_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
-            (double) (params.bits_k + params.bits_v)*D/8.0);
+    LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
+            n_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
+            (double) (params.bits_k + params.bits_v)*D/8.0, nth);
+    if (prof) {
+        double tot[6] = { 0 };
+        for (int32_t w = 0; w < (int32_t) layers.size()*G*2; w++) {
+            for (int i = 0; i < 6; i++) {
+                tot[i] += ph_acc[(size_t) w*6 + i];
+            }
+        }
+        LLAMA_LOG_INFO("kvq: fit phase thread-us (all units): dequant %.0f cov %.0f eigh-fit %.0f vshape %.0f bits %.0f encode %.0f\n",
+                tot[0], tot[1], tot[2], tot[3], tot[4], tot[5]);
+    }
+}
+
+// decode thread: wait for the worker's publish and apply it
+void llama_kvq_store::join_publish() {
+    if (pub_state.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(pub_m);
+    pub_cv.wait(lk, [&]() { return pub_state.load(std::memory_order_acquire) != 1; });
+    const int32_t st = pub_state.load(std::memory_order_relaxed);
+    pub_state.store(0, std::memory_order_relaxed);
+    lk.unlock();
+    if (st == 2) {
+        finish_publish(pub_bound, pub_n, pub_prof ? pub_ph.data() : nullptr, pub_prof, pub_t0, pub_fit_n);
+    } else {
+        LLAMA_LOG_WARN("%s: the async publish fit failed, staying precise\n", __func__);
+    }
+    pub_pages.clear();
 }
 
 llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {

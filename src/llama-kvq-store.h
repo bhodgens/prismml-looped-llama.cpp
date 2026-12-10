@@ -33,10 +33,15 @@
 
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -125,8 +130,8 @@ public:
     // publish pass compile the SAME code, no drift. encode_row is one f32 row
     // into C2 packed words (+ the f16 gain word for V); fit_encode is the whole
     // production codec chain (fit_cov -> fit_bits -> encode -> pack -> table).
-    static void kvq_test_encode_row(const llama_kvq_table & t, const float * x, int32_t * words, float * gain) {
-        std::vector<float> y(t.n);
+    static void kvq_test_encode_row_prep(const llama_kvq_table & t, const float * x, int32_t * words, float * gain,
+            const int32_t * perm, int32_t n_words, float * y, int8_t * codes) {
         for (int c = 0; c < t.n; c++) {
             double acc = 0.0;
             for (int i = 0; i < t.n; i++) {
@@ -150,7 +155,6 @@ public:
         } else if (gain) {
             *gain = 1.0f;
         }
-        std::vector<int8_t> codes(t.n);
         for (int c = 0; c < t.n; c++) {
             const int b = t.bits[c];
             if (b == 0) {
@@ -162,8 +166,6 @@ public:
             codes[c] = (int8_t) std::clamp(q, -half, half - 1.0f);
         }
         // pack (llama_kvq_pack_perm order, offset binary), same as kvq_ref_pack_rows
-        const std::vector<int32_t> perm = llama_kvq_pack_perm(t);
-        const int32_t n_words = llama_kvq_pack_words(t);
         uint32_t * w = (uint32_t *) words;
         std::fill(w, w + n_words + (t.is_v ? 1 : 0), 0u);
         int32_t o = 0;
@@ -182,6 +184,14 @@ public:
         if (t.is_v) {
             w[n_words] = (uint32_t) ggml_fp32_to_fp16(g);
         }
+    }
+
+    static void kvq_test_encode_row(const llama_kvq_table & t, const float * x, int32_t * words, float * gain) {
+        std::vector<float> y(t.n);
+        std::vector<int8_t> codes(t.n);
+        const std::vector<int32_t> perm = llama_kvq_pack_perm(t);
+        const int32_t n_words = llama_kvq_pack_words(t);
+        kvq_test_encode_row_prep(t, x, words, gain, perm.data(), n_words, y.data(), codes.data());
     }
 
     // identity metric (the o_proj metric is leaf 07's numeric tier)
@@ -267,6 +277,168 @@ public:
             }
         }
         return true;
+    }
+
+    // gh #64: the publish fit of one (layer, kv head, K/V) unit, static inline so
+    // the CPU unit cells compile the SAME code the parallel publish runs. The rows
+    // section is [G][C][2*ROW], the unit writes only its disjoint tab slot + code
+    // rows, so any fan-out across units is order-independent and bit-exact.
+    // phases[6] = dequant, mu+cov, fit_cov, vshape, fit_bits, pack+encode (us, null = off)
+    static bool kvq_test_fit_unit(const uint8_t * rows, int32_t head, int32_t is_v,
+            int32_t C, int32_t D, size_t ROW,
+            int32_t nwk, int32_t nwv_row, float avg_bits,
+            uint8_t * tab_row, uint8_t * codes_head, double * phases) {
+        auto now = []() {
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        auto lap = [&](double & acc, double & t) { if (!phases) { return; } const double n = now(); acc += n - t; t = n; };
+        double t = phases ? now() : 0.0;
+        double pd = 0, pc = 0, pf = 0, pv = 0, pb = 0, pe = 0;
+
+        llama_kvq_table t_;
+        t_.head = head;
+        t_.is_v = is_v != 0;
+        thread_local std::vector<float> x;
+        thread_local std::vector<float> mu;
+        thread_local std::vector<double> cov;
+        thread_local std::vector<double> metric;
+        thread_local std::vector<double> sq;
+        thread_local std::vector<float> y;
+        x.resize((size_t) C*D);
+        mu.assign((size_t) D, 0.0f);
+        cov.assign((size_t) D*D, 0.0);
+        for (int32_t r = 0; r < C; ++r) {
+            // gh #62: the rows section is [G][C][2*ROW] (the writer above); the old
+            // g*2*ROW stride read the wrong rows for G > 1 or C > 1
+            const uint8_t * row = rows + (size_t) (head*C + r)*2*ROW + (is_v ? ROW : 0);
+            kvq_test_dequant_row(row, (int32_t) D, x.data() + (size_t) r*D);
+        }
+        lap(pd, t);
+        for (int32_t r = 0; r < C; ++r) {
+            for (int i = 0; i < D; i++) {
+                mu[i] += x[(size_t) r*D + i];
+            }
+        }
+        for (int i = 0; i < D; i++) {
+            mu[i] /= (float) C;
+        }
+        for (int32_t r = 0; r < C; ++r) {
+            for (int i = 0; i < D; i++) {
+                for (int j = 0; j <= i; j++) {
+                    cov[(size_t) i*D + j] += (double) (x[(size_t) r*D + i] - mu[i])*(x[(size_t) r*D + j] - mu[j]);
+                }
+            }
+        }
+        for (int i = 0; i < D; i++) {
+            for (int j = 0; j < i; j++) {
+                cov[(size_t) i*D + j] = cov[(size_t) j*D + i];
+            }
+        }
+        lap(pc, t);
+        metric.assign((size_t) D*D, 0.0);
+        for (int i = 0; i < D; i++) {
+            metric[(size_t) i*D + i] = 1.0;
+        }
+        if (!llama_kvq_fit_cov(t_, mu.data(), cov.data(), C, (int32_t) D, metric.data(), t_.is_v)) {
+            return false;
+        }
+        lap(pf, t);
+        // V: the shape scale of y / g, same pass as the fit oracle
+        if (t_.is_v) {
+            sq.assign((size_t) D, 0.0);
+            y.assign((size_t) D, 0.0f);
+            for (int32_t r = 0; r < C; ++r) {
+                const float * xr = x.data() + (size_t) r*D;
+                float * yr = y.data();
+                for (int c2 = 0; c2 < D; c2++) {
+                    yr[c2] = 0.0f;
+                }
+                for (int i = 0; i < D; i++) {
+                    const double xi = (double) xr[i] - mu[i];
+                    for (int c2 = 0; c2 < D; c2++) {
+                        yr[c2] += (float) (xi*t_.fwd[(size_t) i*D + c2]);
+                    }
+                }
+                double ss = 0.0;
+                for (int c2 = 0; c2 < D; c2++) {
+                    ss += (double) yr[c2]*yr[c2];
+                }
+                const float gsc = (float) std::sqrt(ss/t_.gain_den) + 1e-8f;
+                for (int c2 = 0; c2 < D; c2++) {
+                    const float v2 = yr[c2]/gsc;
+                    sq[c2] += (double) v2*v2;
+                }
+            }
+            for (int c2 = 0; c2 < D; c2++) {
+                t_.sigma[c2] = (float) std::sqrt(sq[c2]/C);
+            }
+        }
+        lap(pv, t);
+        llama_kvq_fit_bits(t_, avg_bits);
+        lap(pb, t);
+        // table into the page tab section, same slot map as the op
+        llama_kvq_pack_table(t_, (int8_t *) tab_row, (float *) (tab_row + (size_t) D*D));
+        // codes per row: the pack perm is constant per unit, hoisted out of the
+        // row loop (gh #64: the per-row rebuild dominated the old publish pass)
+        const std::vector<int32_t> perm = llama_kvq_pack_perm(t_);
+        const int32_t n_words = llama_kvq_pack_words(t_);
+        const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+        y.resize((size_t) D);
+        std::vector<int8_t> codes_scratch((size_t) D);
+        for (int32_t r = 0; r < C; ++r) {
+            float gain = 1.0f;
+            int32_t * words = (int32_t *) (codes_head + (size_t) r*row_b);
+            std::fill(words, words + (is_v ? nwv_row : nwk), 0);
+            kvq_test_encode_row_prep(t_, x.data() + (size_t) r*D, words, t_.is_v ? &gain : nullptr,
+                    perm.data(), n_words, y.data(), codes_scratch.data());
+        }
+        lap(pe, t);
+        if (phases) {
+            phases[0] = pd; phases[1] = pc; phases[2] = pf;
+            phases[3] = pv; phases[4] = pb; phases[5] = pe;
+        }
+        return true;
+    }
+
+    // gh #64: the fit units of one chunk, fanned over threads. Unit w is (w / 2 / G,
+    // (w / 2) % G, w % 2): every unit reads its disjoint rows and writes its disjoint
+    // tab slot + code rows, so the per-unit row-order-fixed sums make the page
+    // contents identical for any thread count (the CA-40 bitwise contract).
+    template <typename F>
+    static inline void kvq_test_fan_units(int32_t n_work, int32_t n_threads, F && f) {
+        const int32_t nth = std::max<int32_t>(1, std::min(n_threads, n_work));
+        if (nth == 1) {
+            for (int32_t w = 0; w < n_work; ++w) {
+                f(w);
+            }
+            return;
+        }
+        std::vector<std::thread> th;
+        th.reserve(nth);
+        for (int32_t t = 0; t < nth; ++t) {
+            th.emplace_back([&f, n_work, nth, t]() {
+                for (int32_t w = t; w < n_work; w += nth) {
+                    f(w);
+                }
+            });
+        }
+        for (auto & h : th) {
+            h.join();
+        }
+    }
+
+    // LLAMA_KVQ_FIT_THREADS: the fit fan width (0 = auto: one thread per unit up to
+    // the hardware concurrency), 1 = the old serial path
+    static inline int32_t kvq_test_fit_threads(int32_t n_work) {
+        const char * env = getenv("LLAMA_KVQ_FIT_THREADS");
+        int32_t n = env ? (int32_t) atoi(env) : 0;
+        if (n <= 0) {
+            n = (int32_t) std::thread::hardware_concurrency();
+            if (n < 1) {
+                n = 1;
+            }
+        }
+        return std::min(n, n_work);
     }
 
     // the LRU core of place(), one kv head, static inline so the CPU unit
@@ -667,6 +839,28 @@ private:
 
     // T=1 residency: fit + upload the whole chunks below the current ubatch
     void publish_chunks(int32_t seq);
+
+    // gh #64: the fit fan + uploads (decode or worker thread), the apply step,
+    // and the decode-thread join of a worker publish
+    void publish_fit_range(int32_t nth, double * ph_acc, bool prof, std::atomic<bool> & fit_ok);
+    void finish_publish(int32_t bound, int32_t n_chunks, const double * ph_acc, bool prof, double t0, int32_t nth);
+    void join_publish();
+
+    // the in-flight async publish (LLAMA_KVQ_ASYNC_PUBLISH): 0 idle, 1 fitting on
+    // the worker, 2 fit done (join applies), 3 fit failed (join warns); pub_m guards
+    // the handoff, pub_state is the cross-thread flag (decode thread applies only)
+    std::atomic<int32_t> pub_state{ 0 };
+    std::mutex           pub_m;
+    std::condition_variable pub_cv;
+    std::vector<int32_t> pub_pages; // pages of the chunks of this publish
+    std::atomic<bool>    pub_fit_ok{ true };
+    int32_t              pub_seq   = 0;
+    int32_t              pub_bound = 0;
+    int32_t              pub_n     = 0;
+    bool                 pub_prof  = false;
+    int32_t              pub_fit_n = 0; // the fan width the worker used
+    double               pub_t0    = 0;
+    std::vector<double>  pub_ph;
 
     bool acquire_pages(int32_t seq, int32_t n, int32_t * pg);
 
