@@ -1256,6 +1256,10 @@ static int run_sim(dump_params dp) {
     dp.sim_pass1_out = s_pass1_out;
     const int pass1_fa = g_stats.fa_seen;
     printf("pass 1 done: %d FA post-eval observations, %d positions captured\n", pass1_fa, g_cap.n_pos);
+    // free the pass-1 context before the fit + pass 2: the capture lives in
+    // g_cap vectors, but at 128K both f16 caches + capture do not fit in 64 GB
+    llama_free(ctx1);
+    ctx1 = nullptr;
 
     // ---- offline codec fit over captured rows ----
     if (!dp.savecap.empty()) {
