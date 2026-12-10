@@ -447,6 +447,7 @@ int main(int argc, char ** argv) {
         for (const auto & l : g_logs) {
             if (l.find("kvcond: bound") != std::string::npos) {
                 bound_line = true;
+                printf("H activation line: %s", l.c_str());
             }
             if (l.find("kvcond: disabled") != std::string::npos) {
                 disabled_line = true;
