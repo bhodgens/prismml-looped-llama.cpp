@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "top-k-hist11.cuh"
 #ifdef GGML_CUDA_USE_CUB
 #    include "top-k-select.cuh" // NVIDIA-only: 32-bit warp masks; used only on the CUB path below
 #endif
@@ -300,6 +301,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Fused single-pass 11-bit histogram + radix-select Top-K for wide prefill rows
+    // (internally gated; falls through untouched otherwise). TOP_K_HIST11=0 disables.
+    if (ggml_cuda_top_k_hist11_try(ctx, dst)) {
+        return;
+    }
+#endif
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
