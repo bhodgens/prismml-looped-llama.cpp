@@ -353,6 +353,15 @@ struct common_params_speculative_draft {
     // at any depth. The MTP head predicts the next few tokens from recent context: 16k rows accept as many
     // drafts as the full history at 131k.
     int32_t n_window = 0;
+    bool    n_window_set = false; // set by --spec-draft-window; if false, the budget ladder may choose the window
+
+    // issue #46: drafter budget ladder (window cap + step-down), --no-draft-ladder disables it
+    bool    window_ladder = true;
+
+    // set by -ctkd/-ctvd: an explicit draft KV type wins over the small-card q8_0 default
+    bool    cache_type_set = false;
+    bool    cache_type_k_set = false; // -ctkd
+    bool    cache_type_v_set = false; // -ctvd
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -411,6 +420,11 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    // --spec-hybrid-ngram / --no-spec-hybrid-ngram (LLAMA_SPEC_HYBRID_NGRAM=0/1):
+    // per-slot 4-gram prompt-lookup relay ahead of built-in MTP with AIMD sizing and cooldown.
+    // -1 = auto (default off), 0 = off, 1 = on. Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    int32_t hybrid_ngram = -1;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -1021,6 +1035,41 @@ struct common_gguf_info {
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
+
+//
+// drafter budget ladder (issue #46, adapted from llamAmpere)
+//
+
+// total draft-KV budget per user at n_parallel users: 24 GB+ cards 250K/300K/350K/400K,
+// small cards 64K/96K/128K/160K (floor 4096). Budget constants reconcile with plan/kvq at merge.
+int common_default_draft_window_cap(int n_parallel, bool small_card);
+
+// true on small-card class: <16 GiB total VRAM on the smallest active GPU
+bool common_is_small_card_gpu(const common_params & params);
+
+// full-history draft KV cost of one row in bytes from the GGUF metadata, 0 = unknown
+size_t common_draft_kv_bytes_per_token(const std::string & path_model, const common_params & params);
+
+// draft window budget given weights/ctx/draft-window inputs, 0 = leave the window unset.
+// applies the ladder cap and the 65536->16384->4096 step-down (128 sinks) when the full draft KV
+// would force host offload. disabled by --no-draft-ladder / LLAMA_ARG_DRAFT_LADDER=0.
+int common_draft_window_budget(const common_params & params, uint32_t n_slot_ctx, size_t gpu_budget_bytes, size_t draft_kv_bytes_per_token);
+
+//
+// kvgpu margin policy (issue #53, harvested constants from llamAmpere)
+//
+
+// margin constants: 1024 MiB target at -np > 1, 896 MiB floor at -np 1, no +256 MiB/slot cushion
+// so spare VRAM goes to hot GPU KV (upstream 47da6a6e Fix B)
+#define COMMON_KVGPU_MARGIN_MULTI_SLOT_MIB  1024
+#define COMMON_KVGPU_MARGIN_SINGLE_SLOT_MIB 896
+
+// draft window floor of the budget ladder, in tokens (issue #46)
+#define COMMON_DRAFT_WINDOW_FLOOR 4096
+
+// LLAMA_KVGPU_AUTO_MARGIN_MIB overrides; default 1024 MiB at n_seq_max > 1, 896 MiB at 1,
+// max with fit_target_bytes
+size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max = 1);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

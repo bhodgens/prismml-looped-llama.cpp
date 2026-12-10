@@ -26,6 +26,14 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
+// hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram / LLAMA_SPEC_HYBRID_NGRAM):
+// max span width when enabled with a compatible neural drafter (0 = off)
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec);
+
+// drafter types that tighten the relay cold match to 16 at >= 32K depth
+bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type);
+
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
@@ -82,6 +90,12 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // hybrid 4-gram prompt-lookup relay: per-round span cap (<= 0: disabled for this sequence) and
+    // in-place rollback cap on recurrent targets (< 0: non-RS target)
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    int32_t n_hybrid_ngram_max    = -1;
+    int32_t n_hybrid_ngram_rs_cap = -1;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

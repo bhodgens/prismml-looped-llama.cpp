@@ -4224,6 +4224,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_k_set = true;
+            params.speculative.draft.cache_type_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -4237,6 +4239,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_v_set = true;
+            params.speculative.draft.cache_type_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -4336,8 +4340,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_window = value;
+            params.speculative.draft.n_window_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW"));
+    add_opt(common_arg(
+        {"--draft-ladder"},
+        {"--no-draft-ladder"},
+        string_format("apply the drafter budget ladder: cap the uncapped draft (MTP) window at the per-user "
+                      "KV budget (24 GB+: 250K/300K/350K/400K total, small cards <16 GB: 64K/96K/128K/160K) "
+                      "and default small-card draft KV to q8_0 (default: %s)",
+                      params.speculative.draft.window_ladder ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.window_ladder = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_DRAFT_LADDER"));
 
     add_opt(common_arg(
         {"--spec-draft-p-split", "--draft-p-split"}, "P",
@@ -4423,6 +4439,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30 (default off in this fork)
+    add_opt(common_arg(
+        {"--spec-hybrid-ngram"},
+        {"--no-spec-hybrid-ngram"},
+        "hybrid 4-gram prompt-lookup relay ahead of built-in MTP drafts: per-slot isolated 4-gram "
+        "index with AIMD span sizing, cooldown protection, and exact target verification "
+        "(LLAMA_SPEC_HYBRID_NGRAM=0/1; default: off)",
+        [](common_params & params, bool value) {
+            params.speculative.hybrid_ngram = value ? 1 : 0;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

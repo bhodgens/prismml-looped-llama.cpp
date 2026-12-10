@@ -111,6 +111,7 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
+    speculative-hybrid-ngram.h
     subproc.cpp
     subproc.h
     trie.cpp

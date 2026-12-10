@@ -18,6 +18,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-hybrid-ngram.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -60,8 +61,15 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
-    auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    int32_t n_max = common_speculative_n_max(&params.speculative);
+    // hybrid 4-gram relay: size verify output rows for AIMD span width on 1u; on multi-user stay within the drafter's own width
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    const int32_t hm_max = common_speculative_hybrid_ngram_max(&params.speculative);
+    if (hm_max > 0 && params.n_parallel <= 1) {
+        n_max = std::max(n_max, hm_max);
+    }
+
+    auto result = common_speculative_get_output_limits(params.n_batch, params.n_parallel, n_max);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1085,6 +1093,11 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // cached hybrid 4-gram relay config from load_model()
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    int32_t spec_hybrid_ngram_max     = 0;    // max relay span (0 = off)
+    bool    spec_hybrid_ngram_rs_wide = true; // LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE
+
     common_speculative_ptr spec;
 
     bool add_bos_token = true;
@@ -1203,6 +1216,9 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        spec_hybrid_ngram_max     = common_speculative_hybrid_ngram_max(&params_base.speculative);
+        spec_hybrid_ngram_rs_wide = common_spec_hybrid_ngram_params::rs_wide_enabled();
 
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -3876,6 +3892,33 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+
+                        // hybrid 4-gram prompt-lookup relay: respect context/request/output caps and RS rollback limits
+                        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30 (multi-user pipestop interplay pruned)
+                        {
+                            int32_t hm_cap    = 0;
+                            int32_t hm_rs_cap = -1;
+                            if (spec_hybrid_ngram_max > 0) {
+                                const int32_t out_per_slot = generating.size() > 1
+                                    ? std::min(params_base.n_outputs_max_per_seq,
+                                            params_base.n_outputs_max / (int32_t) generating.size())
+                                    : params_base.n_outputs_max_per_seq;
+                                hm_cap = std::min(n_draft_max, spec_hybrid_ngram_max);
+                                hm_cap = std::min(hm_cap, std::max(0, out_per_slot - 1));
+                                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                                    hm_rs_cap = (int32_t) llama_n_rs_seq(ctx_tgt);
+                                    // keep multi-user RS batches strictly in-place (no replay stalls on peer slots)
+                                    if (generating.size() > 1 || !spec_hybrid_ngram_rs_wide) {
+                                        hm_cap = std::min(hm_cap, hm_rs_cap);
+                                    }
+                                } else if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                                    hm_cap = 0;
+                                }
+                            }
+                            auto & dp_hm = common_speculative_get_draft_params(spec.get(), slot.id);
+                            dp_hm.n_hybrid_ngram_max    = hm_cap;
+                            dp_hm.n_hybrid_ngram_rs_cap = hm_rs_cap;
+                        }
 
                         drafting.push_back(&slot);
                     }

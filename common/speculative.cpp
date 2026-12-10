@@ -8,6 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "speculative-hybrid-ngram.h"
 #include "sampling.h"
 
 #include <chrono>
@@ -3987,6 +3988,12 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // hybrid 4-gram prompt-lookup relay (--spec-hybrid-ngram, LLAMA_SPEC_HYBRID_NGRAM), see speculative-hybrid-ngram.h
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    common_spec_hybrid_ngram_params             hybrid_ngram;
+    std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state; // [n_seq]
+    common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4094,9 +4101,17 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
     if (arch != "dflash") {
-        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
+        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d9fa7c0e - guard the missing-key read so an
+        // unrecognized draft GGUF fails detection instead of asserting
+        const int64_t bc_id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+        if (bc_id < 0) {
+            return {};
+        }
+        const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), bc_id);
 
-        if (gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+        if (block_count > 0 && gguf_find_tensor(gguf_ctx.get(), ("blk." + std::to_string(block_count - 1) + ".nextn.eh_proj.weight").c_str()) >= 0) {
+            SPC_INF("auto-detected speculative type '%s' from the draft model metadata (%s)\n",
+                    common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_MTP).c_str(), arch.c_str());
             return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         }
 
@@ -4113,8 +4128,35 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     return { type };
 }
 
+// hybrid 4-gram relay gating: drafter types the relay may lead. This fork runs built-in MTP;
+// upstream also led DFlash2/DSpark chains (common_speculative_hybrid_ngram_ok in 4d3a0f30), pruned here.
+static bool common_speculative_hybrid_ngram_ok(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+}
+
+bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+}
+
+int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec) {
+    if (spec == nullptr || spec->has_synth()) {
+        return 0;
+    }
+    // default off here (upstream ships default on): opt in via --spec-hybrid-ngram or LLAMA_SPEC_HYBRID_NGRAM=1
+    if (!common_spec_hybrid_ngram_params::resolve_enabled(spec->hybrid_ngram, /*default_on=*/ false)) {
+        return 0;
+    }
+    for (auto t : spec->types) {
+        if (common_speculative_hybrid_ngram_ok(t)) {
+            return common_spec_hybrid_ngram_params::resolve_k_max();
+        }
+    }
+    return 0;
+}
+
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
     uint32_t result = 0;
+
     for (size_t i = 0; i < configs.size(); i++) {
         result |= (1u << configs[i]);
     }
@@ -4586,7 +4628,39 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .hybrid_ngram = */ {},
+        /* .hybrid_ngram_state = */ {},
+        /* .hybrid_ngram_impl  = */ nullptr,
     });
+
+    // hybrid 4-gram prompt-lookup relay: engages ahead of the first compatible neural drafter
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30 (default flipped to off for this fork)
+    if (!params.has_synth() && common_spec_hybrid_ngram_params::resolve_enabled(params.hybrid_ngram, /*default_on=*/ false)) {
+        for (auto & impl : result->impls) {
+            if (common_speculative_hybrid_ngram_ok(impl->type)) {
+                result->hybrid_ngram_impl = impl.get();
+                break;
+            }
+        }
+        if (result->hybrid_ngram_impl != nullptr) {
+            const bool deep_cold_16 = common_speculative_hybrid_ngram_deep_cold_16(result->hybrid_ngram_impl->type);
+            const auto hcfg = common_spec_hybrid_ngram_params::from_env(params.hybrid_ngram, /*default_on=*/ false, deep_cold_16);
+            result->hybrid_ngram = hcfg;
+            result->hybrid_ngram_state.assign(n_seq, common_spec_hybrid_ngram_state());
+            for (auto & hs : result->hybrid_ngram_state) {
+                hs.reset();
+            }
+            SPC_INF("hybrid 4-gram relay (--spec-hybrid-ngram): ENGAGED (drafter %s, cold_min=%d, deep_cold_min=%d@>=%d, hot_min=%d, "
+                    "k_start=%d, k_step=%d, k_max=%d, rs_streak=%d, wide_min_toks=%d, wide_cool=%d, cool=%d, rs_wide=%s, slots=%u)\n",
+                    common_speculative_type_to_str(result->hybrid_ngram_impl->type).c_str(),
+                    hcfg.cold_min, hcfg.effective_cold_min(hcfg.deep_cold_ctx > 0 ? hcfg.deep_cold_ctx : 0), hcfg.deep_cold_ctx,
+                    hcfg.hot_min, hcfg.k_start, hcfg.k_step, hcfg.k_max,
+                    hcfg.rs_step_streak, hcfg.rs_wide_min_toks, hcfg.wide_cool_base, hcfg.cool_base,
+                    hcfg.rs_wide ? "on" : "off", n_seq);
+        } else {
+            SPC_INF("%s", "hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n");
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -4643,6 +4717,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size()) {
+        spec->hybrid_ngram_state[seq_id].reset();
+    }
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
@@ -4690,6 +4768,49 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             return;
+        }
+    }
+
+    // hybrid 4-gram prompt-lookup relay: per-slot isolated 4-gram hash lookup ahead of built-in MTP.
+    // On hit, proposes an AIMD-sized span directly from the slot's history with point-mass verify and skips the neural drafter.
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30 (DFlash/copy-first/PIPESTOP interplay pruned)
+    if (spec->hybrid_ngram_impl != nullptr && spec->hybrid_ngram.enabled) {
+        bool any_hit = false;
+
+        for (size_t i = 0; i < dparams.size() && i < spec->hybrid_ngram_state.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & hs = spec->hybrid_ngram_state[i];
+            hs.active_n    = 0;
+            hs.cooled_last = false;
+            if (dp.prompt != nullptr && dp.n_hybrid_ngram_max > 0) {
+                llama_tokens span = hs.propose(spec->hybrid_ngram, dp.prompt->data(), (int32_t) dp.prompt->size(),
+                        dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap);
+                if (!span.empty()) {
+                    *dp.result = std::move(span);
+                    if (dp.result_q) {
+                        dp.result_q->clear(); // point-mass verify: 100% exact target distribution at any temperature
+                    }
+                    dp.drafting = false;
+                    spec->impl_last[i] = spec->hybrid_ngram_impl;
+                    hs.on_draft((int32_t) dp.result->size());
+                    any_hit = true;
+                }
+            }
+        }
+
+        if (any_hit) {
+            int n_drafting = 0;
+            for (auto & dp : dparams) {
+                if (dp.drafting) {
+                    n_drafting++;
+                }
+            }
+            if (n_drafting == 0) {
+                return;
+            }
         }
     }
 
@@ -4771,6 +4892,16 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 
+        // hybrid 4-gram relay: a hit round was not drafted by the neural drafter; score the hybrid controller, then
+        // let impl_last (MTP) run its normal accept for KV/hidden carry. Other impls get is_other = true, as usual.
+        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30 (their is_other-only notify feeds a
+        // richer MTP accept; ours ignores is_other, so it must run normally after a relay round)
+        const bool relay_round = seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size() &&
+                spec->hybrid_ngram_state[seq_id].active_n > 0;
+        if (relay_round) {
+            spec->hybrid_ngram_state[seq_id].on_accept(spec->hybrid_ngram, n_accepted);
+        }
+
         if (impl->n_acc_tokens_per_pos.size() < n_accepted) {
             impl->n_acc_tokens_per_pos.resize(n_accepted, 0);
         }
@@ -4834,6 +4965,19 @@ std::vector<enum common_speculative_type> common_speculative_get_types(const com
 void common_speculative_print_stats(const common_speculative * spec) {
     if (spec == nullptr) {
         return;
+    }
+
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
+    for (size_t i = 0; i < spec->hybrid_ngram_state.size(); ++i) {
+        const auto & hs = spec->hybrid_ngram_state[i];
+        if (hs.n_lookups > 0 || hs.n_rounds > 0) {
+            SPC_INF("statistics hybrid-ngram: seq = %zu, #lookups = %" PRIu64 ", #hits = %" PRIu64 ", #rounds = %" PRIu64
+                    ", #gen tokens = %" PRIu64 ", #acc tokens = %" PRIu64 " (%.1f%%), #full spans = %" PRIu64
+                    ", #poor spans = %" PRIu64 ", #cooled = %" PRIu64 ", max K = %d\n",
+                    i, hs.n_lookups, hs.n_hits, hs.n_rounds, hs.n_gen, hs.n_acc,
+                    hs.n_gen > 0 ? 100.0 * (double) hs.n_acc / (double) hs.n_gen : 0.0,
+                    hs.n_full, hs.n_poor, hs.n_cooled, hs.max_k);
+        }
     }
 
     for (const auto & impl : spec->impls) {
