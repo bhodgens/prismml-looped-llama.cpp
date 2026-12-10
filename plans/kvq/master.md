@@ -586,6 +586,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   this commit forward. Gates mine: 236/236 store (27 new), kvq 5/5, race 8/8, ASCII clean.
   W2 campaign lane dispatched on the fixed tip (async determinism -n 64 3x, stat_pf anchor probe
   -n 256, W1 ladder, 1.15x vs q8 cells with load>=10 VOID rule, board per-cell).
+- CA-42 (band numbers land 2026-12-10, borg ~/git/kvq-eval/repo/band128/):
+  128K q8 FLOOR (f16 vs q8_0, 131072 pos): KLD 0.000764, top-1 0.9969 (130669/131072), 403 flips,
+  max margin 11.6001 - holds at depth (32K floor was 0.000760/0.9969/102). floor-cmp 'gate: PASS'
+  line = placeholder-threshold trap (CA-31), numbers cited.
+  128K K2-only SIM (this branch's harness, V exact): KLD 0.005667 (> 0.005 bar), top-1 0.9786
+  (< the AMENDED 0.98 bar), 2807 flips, max margin 11.6001 (anatomy still near-tie, floor's class).
+  => RULING A CONDITION NOT MET at 128K: owner escalation per the ruling's own terms. Note
+  degradation goes the WRONG way for option D (per-depth >=128K): 32K 0.9840 -> 128K 0.9786; D's
+  premise (deep ctx safer) is falsified - deeper is where kvq drifts most vs floor. 128K is also
+  exactly the depth the feature exists for, so a bar below 0.9786 or a shallower ship scope are the
+  only paths that keep any ship story; STOP-with-evidence remains fully defensible.
+  Fair K2V1 128K: v-writeback sim ~86% pass-1 (STATUSFAIR tonight); shaped-recipe fair cell now
+  ALSO racing on socrates (sealkv harness worktree sim-vwb-soc, --bms K-only + --sink-exact 128
+  --window 256 --v-writeback 1, built + launching tonight) - if the ship candidate is 'fair with
+  shaping', that row is the number that must clear the bar, not plain K2V1.
+  Deck slide 6 updated with the breach; awaiting owner decision before merge.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
