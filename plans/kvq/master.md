@@ -560,6 +560,21 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   test-kvq-fidelity.cpp (CA-23 rewrite) - use the sealkv worktree binary for fair cells instead;
   (6) harness bits-accounting facts from sealkv: tables dominate at chunk 8192 (0.263 b/v), chunk
   32768 cuts them 4x - fold into ship-chunk sizing discussion.
+- CA-40 (gh #62 CLOSED, commit 379ed91c1, fix-lane evidence deleg_abc4151a): the tier-2 'dead-wait'
+  was a CPU LIVELOCK: publish_chunks fit read rows with stride g*2*ROW vs writer/contract
+  (g*n_crow+r)*2*ROW -> NaN q8_0 scales dequantized as garbage -> cov -> ideal=NaN ->
+  (int)nearbyint(NaN) UB = INT_MIN -> alloc_bits while(sum!=target) ~5.5e11 passes at 100% CPU.
+  Fix = correct stride + isfinite clamp (defense). Lane's thread-sweep method (ptrace blocked):
+  /proc state showed 1 thread R wchan=0 spinning, rest idle. Exonerated: anchor/join/event paths
+  (pf_placed=0 in hung AND fixed runs). Gates (lane + orchestrator re-verify): 3x RC=0 repro with
+  'published 1 chunk(s), n_coarse=8192' + dtor stats, md5-identical outputs (spinner/t-s excluded),
+  Mac 202/202 + kvq 5/5 + default-off identity 4/4 byte-identical. NEW FACTS: (1) W2a determinism
+  at ship geometry is PROVEN by these 3 runs (first real two-tier e2e outputs bitwise equal);
+  (2) pf_placed=0 persists live = gh #40 anchor never places end-to-end (publish happens after
+  first graph build + graph reuse may freeze no-anchor graph) - open follow-on, NOT correctness-
+  blocking (fetch_state degrades to armed, reads coarse+tail - proven working); (3) publish fit
+  ~150 s/chunk synchronous in poll = gh #64 ship perf blocker - fix lane dispatched (parallelize
+  (layer,head,K/V) fits across gather pool + async publish option).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
