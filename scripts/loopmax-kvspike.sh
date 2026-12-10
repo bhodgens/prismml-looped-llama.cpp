@@ -63,6 +63,9 @@ PORT_BASE=${KVSPIKE_PORT_BASE:-45611}   # unique band; we kill only our own port
 CTX=${KVSPIKE_CTX:-4096}
 N_PREDICT=${KVSPIKE_N_PREDICT:-96}
 SERVER_WAIT=${KVSPIKE_SERVER_WAIT:-240}
+# the kvcond bound line is library LLAMA_LOG_INFO = server verbosity 4
+# (common_log_get_verbosity maps INFO to LOG_LEVEL_TRACE); the -lv 3 default hides it
+LV=${KVSPIKE_LV:-4}
 BAR_TAU=2.38                            # promote bar: 2.28 + 0.10 (issue #30)
 BASE_LO=2.13; BASE_HI=2.43              # G6 band: 2.28 +/- 0.15
 
@@ -89,8 +92,8 @@ server_cmd() { # $1=T $2=kvcond(on|off) $3=port -> echo the launch line
     envs+=(CUDA_VISIBLE_DEVICES=0 "LLAMA_LOOPED_PASSES=$t")
     printf 'env'
     for e in "${envs[@]}"; do printf ' %q' "$e"; done
-    printf ' %q --model %q -ngl 999 -c %s --flash-attn off --spec-type draft-mtp --jinja --host 127.0.0.1 --port %s\n' \
-        "$BUILD/bin/llama-server" "$MODEL" "$CTX" "$port"
+    printf ' %q --model %q -ngl 999 -c %s --flash-attn off --spec-type draft-mtp --jinja -lv %s --host 127.0.0.1 --port %s\n' \
+        "$BUILD/bin/llama-server" "$MODEL" "$CTX" "$LV" "$port"
 }
 
 arm_params() { # $1=arm -> sets global ARM_T ARM_KC
@@ -249,7 +252,8 @@ fi
 
 if (( CHECK_IMPL )); then
     # kvcond strings live in libllama.so on shared builds, llama-server on static ones
-    for cand in "$BUILD/bin/llama-server" "$BUILD/common/libllama.so" "$BUILD/src/libllama.so"; do
+    # (socrates build-kvspike ships the .so under bin/, not src/)
+    for cand in "$BUILD/bin/llama-server" "$BUILD/common/libllama.so" "$BUILD/src/libllama.so" "$BUILD/bin/libllama.so"; do
         if [[ -e "$cand" ]] && strings "$cand" | grep -q "kvcond: bound"; then
             echo "check-impl: kvcond gate found in $cand"; KVCOND_FOUND=1; break
         fi
@@ -261,7 +265,7 @@ fi
 preflight
 : > "$OUT/gates.txt"
 {
-    echo "harness=chat /v1/chat/completions ctx=$CTX n_predict=$N_PREDICT prompts=${#PROMPTS[@]} reps=$REPS paired-interleaved fa=off"
+    echo "harness=chat /v1/chat/completions ctx=$CTX n_predict=$N_PREDICT prompts=${#PROMPTS[@]} reps=$REPS paired-interleaved fa=off lv=$LV"
     git -C "$BUILD/.." rev-parse HEAD 2>/dev/null || echo "build commit: unknown"
 } > "$OUT/header.txt"
 

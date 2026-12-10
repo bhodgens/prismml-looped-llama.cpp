@@ -1020,6 +1020,16 @@ int64_t llama_kvcond_bind(llama_context * ctx_tgt, llama_context * ctx_dft,
 
     const uint32_t t = kvcond_passes(*m);
 
+    // state proof, logged once: env landed + independently-resolved T (the t<2 path below
+    // is a silent no-op; without this a suppressed-verbosity run cannot distinguish it)
+    static bool state_logged = false;
+    if (!state_logged) {
+        state_logged = true;
+        const bool ternary = m->tok_embd && m->tok_embd->type == GGML_TYPE_PTQ1_0;
+        LLAMA_LOG_INFO("kvcond: env seen, resolved t=%u ternary=%d cfg=[%u,%u)x%u\n",
+                t, (int) ternary, m->cfg.start, m->cfg.end, m->cfg.count);
+    }
+
     // hard no-op at T=1: extra-pass slots do not exist (looped_n_slots == n_phys)
     if (t < 2) {
         return -1;
