@@ -537,6 +537,29 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   T4 design note; mechanics identical, quality refinement only); (3) gh #41 gates crow=128 Strix
   two-tier only. Merge rehearsal CA-35 predates this tip: re-run merge-tree precondition at merge
   time (new commits touch qwen35-looped? no - ggml.c/h, store, tests: conflict set unchanged).
+- CA-39 (band PROTOCOL correction, sealkv session board warning 2026-12-10, VERIFIED):
+  the sim harness codec as ported to plan/kvq codes K rows but NEVER writes V rows back
+  (fit_offline computes V reconstruction + frob, writes nothing) - all C5b band cells, 32K frozen
+  AND tonight's 128K sim (socrates 1725652 + borg), measure K2-only, NOT K2V1. sealkv session
+  proved it on their harness (plans/sealkv-fold/01-results.md, commit 0482a0c4e: --v-writeback 0
+  reproduces our numbers; their baseline A cell 0.003797/0.9839 matches our socrates 0.004235/0.9840
+  to noise). Consequences: (1) band table rows relabel K2-only everywhere (deck slide 6 + docs +
+  master C5b block); (2) fair K2V1 32K already measured by sealkv: base both-coded 0.006156/0.9779
+  (KLD FAILS 0.005 bar), best fair cell C (BMS+sink/window-exact) 0.005120/0.9803, shaping cell E
+  legacy-protocol 0.003149/0.9872 - V-coding penalty is real (+197 flips at equal bits), shaping
+  recovers ~38%; (3) owner ruling A (TOP1_MIN 0.98, accepted 2026-12-09) is restated on the
+  honest basis: it holds for the K2-only band numbers AND for top-1 of fair cells (0.9779-0.9803
+  straddles 0.98; KLD 0.006156 > 0.005 FAILS for fair-base - the KLD bar is what the fair protocol
+  stresses), so a FAIR-band re-decision is parked to the owner: options (a) ship K2V1 + BMS-K-only
+  + sink/window shaping per cell E/C recipe (raises eff bits 1.794 -> 2.425-2.548, memory story
+  still ~6.6-7x vs f16), (b) ship K2V1 plain and accept KLD 0.005 breach at 32K (passes at
+  higher ctx once V bytes amortize), (c) re-scope the ship codec to K2 + f16-V (4.8 b/v, weakest
+  memory win); (4) 128K fair cells: tonight's rc=0 sim compared + labeled K2-only; a v-writeback
+  128K sim relaunched on borg from the sealkv harness worktree ~/git/kvq-eval/sim-vwb (a946f81b65)
+  - ETA ~+1 day; (5) cherry-pick of 6434736d0..0482a0c4e into plan/kvq CONFLICTS in
+  test-kvq-fidelity.cpp (CA-23 rewrite) - use the sealkv worktree binary for fair cells instead;
+  (6) harness bits-accounting facts from sealkv: tables dominate at chunk 8192 (0.263 b/v), chunk
+  32768 cuts them 4x - fold into ship-chunk sizing discussion.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
