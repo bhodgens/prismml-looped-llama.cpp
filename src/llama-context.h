@@ -451,6 +451,10 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+    // 4-slot pinned async H2D ring for packed prefill inputs
+    mutable llama_pinned_upload_ring pf_upload;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -28,6 +29,7 @@ struct loop_lora_ctx;
 struct llama_prec_policy;
 struct llama_hadamard;
 struct llama_model;
+struct llama_pinned_upload_ring; // issue #45: defined below, near llm_graph_params
 
 class llama_moe_cache;
 
@@ -200,6 +202,10 @@ public:
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
 
     float scale_tok = 1.0f;
+
+    // issue #45: when set (device graphs), packed prefill inputs upload via the pinned ring without blocking
+    ggml_backend_sched_t         sched     = nullptr;
+    llama_pinned_upload_ring *   pf_upload = nullptr;
 
     const int64_t n_embd = 0;
 };
@@ -979,6 +985,121 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+// persistent 4-slot pinned host upload ring for stream-ordered async H2D of packed prefill inputs (tokens + embd).
+// avoids a per-chunk host alloc and removes the blocking set_inputs stalls; inert when the device has no pinned
+// host buffer type (the acquire returns -1 and the caller falls back to the blocking path)
+struct llama_pinned_upload_ring {
+    struct slot_t {
+        ggml_backend_buffer_t buf     = nullptr;
+        ggml_backend_event_t  ev      = nullptr;
+        ggml_backend_dev_t    dev     = nullptr;
+        size_t                cap     = 0;
+        bool                  pending = false;
+    };
+    static constexpr int    N_SLOTS        = 4;
+    static constexpr size_t MAX_SLOT_BYTES = 32ULL << 20;
+
+    std::array<slot_t, N_SLOTS> slots{};
+    int next_slot = 0;
+
+    // issue #45: packed prefill uploads go through the ring only above this token count; small batches stay on
+    // the direct path (matches llamAmpere LLAMA_PF_PACKED_INPUTS gating, n_tokens >= 64)
+    static bool enabled(int64_t n_tokens) {
+        static const bool on = [] { const char * e = getenv("LLAMA_PF_PACKED_INPUTS"); return e == nullptr || atoi(e) != 0; }();
+        return on && n_tokens >= 64;
+    }
+
+    // the backend of the device owning t, looked up in the scheduler; nullptr when the tensor is host-resident
+    // or the owning device is not part of the sched (the graph inputs are copied there by the sched anyway)
+    ggml_backend_t backend_for(ggml_backend_sched_t sched, const ggml_tensor * t) const {
+        if (!sched || !t || t->buffer == nullptr) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return nullptr;
+        }
+        const int n = ggml_backend_sched_get_n_backends(sched);
+        for (int i = 0; i < n; i++) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            if (b && ggml_backend_get_device(b) == dev) {
+                return b;
+            }
+        }
+        return nullptr;
+    }
+
+    void free_all(ggml_backend_sched_t sched) {
+        bool any_pending = false;
+        for (const auto & s : slots) {
+            any_pending = any_pending || s.pending;
+        }
+        if (any_pending && sched != nullptr) {
+            ggml_backend_sched_synchronize(sched);
+        }
+        for (auto & s : slots) {
+            if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
+            if (s.ev)  { ggml_backend_event_free(s.ev);   s.ev  = nullptr; }
+            s.dev = nullptr;
+            s.cap = 0;
+            s.pending = false;
+        }
+        next_slot = 0;
+    }
+
+    int acquire(ggml_backend_t backend, size_t total_bytes, uint8_t * & out_ptr) {
+        out_ptr = nullptr;
+        if (!backend || total_bytes == 0 || total_bytes > MAX_SLOT_BYTES) {
+            return -1;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (!dev || !host_buft) {
+            return -1;
+        }
+        const int idx = next_slot;
+        auto & s = slots[idx];
+        if (s.pending) {
+            ggml_backend_event_synchronize(s.ev);
+            s.pending = false;
+        }
+        if (!s.buf || s.dev != dev || s.cap < total_bytes) {
+            if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; s.cap = 0; }
+            if (s.ev && s.dev != dev) { ggml_backend_event_free(s.ev); s.ev = nullptr; }
+            const size_t alloc_sz = (total_bytes + 4095) & ~size_t(4095);
+            s.buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+            if (!s.buf) {
+                return -1;
+            }
+            if (!s.ev) {
+                s.ev = ggml_backend_event_new(dev);
+                if (!s.ev) {
+                    ggml_backend_buffer_free(s.buf);
+                    s.buf = nullptr;
+                    return -1;
+                }
+            }
+            s.dev = dev;
+            s.cap = alloc_sz;
+        }
+        next_slot = (next_slot + 1) % N_SLOTS;
+        out_ptr = (uint8_t *) ggml_backend_buffer_get_base(s.buf);
+        return idx;
+    }
+
+    void commit_async2(int idx, ggml_backend_t backend, ggml_tensor * t1, size_t off1, size_t n1, ggml_tensor * t2, size_t off2, size_t n2) {
+        auto & s = slots[idx];
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(s.buf);
+        ggml_backend_tensor_set_async(backend, t1, base + off1, 0, n1);
+        if (t2 && n2 > 0) {
+            ggml_backend_tensor_set_async(backend, t2, base + off2, 0, n2);
+        }
+        ggml_backend_event_record(s.ev, backend);
+        s.pending = true;
+    }
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -991,6 +1112,10 @@ struct llm_graph_params {
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
+
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+    // persistent pinned async upload ring for packed prefill inputs (null when off)
+    llama_pinned_upload_ring * pf_upload = nullptr;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
@@ -1290,6 +1415,8 @@ struct llm_graph_context {
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+
+    llama_pinned_upload_ring * const pf_upload; // see llm_graph_params
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;

@@ -609,6 +609,114 @@ static void test_buffer_size_zero() {
 
 // Test re-using gallocr for a different graph. The new graph has the same
 // total size, but one of the chunks is larger, so reallocation is required.
+//
+// ggml_gallocr_plan_fits / ggml_gallocr_reserve_planned (Adapted-from: llamAmpere 77280360, issue #45)
+
+// same-size rebuild must fit the existing buffers: plan_fits true, no new allocation
+static void test_plan_fits_reuses_buffers() {
+    dummy_backend backend = dummy_backend_init(64, /*align*/ 4);
+
+    auto [ctx1, graph1, ctx1_ptr] = make_context();
+    ggml_tensor * a[4];
+    a[0] = make_input_with_size(ctx1, 24);
+    a[1] = make_input_with_size(ctx1, 16);
+    a[2] = ggml_view_1d(ctx1, a[0], 4, 0);
+    a[3] = ggml_add(ctx1, a[2], a[1]);
+    assign_names(ctx1);
+    ggml_set_output(a[3]);
+    ggml_build_forward_expand(graph1, a[3]);
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph1, NULL, NULL));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph1));
+    check_all_allocated(graph1);
+    const size_t total0 = backend.context->allocated_total();
+
+    auto [ctx2, graph2, ctx2_ptr] = make_context();
+    ggml_tensor * b[4];
+    b[0] = make_input_with_size(ctx2, 24);
+    b[1] = make_input_with_size(ctx2, 16);
+    b[2] = ggml_view_1d(ctx2, b[0], 4, 0);
+    b[3] = ggml_add(ctx2, b[2], b[1]);
+    assign_names(ctx2);
+    ggml_set_output(b[3]);
+    ggml_build_forward_expand(graph2, b[3]);
+
+    GGML_ASSERT(ggml_gallocr_plan_fits(galloc.get(), graph2, NULL, NULL));
+    GGML_ASSERT(ggml_gallocr_reserve_planned(galloc.get()));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph2));
+    check_all_allocated(graph2);
+    GGML_ASSERT(backend.context->allocated_total() == total0);
+}
+
+// a plan that needs more space must report false, and the planned buffers must still be backed after sync+apply
+static void test_plan_fits_rejects_growth() {
+    dummy_backend backend = dummy_backend_init(64, /*align*/ 4);
+
+    auto [ctx1, graph1, ctx1_ptr] = make_context();
+    ggml_tensor * a[3];
+    a[0] = make_input_with_size(ctx1, 24);
+    a[1] = make_input_with_size(ctx1, 24);
+    a[2] = ggml_add(ctx1, a[0], a[1]);
+    assign_names(ctx1);
+    ggml_set_output(a[2]);
+    ggml_build_forward_expand(graph1, a[2]);
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph1, NULL, NULL));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph1));
+
+    auto [ctx2, graph2, ctx2_ptr] = make_context();
+    ggml_tensor * b[3];
+    b[0] = make_input_with_size(ctx2, 40);
+    b[1] = make_input_with_size(ctx2, 40);
+    b[2] = ggml_add(ctx2, b[0], b[1]);
+    assign_names(ctx2);
+    ggml_set_output(b[2]);
+    ggml_build_forward_expand(graph2, b[2]);
+
+    GGML_ASSERT(!ggml_gallocr_plan_fits(galloc.get(), graph2, NULL, NULL));
+    // after the caller drains the backends, the computed plan can still be backed (buffers grow)
+    GGML_ASSERT(ggml_gallocr_reserve_planned(galloc.get()));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph2));
+    check_all_allocated(graph2);
+    GGML_ASSERT(backend.context->allocated_total() > 0);
+}
+
+// reserve_n_size must not leave a reusable plan behind (alloc_graph has to re-plan the next graph)
+static void test_reserve_n_size_invalidates_plan() {
+    dummy_backend backend = dummy_backend_init(64, /*align*/ 4);
+
+    auto [ctx1, graph1, ctx1_ptr] = make_context();
+    ggml_tensor * a[4];
+    a[0] = make_input_with_size(ctx1, 24);
+    a[1] = make_input_with_size(ctx1, 16);
+    a[2] = ggml_view_1d(ctx1, a[0], 4, 0);
+    a[3] = ggml_add(ctx1, a[2], a[1]);
+    assign_names(ctx1);
+    ggml_set_output(a[3]);
+    ggml_build_forward_expand(graph1, a[3]);
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+    size_t sizes[1] = { 0 };
+    ggml_gallocr_reserve_n_size(galloc.get(), graph1, NULL, NULL, sizes);
+    GGML_ASSERT(sizes[0] == 40);
+
+    // same node/leaf count, different tensors: the measured plan must not be reused, alloc_graph must re-plan
+    auto [ctx2, graph2, ctx2_ptr] = make_context();
+    ggml_tensor * b[4];
+    b[0] = make_input_with_size(ctx2, 8);
+    b[1] = make_input_with_size(ctx2, 8);
+    b[2] = ggml_view_1d(ctx2, b[0], 2, 0);
+    b[3] = ggml_add(ctx2, b[2], b[1]);
+    assign_names(ctx2);
+    ggml_set_output(b[3]);
+    ggml_build_forward_expand(graph2, b[3]);
+
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph2));
+    check_all_allocated(graph2);
+}
+
 static void test_reallocation() {
     dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
     ggml_gallocr_ptr galloc;
@@ -1119,6 +1227,9 @@ int main() {
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
+    run("test_plan_fits_reuses_buffers", test_plan_fits_reuses_buffers);
+    run("test_plan_fits_rejects_growth", test_plan_fits_rejects_growth);
+    run("test_reserve_n_size_invalidates_plan", test_reserve_n_size_invalidates_plan);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);

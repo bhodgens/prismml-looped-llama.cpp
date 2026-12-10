@@ -357,6 +357,34 @@ bool llm_graph_input_dspark_logsnr::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+    // packed prefill upload: tokens and embd in one pinned slot, two stream-ordered async H2D, no blocking
+    // per-node sync bubble. falls back to the blocking path when the ring is off, the inputs are host-resident,
+    // they map to different backends, or no pinned host buffer type exists for the device
+    if (ubatch->token && !ubatch->is_mixed() && !scale_rows && pf_upload && llama_pinned_upload_ring::enabled(ubatch->n_tokens)) {
+        const int64_t n_tokens = ubatch->n_tokens;
+
+        ggml_backend_t b_tok = pf_upload->backend_for(sched, tokens);
+        if (b_tok && (!ubatch->embd || !embd || pf_upload->backend_for(sched, embd) == b_tok)) {
+            const size_t n_tok_bytes  = n_tokens * ggml_element_size(tokens);
+            const size_t n_embd_bytes = (ubatch->embd && embd)
+                ? n_tokens * n_embd * ggml_element_size(embd)
+                : 0;
+
+            uint8_t * slot = nullptr;
+            const int idx = pf_upload->acquire(b_tok, n_tok_bytes + n_embd_bytes, slot);
+            if (idx >= 0) {
+                memcpy(slot, ubatch->token, n_tok_bytes);
+                if (n_embd_bytes) {
+                    GGML_ASSERT(n_embd == embd->ne[0]);
+                    memcpy(slot + n_tok_bytes, ubatch->embd, n_embd_bytes);
+                }
+                pf_upload->commit_async2(idx, b_tok, tokens, 0, n_tok_bytes, embd, n_tok_bytes, n_embd_bytes);
+                return;
+            }
+        }
+    }
+
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -1891,6 +1919,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     rope_type        (hparams.rope_type),
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
+    pf_upload        (params.pf_upload),
     cvec             (params.cvec),
     loras            (params.loras),
     mctx             (params.mctx),
@@ -3084,6 +3113,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+    inp->sched     = sched;
+    inp->pf_upload = pf_upload;
 
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it

@@ -822,8 +822,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
-static bool ggml_gallocr_reserve_n_impl(
-        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+static void ggml_gallocr_plan_impl(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -900,7 +900,10 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
     }
+}
 
+// apply the plan made by ggml_gallocr_plan_impl: (re)allocate the backing buffers when the plan needs more space
+static bool ggml_gallocr_reserve_buffers_impl(ggml_gallocr_t galloc) {
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -933,14 +936,10 @@ static bool ggml_gallocr_reserve_n_impl(
             }
 #endif
             ggml_vbuffer_free(galloc->buffers[i]);
-            if (no_alloc) {
-                galloc->buffers[i] = NULL;
-            } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-                if (galloc->buffers[i] == NULL) {
-                    GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
-                    return false;
-                }
+            galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            if (galloc->buffers[i] == NULL) {
+                GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                return false;
             }
         }
     }
@@ -950,17 +949,51 @@ static bool ggml_gallocr_reserve_n_impl(
 
 void ggml_gallocr_reserve_n_size(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
-    GGML_ASSERT(ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ true));
+    ggml_gallocr_plan_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
         }
     }
+    // measuring must not leave a reusable plan behind: alloc_graph could otherwise assign tensors from it
+    // into buffers sized for the previous graph
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
-    return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
+    ggml_gallocr_plan_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    return ggml_gallocr_reserve_buffers_impl(galloc);
+}
+
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+// plan the graph against the current buffers and report whether the plan fits them without freeing or growing
+// any of them. when true the assignments are already in place and no buffer will be replaced, so work still in
+// flight keeps valid memory and the caller can skip draining the backends. when false the plan is still
+// computed: after the caller drains the backends, ggml_gallocr_reserve_planned backs it exactly like reserve_n
+bool ggml_gallocr_plan_fits(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    ggml_gallocr_plan_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct vbuffer * b = galloc->buffers[i];
+        if (b == NULL) {
+            return false;
+        }
+        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+            const size_t need = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+            if (need > ggml_vbuffer_chunk_size(b, c)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+// back the plan from a successful ggml_gallocr_plan_fits without planning it again
+bool ggml_gallocr_reserve_planned(ggml_gallocr_t galloc) {
+    return ggml_gallocr_reserve_buffers_impl(galloc);
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {

@@ -67,6 +67,18 @@ GGML_API bool ggml_gallocr_reserve_n(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids);
 
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/77280360204e003621c25755f6ae1ec82276c660 (llamAmpere, MIT)
+// plan the graph against the current buffers without freeing or growing any of them; returns true if the plan
+// fits, in which case the tensor assignments are already in place and ggml_gallocr_reserve_planned can back
+// them, letting the caller skip draining the backends before the next compute
+GGML_API bool ggml_gallocr_plan_fits(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids);
+// apply the plan left by a successful ggml_gallocr_plan_fits
+GGML_API bool ggml_gallocr_reserve_planned(ggml_gallocr_t galloc);
+
 // automatic reallocation if the topology changes when using a single buffer
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
