@@ -2548,9 +2548,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // loopmax-fold 02: with KV conditioning on, catch-up rows must not ride into the
     // draft decode after the bind - they would overwrite the copied final-pass rows
-    static bool kvcond_on() {
-        const char * e = getenv("LLAMA_MTP_KVCOND");
-        return e && atoi(e) != 0;
+    static bool kvcond_on(llama_context * ctx_tgt) {
+        return llama_kvcond_active(ctx_tgt);
     }
 
     // decode the deferred rows on their own (fallback for prompts split into tiny ubatches, or a
@@ -3251,7 +3250,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!d.pending) {
                 continue;
             }
-            const bool leads_in = !kvcond_on() && dp.drafting && d.n_valid > 0 && d.pos[d.n_valid - 1] + 1 == dp.pos0;
+            const bool leads_in = !kvcond_on(params.ctx_tgt) && dp.drafting && d.n_valid > 0 && d.pos[d.n_valid - 1] + 1 == dp.pos0;
             if (!leads_in) {
                 if (!flush_deferred(seq_id)) {
                     dp.drafting = false;

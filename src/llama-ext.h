@@ -112,6 +112,10 @@ LLAMA_API int64_t llama_kvcond_bind(
         llama_seq_id seq_id,
         llama_pos pos0);
 
+// True when bind would copy: gate on, looped model, runtime passes >= 2. The driver
+// uses it to keep the T=1 no-op path bit-identical to gate-off.
+LLAMA_API bool llama_kvcond_active(struct llama_context * ctx_tgt);
+
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits

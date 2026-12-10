@@ -995,6 +995,15 @@ static uint32_t kvcond_passes(const llama_model_qwen35_looped & m) {
     return t;
 }
 
+bool llama_kvcond_active(llama_context * ctx_tgt) {
+    const char * e = getenv("LLAMA_MTP_KVCOND");
+    if (!e || atoi(e) == 0) {
+        return false;
+    }
+    const auto * m = dynamic_cast<const llama_model_qwen35_looped *>(&ctx_tgt->get_model());
+    return m != nullptr && kvcond_passes(*m) >= 2;
+}
+
 int64_t llama_kvcond_bind(llama_context * ctx_tgt, llama_context * ctx_dft,
                           llama_seq_id seq_id, llama_pos pos0) {
     // env read per call, not static: A/B both gates in one process (LLAMA_MTP_STAGED style)
