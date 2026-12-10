@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <map>
+#include <memory>
 #include <regex>
 #include <string>
 #include <vector>
@@ -125,6 +126,16 @@ struct llama_grammar_trigger_pattern {
     size_t find(const std::string & input) const;
 };
 
+struct llama_grammar_vocab_cache {
+    const llama_vocab *     vocab   = nullptr;
+    int32_t                 n_vocab = 0;
+    std::vector<uint32_t>   code_points;    // flat null-terminated UTF-8 codepoint buffer for all tokens
+    std::vector<uint32_t>   cp_offsets;     // offset into code_points per token (0 if eog/empty)
+    std::vector<uint32_t>   partial_value;  // partial_utf8.value per token
+    std::vector<int8_t>     partial_remain; // partial_utf8.n_remain per token
+    std::vector<uint8_t>    token_kind;     // 0 = normal, 1 = eog, 2 = empty/null
+};
+
 struct llama_grammar {
     // maintain a list of llama_tokens and their positions in the trigger_buffer
     using token_pos = std::pair<llama_token, std::pair<size_t, size_t>>;
@@ -149,6 +160,9 @@ struct llama_grammar {
     std::vector<llama_grammar_trigger_pattern>
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
+
+    // lazily built flat UTF-8 vocab decode cache shared across clones (zero per-call full-vocab heap allocs)
+    mutable std::shared_ptr<const llama_grammar_vocab_cache> vocab_cache;
 
 };
 
@@ -181,6 +195,13 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
 void llama_grammar_apply_impl(
         const struct llama_grammar & grammar,
             llama_token_data_array * cur_p);
+
+// Populate a packed 32-bit allowed-token bitmask (bit b of word w == 1 iff token 32*w+b is allowed).
+// Exact same semantics as llama_grammar_apply_impl without allocating a full-vocab llama_token_data_array.
+void llama_grammar_fill_bitmask_impl(
+        const struct llama_grammar & grammar,
+                          uint32_t * bitmask,
+                           int32_t   n_vocab);
 
 void llama_grammar_accept_impl(
               struct llama_grammar & grammar,
