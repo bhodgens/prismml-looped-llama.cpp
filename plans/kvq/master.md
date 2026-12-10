@@ -642,6 +642,27 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   V100 has NO banked decode t/s (02b was VRAM-tier-only). NVIDIA story survives; fix is arch-neutral.
   #40 lead-snap fix + #65 posmask IMA queued AFTER #66 lane (same files - serialized to avoid
   worktree collisions).
+- CA-45 (#65+#66 FIXED, commit 7b923f3d7, lane deleg_7149c7ac + orchestrator re-verify): the
+  memo's 3 suspects were ALL wrong per rocprof trace - packed graph NEVER RAN: posmask preempted
+  it at build (llama-graph.cpp:3326), so tier-2 cells were DENSE FA pulling the pinned host ring
+  over PCIe (152 ms/token = 4.9 ms/1K cells - the 'slope', priced per context cell). Forcing
+  packed exposed: (a) kvq_precise_simt<256,16> asks 65672 B LDS > 65536 B RDNA hard cap - ship
+  shape D=256/N=16 NEVER launchable (#65 IMA = dispatch abort; op-bench only ran N=8); (b) rkv
+  alias bound to nullptr. Fix: ring-mode stores override posmask gate (LLAMA_KVQ_DENSE_FALLBACK
+  restores old route), TILE template 64/32/16 LDS-cap selector (CUDA + all previously-launchable
+  shapes keep TILE=64 bit-identical - changed shapes could only fault before), rkv tensor_alloc
+  bind, poll() tail-upload watermark. R9700 tier-2: 5.6->14.8 t/s @31K (2.65x), 1.5->6.4 @127K
+  (0.072x->0.31x vs q8). Remaining gap = SIMT coarse floor (op-bench-explained: 13.38ms x16 ~=
+  measured); >=1.15x on AMD needs RDNA WMMA port (NEW follow-on issue) or 02a MMA hardware
+  (3060 floor 0.94ms/launch ~= 15 ms/token @127K projection - worth 3090 cell). Numeric contract:
+  dense route 8 outputs/3 binaries/one md5 incl. all CA-41 gate files; PACKED route deterministic
+  2/2 (6a063d2b) but DIFFERENT --kvq output by design - band gates CA-42 apply; NOTE band sim
+  harness rewrites cache rows directly, band numbers stand as codec-quality measurements either
+  way. graphs-reused=0 = by-design CA-29 epoch invalidation (follow-on, not slope). Mac gates
+  mine: build 0 err, 236/236, kvq 5/5, race 6/6, ASCII clean. gh #65/#66 commented FIXED.
+  FAIR 128K (plain K2V1): sim rc=0; TWO compares launched - vs shared f16ref (cross-machine,
+  ulp-noise caveat) + selfcmp pass1-vs-pass2 (same-harness, mirrors 32K recipe). Shaped fair cell
+  racing on socrates (~20% at last check). Deck slide 6 updated to post-fix numbers.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
