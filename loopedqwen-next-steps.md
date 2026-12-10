@@ -311,8 +311,11 @@ Do not push without it.
 Issues #1-#6 on bhodgens/prismml-looped-llama.cpp, all OPEN:
 1. MTP acceptance collapse at T>=2 long gens - CUDA channel CLOSED by the
    -fa off policy (flat curves); kept open as regression tracker.
-2. Ternary adapter recalibration on the n=20 harness - mixer-recal demoted
-   (FA artifact, ws32); low priority.
+2. Ternary adapter recalibration - CLOSED 2026-12-10 (issue #2): O0 re-adjudication
+   on the LoRA-live binary, 20 paired medium-40 cells: recal ckpt_200 net -2 vs ship
+   adapter (p=0.50) -> NEUTRAL CONFIRMED, do-not-ship stands on valid evidence; O1
+   retrain not recommended (plan docs/adapter-recal-plan.md K1). Revisit only for a
+   task-driven (RLVR/LCB-signal) adapter objective. Report /Users/caimlas/loopedqwen-o0-report.md.
 3. llama-bench: -t 0 asserts on ROCm builds - tooling, open.
 4. ggml-hip: flaky pq2_0 MUL_MAT on RDNA (test-backend-ops) - tooling,
   open, not a looped ship blocker.
