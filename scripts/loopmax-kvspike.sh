@@ -125,15 +125,28 @@ median() { sort -n "$@" 2>/dev/null | awk '{a[NR]=$1} END{
     else if (NR%2) print a[(NR+1)/2]
     else print (a[NR/2]+a[NR/2+1])/2 }'; }
 
-preflight() {
-    local other
-    other=$(pgrep -fa llama-server 2>/dev/null | grep -cv loopmax-kvspike || true)
-    if (( other > 0 )); then
-        echo "kvspike: $other foreign llama-server proc(s) (ws72 may hold GPU0)" >&2
-        echo "kvspike: backing off ${SERVER_WAIT}s - never killing foreign procs" >&2
+foreign_servers() { # count llama-server procs not launched from $BUILD
+    local n=0 p
+    for p in $(pgrep -x llama-server 2>/dev/null); do
+        tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "$BUILD/bin/llama-server" || n=$((n+1))
+    done
+    echo "$n"
+}
+
+wait_gpu_clear() {
+    # board rule: never kill a foreign llama-server - wait it out, check every SERVER_WAIT
+    local waited=0 other
+    while true; do
+        other=$(foreign_servers)
+        (( other == 0 )) && return 0
+        echo "kvspike: $other foreign llama-server proc(s) - waiting ${SERVER_WAIT}s (waited ${waited}s total), never killing" >&2
         sleep "$SERVER_WAIT"
-        preflight
-    fi
+        waited=$((waited + SERVER_WAIT))
+    done
+}
+
+preflight() {
+    wait_gpu_clear
 }
 
 run_cell() { # $1=arm $2=rep $3=port
@@ -143,6 +156,10 @@ run_cell() { # $1=arm $2=rep $3=port
     local tfile="$OUT/tau.$arm.$rep.txt"
     local resp="$OUT/responses.$arm.$rep.jsonl"
     : > "$slog"; : > "$resp"
+
+    # another lane may have grabbed the GPU since the last check (ws79/ws83 chains):
+    # wait for a clear window before launching, never evict
+    wait_gpu_clear
 
     # eval follows scripts/looped-run.sh (same %q-safe command-line shape)
     eval "nohup $(server_cmd "$ARM_T" "$ARM_KC" "$port") >> \"$slog\" 2>&1 &"
