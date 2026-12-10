@@ -1,7 +1,7 @@
 # POSMASK findings digest (companion to plans/posmask/, OUTSIDE the tree dir on purpose)
 
-Sources: /Users/caimlas/posmask-survey-ours.md (fork map) and
-/Users/caimlas/posmask-survey-theirs.md (JetBrains spec). Both authoritative;
+Sources: /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey-ours.md (fork map) and
+/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey-theirs.md (JetBrains spec). Both authoritative;
 this digest pins the decisions the tree encodes.
 
 ## JetBrains mechanism (adopted)

@@ -207,7 +207,7 @@ delegate_task list first).
 
 ## Frozen Documents
 - ../posmask-findings.md (surveys; normative for file:line anchors)
-- /Users/caimlas/loopedqwen-link-assessment.md item 3 (context only)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md item 3 (context only)
 
 ## Contract Amendments
 (record C1b here after leaf 01)
