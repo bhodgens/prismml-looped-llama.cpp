@@ -1147,39 +1147,44 @@ int64_t llama_kvcond_bind(llama_context * ctx_tgt, llama_context * ctx_dft,
     long long rows = 0;
 
     ggml_init_params ip = {
-        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_size   =*/ 32*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ggml_context * ctx_scratch = ggml_init(ip);
 
-    auto copy_row = [&](ggml_tensor * src, size_t s_off, ggml_tensor * dst, size_t d_off, size_t nbytes) {
+    auto copy_span = [&](ggml_tensor * src, size_t s_off, ggml_tensor * dst, size_t d_off, size_t nbytes) {
         if (nbytes == 0) {
             return;
         }
-        auto * sv = ggml_view_1d(ctx_scratch, src, nbytes, s_off);
+        if (s_off + nbytes > ggml_nbytes(src) || d_off + nbytes > ggml_nbytes(dst) || (nbytes % 4) != 0) {
+            kvcond_disable_once("copy span exceeds storage");
+            return;
+        }
+        // view sizes are f32 elements; the views carry raw bytes for the copy
+        auto * sv = ggml_view_1d(ctx_scratch, src, nbytes / 4, s_off);
         ggml_backend_view_init(sv);
-        auto * dv = ggml_view_1d(ctx_scratch, dst, nbytes, d_off);
+        auto * dv = ggml_view_1d(ctx_scratch, dst, nbytes / 4, d_off);
         ggml_backend_view_init(dv);
         ggml_backend_tensor_copy(sv, dv);
     };
 
-    auto copy_rows = [&](ggml_tensor * src, size_t s_base, ggml_tensor * dst, size_t d_base,
-                         size_t row, size_t stride, size_t dims) {
-        // prefix cells are positions [0, pos0): contiguous rows in the cell-major
-        // layout, pos0 cells of each row in the transposed V layout
-        copy_row(src, s_base, dst, d_base, (size_t) pos0 * row);
-        for (size_t j = 1; j < dims; ++j) {
-            copy_row(src, s_base + j * stride, dst, d_base + j * stride, (size_t) pos0 * row);
-        }
-    };
-
     if (identity) {
-        copy_rows(k_src, k_base_src, k_dst, k_base_dst, k_row, k_row, 1);
-        copy_rows(v_src, v_base_src, v_dst, v_base_dst, v_row, v_stride, v_dims);
+        // cell == position on both sides. When the draft stream holds no used cell at or
+        // beyond pos0 (single active sequence, the common case), the whole stream planes
+        // transfer in one copy each - the dst cells >= pos0 are free and the draft decode
+        // rewrites them. Otherwise fall through to the staged gather to spare other
+        // sequences' cells.
+        if (cells_dst.used_max_p1() <= (uint32_t) pos0) {
+            copy_span(k_src, k_base_src, k_dst, k_base_dst, k_plane);
+            copy_span(v_src, v_base_src, v_dst, v_base_dst, v_plane);
+            rows = pos0;
+        } else {
+            identity = false;
+        }
+    }
 
-        rows = pos0;
-    } else {
+    if (!identity) {
         // staged gather: read both stream planes, remap rows by position, write back
         std::vector<uint8_t> src_stage(k_plane + v_plane);
         std::vector<uint8_t> dst_stage(k_plane + v_plane);
