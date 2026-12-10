@@ -49,7 +49,13 @@ Merge rehearsal (2026-12-10, both against current tips): plan/sealkv -> plan/kvq
 conflicts (merge-tree ab0f50d6a). plan/loopmax -> looped-qwen35 (tip e9db1049b, includes
 #37 r2) = ONE conflict file tests/test-looped-mtp.cpp: both sides append a gate lambda named
 gate_h at the same site; resolution = rename OURS to gate_kvcond (def + 2 call sites), keep
-both gates, re-run ctest looped|spec. Merge executes only after the kvspike-1210 verdict.
+both gates, re-run ctest looped|spec. RESOLVED + COMMITTED 2026-12-10: merge commit 22512bb5e
+(pushes to origin/plan/loopmax). Extra finding: our gate's terminal llama_log_set(nullptr)
+UNINSTALLED the shared g_logs capture that upstream #37's I2 proof-line check depends on ->
+gate now re-arms log_capture on exit (real bug in leaf 02's gate, would have broken the
+merged tree's ctest). Post-merge looped|posmask|spec ctest 9/9 green after full fixture
+rebuild (initial golden failures were stale worktree fixtures, not code). Ship merge into
+looped-qwen35 still gated on the kvspike-1211b verdict.
 
 Orchestrator review notes (2026-12-09): leaf 01 anchors verified by parent (unique 9.9 = caveat
 line; deck1 was NOT a git repo, child git-init'd it, baseline 391364b). Leaf 02/03 code anchors
