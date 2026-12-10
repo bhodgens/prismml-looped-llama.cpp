@@ -26,13 +26,16 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <filesystem>
+#include <mutex>
 #include <random>
+#include <unordered_set>
 #include <utility>
 #include <fstream>
 
@@ -46,6 +49,62 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// LLAMA_SERVER_PREFILL_CANCEL=1: a prompt-only decode whose requests were all cancelled (client gone) stops before
+// its next ubatch instead of running to the end of the batch. Unset or 0 = off (default)
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/a71b16b7
+static bool server_prefill_cancel() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_PREFILL_CANCEL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
+// LLAMA_CKPT_MSG (default on; =0 disables): context checkpoints at assistant message starts and at the pinned
+// end of the first system message, not only at user message starts
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+static bool server_ckpt_msg_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_CKPT_MSG");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return v;
+}
+
+// LLAMA_SERVER_UB_TRIM (default on; =0 disables): Turn-2+ incremental prompts (KV prefix reused) cap their new
+// rows in the co-batched prefill to one ubatch, so a small follow-up turn never holds a Turn-1 sized microbatch
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/890a0e0b
+static bool server_ub_trim_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SERVER_UB_TRIM");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return v;
+}
+
+// message-start checkpoint helpers over the tokenized spans (port of common/chat.h is_msg_start and friends,
+// kept here as the server is their only user)
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+static bool spans_is_msg_start(const common_chat_msg_spans & spans, int32_t pos) {
+    for (const auto & s : spans.spans) {
+        if (s.valid() && pos == (int32_t) s.pos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int32_t spans_first_system_end_pos(const common_chat_msg_spans & spans) {
+    for (size_t i = 0; i + 1 < spans.spans.size(); ++i) {
+        if (spans.spans[i].role == COMMON_CHAT_ROLE_SYSTEM &&
+                spans.spans[i + 1].role != COMMON_CHAT_ROLE_SYSTEM &&
+                spans.spans[i + 1].valid()) {
+            return (int32_t) spans.spans[i + 1].pos;
+        }
+    }
+    return -1;
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -325,6 +384,14 @@ struct server_slot {
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
 
+    // Turn-2+ prompt whose KV prefix was reused: UB-TRIM caps its prefill rows at one ubatch
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/890a0e0b
+    bool prefill_incremental = false;
+
+    // n_tokens of the checkpoint pinned as the system-prompt end (-1 = none)
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+    int64_t ckpt_pinned_n_tokens = -1;
+
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
 
@@ -387,6 +454,9 @@ struct server_slot {
 
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+
+        prefill_incremental = false;
+        ckpt_pinned_n_tokens = -1;
 
         mem.seq_rm(id, -1, -1);
 
@@ -1116,6 +1186,22 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // LLAMA_SERVER_PREFILL_CANCEL: task ids of the prompt-only view being decoded, and whether the decode stopped
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/a71b16b7
+    std::vector<int> prefill_cancel_ids;
+    bool prefill_cancel_stopped = false;
+
+    // called by the target context before each ubatch: stop once every request in the view is cancelled
+    static bool prefill_cancel_cb(void * user) {
+        auto * self = static_cast<server_context_impl *>(user);
+        for (const int id_task : self->prefill_cancel_ids) {
+            if (!self->queue_tasks.cancel_posted(id_task)) {
+                return false;
+            }
+        }
+        return !self->prefill_cancel_ids.empty();
+    }
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -2783,12 +2869,17 @@ private:
         };
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
+        // created by the current task or pinned ([CKMSG])
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
         int64_t last = -1;
         for (auto it = slot.prompt.checkpoints.begin();
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
+            if (slot.ckpt_pinned_n_tokens >= 0 && it->n_tokens == slot.ckpt_pinned_n_tokens) {
+                last = it->n_tokens;
+                ++it;
+                continue;
+            }
             if (it->id_task != id_task && last >= 0 && it->n_tokens <= last + checkpoint_min_spacing()) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
@@ -2803,14 +2894,25 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            auto & cur = slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, if needed; keep the pinned [CKMSG] checkpoint when possible
+            auto victim = slot.prompt.checkpoints.end();
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ++it) {
+                if (slot.ckpt_pinned_n_tokens >= 0 && it->n_tokens == slot.ckpt_pinned_n_tokens) {
+                    continue;
+                }
+                victim = it;
+                break;
+            }
+            if (victim == slot.prompt.checkpoints.end()) {
+                break; // only the pinned checkpoint is left, do not evict it
+            }
+            auto & cur = *victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
             keep_spare(cur);
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3129,6 +3231,7 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    queue_tasks.cancel_handled(task.id_target);
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -3643,6 +3746,11 @@ private:
 
                 batch.render(off, n_tokens);
                 bool ok = decode(n_batch, off);
+                if (prefill_cancel_stopped) {
+                    // every request in this batch was cancelled and its slot released: nothing left to process
+                    prefill_cancel_stopped = false;
+                    break;
+                }
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4321,6 +4429,9 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        if (cur.n_tokens == slot.ckpt_pinned_n_tokens) {
+                                            slot.ckpt_pinned_n_tokens = -1; // the pinned [CKMSG] checkpoint no longer applies
+                                        }
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
@@ -4340,6 +4451,13 @@ private:
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
+
+                        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/890a0e0b
+                        slot.prefill_incremental = server_ub_trim_enabled() && n_past > 0;
+                        if (slot.prefill_incremental) {
+                            SLT_INF(slot, "[UB-TRIM] incremental prompt (n_past = %d): capping prefill rows to one ubatch (%d)\n",
+                                    n_past, n_ubatch);
+                        }
 
                         slot.prompt.tokens.keep_first(n_past);
 
@@ -4475,10 +4593,22 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
+                    // [CKMSG] end of the first system message, checkpoint-pinned when LLAMA_CKPT_MSG is on
+                    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+                    const bool ckpt_msg = server_ckpt_msg_enabled();
+                    const int32_t sys_end_pos = ckpt_msg ? spans_first_system_end_pos(spans) : -1;
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // UB-TRIM: an incremental (Turn-2+) splittable prompt takes at most one ubatch of rows per
+                    // co-batched call, so a small follow-up never holds a first-turn-sized microbatch for the whole
+                    // prompt; unsplittable prompts still need every row in one call
+                    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/890a0e0b
+                    const int32_t n_batch_slot = slot.prefill_incremental && slot.can_split()
+                        ? std::min(n_batch, n_tokens_prev + n_ubatch)
+                        : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_slot) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4516,12 +4646,17 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // break at the last user message, or at message starts at least min step past the last checkpoint;
+                        // with LLAMA_CKPT_MSG break at any chat message start, incl. the pinned system-prompt end
+                        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+                        const bool is_sys_end = sys_end_pos >= 0 && slot.prompt.n_tokens() == sys_end_pos;
+                        const bool is_msg_break = ckpt_msg ? (is_sys_end || spans_is_msg_start(spans, slot.prompt.n_tokens()))
+                                                           : spans.is_user_start(slot.prompt.n_tokens());
+                        if (do_checkpoint && is_msg_break) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + checkpoint_min_spacing()) {
+                            if (pos == last_user_pos || pos == sys_end_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + checkpoint_min_spacing()) {
                                 break;
                             }
                         }
@@ -4558,6 +4693,10 @@ private:
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
+                    // [CKMSG] assistant message starts and the pinned system-prompt end also take checkpoints
+                    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+                    const bool is_msg_start = ckpt_msg && (spans_is_msg_start(spans, n_tokens_start) || n_tokens_start == sys_end_pos);
+
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
@@ -4573,11 +4712,12 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message, we are near the end of the prompt, or --checkpoint-every-nt is due
+                        // message (or, with LLAMA_CKPT_MSG, any chat message start or the pinned
+                        // system-prompt end), we are near the end of the prompt, or --checkpoint-every-nt is due
                         const bool every_nt_due = params_base.checkpoint_every_nt > 0 &&
                             n_tokens_start >= (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back().n_tokens) +
                                               params_base.checkpoint_every_nt;
-                        if (!is_user_start && !near_prompt_end && !every_nt_due) {
+                        if (!is_user_start && !is_msg_start && !near_prompt_end && !every_nt_due) {
                             do_checkpoint = false;
                         }
                     }
@@ -4595,9 +4735,10 @@ private:
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
+                    // or the pinned system-prompt end
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || n_tokens_start == sys_end_pos || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + checkpoint_min_spacing());
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -4605,6 +4746,15 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+
+                        // [CKMSG] the checkpoint at the end of the first system message is pinned: eviction and
+                        // slot reuse keep it. Adapted-from: https://github.com/JakeATX/llamAmpere/commit/49e3b74d
+                        if (ckpt_msg && !slot.prompt.checkpoints.empty() &&
+                                slot.prompt.checkpoints.back().n_tokens == n_tokens_start &&
+                                n_tokens_start == sys_end_pos) {
+                            slot.ckpt_pinned_n_tokens = n_tokens_start;
+                            SLT_INF(slot, "[CKMSG] pinned system-prompt-end checkpoint at n_tokens = %d\n", (int) n_tokens_start);
+                        }
                     }
                 }
 
@@ -4706,6 +4856,38 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // LLAMA_SERVER_PREFILL_CANCEL: when the whole pending batch is prompt-only, stop the decode between
+        // ubatches as soon as every request in it was cancelled (client gone); ret == 2 then preserves each
+        // slot's completed prompt work via its newest checkpoint instead of dropping the whole prompt
+        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/a71b16b7
+        prefill_cancel_ids.clear();
+        struct prefill_cancel_guard {
+            server_context_impl * self = nullptr;
+            ~prefill_cancel_guard() {
+                if (self) {
+                    llama_set_abort_callback(self->ctx_tgt, nullptr, nullptr);
+                    self->prefill_cancel_ids.clear();
+                }
+            }
+        } cancel_guard;
+        if (server_prefill_cancel() && batch.view.size() > 0) {
+            for (int32_t i = off; i < batch.size(); ++i) {
+                const auto & t = batch.tokens[i];
+                if (!t.is_prompt || t.id_slot < 0 || t.id_slot >= (int32_t) slots.size() || !slots[t.id_slot].task) {
+                    prefill_cancel_ids.clear();
+                    break;
+                }
+                const int id_task = slots[t.id_slot].task->id;
+                if (std::find(prefill_cancel_ids.begin(), prefill_cancel_ids.end(), id_task) == prefill_cancel_ids.end()) {
+                    prefill_cancel_ids.push_back(id_task);
+                }
+            }
+            if (!prefill_cancel_ids.empty()) {
+                llama_set_abort_callback(ctx_tgt, &server_context_impl::prefill_cancel_cb, this);
+                cancel_guard.self = this;
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4720,6 +4902,82 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/a71b16b7
+        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d55ebc22 (GGML_ABORT-free cancel recovery)
+        if (ret == 2 && !prefill_cancel_ids.empty()) {
+            // stopped between ubatches because every request in the view was cancelled. Roll each cancelled slot
+            // back to its newest completed checkpoint before this batch so prefilled prompt work survives in the
+            // slot and the RAM prompt cache; fall back to prompt_clear() when no clean checkpoint is available.
+            const std::vector<int> cancel_ids = prefill_cancel_ids;
+            prefill_cancel_ids.clear();
+            llama_set_abort_callback(ctx_tgt, nullptr, nullptr);
+            cancel_guard.self = nullptr;
+
+            for (auto & slot : slots) {
+                if (!slot.task || std::find(cancel_ids.begin(), cancel_ids.end(), slot.task->id) == cancel_ids.end()) {
+                    continue;
+                }
+
+                llama_pos batch_pos0 = INT32_MAX;
+                for (int32_t i = off; i < batch.size(); ++i) {
+                    if (batch.tokens[i].id_slot == slot.id) {
+                        batch_pos0 = std::min(batch_pos0, (llama_pos) batch.tokens[i].pos[0]);
+                    }
+                }
+
+                bool recovered = false;
+                if (!slot.prompt.tokens.has_mtmd && batch_pos0 < INT32_MAX && !slot.prompt.checkpoints.empty()) {
+                    llama_synchronize(ctx_tgt);
+                    for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                        if (it->empty() || it->n_tokens <= 0 || it->n_tokens > slot.prompt.n_tokens() ||
+                                it->pos_min < 0 || it->pos_max < it->pos_min || it->pos_max >= batch_pos0) {
+                            continue;
+                        }
+                        const llama_pos p_restore = std::max(it->pos_min + 1, it->pos_max);
+                        const size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
+                        if (p_restore > batch_pos0 || n_restore == 0) {
+                            continue;
+                        }
+                        try {
+                            if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                break; // ctx_tgt may have been partially mutated, fall back to prompt_clear()
+                            }
+                            if (ctx_dft && !it->data_dft.empty() && !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, p_restore, -1);
+                            }
+                            common_speculative_set_state(spec.get(), slot.id, it->data_spec);
+                            // llama_memory_seq_rm directly: slot.mem.seq_rm() GGML_ABORTs when the context cannot seq_rm
+                            if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p_restore, -1)) {
+                                break;
+                            }
+                            slot.prompt.tokens.keep_first(n_restore);
+                            for (auto cit = slot.prompt.checkpoints.begin(); cit != slot.prompt.checkpoints.end(); ) {
+                                if (cit->pos_max > p_restore || cit->n_tokens > (int64_t) n_restore) {
+                                    cit = slot.prompt.checkpoints.erase(cit);
+                                } else {
+                                    ++cit;
+                                }
+                            }
+                            recovered = true;
+                            SLT_INF(slot, "prompt read stopped between ubatches: recovered to checkpoint at n_tokens = %zu (%zu checkpoint(s) kept)\n",
+                                    n_restore, slot.prompt.checkpoints.size());
+                            break;
+                        } catch (const std::exception &) {
+                            break;
+                        }
+                    }
+                }
+                SLT_INF(slot, "prompt read stopped between ubatches: the request was cancelled, n_tokens = %d\n", (int) slot.prompt.n_tokens());
+                slot.release();
+                if (!recovered) {
+                    slot.prompt_clear();
+                }
+                slot.i_batch = -1;
+            }
+            prefill_cancel_stopped = true;
+            return true;
+        }
 
         if (ret != 0) {
             {
