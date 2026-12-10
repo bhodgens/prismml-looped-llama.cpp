@@ -170,8 +170,8 @@ Command lines (policy corrected 2026-12-09: rms-guard (c867e0fd5) + reuse fix (2
 retired the -fa-off mandate at T>=2 - ws55 re-gate T=3+MTP with -fa on + BATCH_INVARIANT =
 17/20, 0 pos-0 poisons, 92/92 crash-arm clean; the WS40 cascade condition is CLOSED (issues
 #1/#5/#6 resolved). Ship = -fa on + MTP everywhere at this table; MTP LEGACY route default
-(issue #37 r2 merged c09e31ea2-era: staged feedback-row fix + STAGED=2 block arm, ship-model
-A/B pending ws81); n_max: 2 on V100 (ws73), 3 on AMD (ws78); add `-ctk q8_0 -ctv q8_0` when
+(issue #37 CLOSED by ws81: STAGED=1 and STAGED=2 both fail the ship-model tau bar -
+legacy post-norm + trained block is final; LLAMA_MTP_STAGED env deprecated); n_max: 2 on V100 (ws73), 3 on AMD (ws78); add `-ctk q8_0 -ctv q8_0` when
 KV-bound. RECOMMENDED CODING DEFAULT (ws79, validated): T=1 with --reasoning-budget 4096 -
 medium-40 37/40 vs 28 free-think (+9/0, p=0.0039; seed-43 replicate 36/40), easy-75 73/75
 no regression; mean output tokens 4819->3309 on medium (-31%), easy arm mean 1002:

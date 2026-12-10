@@ -16,7 +16,7 @@
 >
 > **Status (2026-12-09): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
 > live (#19 fixed, 8deeeddc5); MTP drafts on the legacy route by default (#21 staged route
-> regressed acceptance - see issue #37; opt back in with LLAMA_MTP_STAGED=1).**
+> regressed acceptance - issue #37 closed by ws81: legacy route is final).**
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
 > Radeon R9700 (gfx1201) 57.2 vanilla -> **80.2 / 64.2 / 57.0** tg cli (MTP 1.4-2.5x,
