@@ -45,6 +45,11 @@ Wave 1: 01 and 02 in parallel. Wave 2: 03 (board-queued). Wave 3: 04 (orchestrat
 SealKV fold branch plan/sealkv @ 0482a0c4e (5 commits, pushed; handover report
 /Users/caimlas/sealkv-fold-report.md; results on #27 comment 2026-12-10 + band-critical
 v-writeback finding on #26). Not merged - plan/kvq owned by kvq-orch session.
+Merge rehearsal (2026-12-10, both against current tips): plan/sealkv -> plan/kvq = ZERO
+conflicts (merge-tree ab0f50d6a). plan/loopmax -> looped-qwen35 (tip e9db1049b, includes
+#37 r2) = ONE conflict file tests/test-looped-mtp.cpp: both sides append a gate lambda named
+gate_h at the same site; resolution = rename OURS to gate_kvcond (def + 2 call sites), keep
+both gates, re-run ctest looped|spec. Merge executes only after the kvspike-1210 verdict.
 
 Orchestrator review notes (2026-12-09): leaf 01 anchors verified by parent (unique 9.9 = caveat
 line; deck1 was NOT a git repo, child git-init'd it, baseline 391364b). Leaf 02/03 code anchors
