@@ -254,7 +254,8 @@ if (( CHECK_IMPL )); then
     # kvcond strings live in libllama.so on shared builds, llama-server on static ones
     # (socrates build-kvspike ships the .so under bin/, not src/)
     for cand in "$BUILD/bin/llama-server" "$BUILD/common/libllama.so" "$BUILD/src/libllama.so" "$BUILD/bin/libllama.so"; do
-        if [[ -e "$cand" ]] && strings "$cand" | grep -q "kvcond: bound"; then
+        # grep -q would exit early and SIGPIPE-kill strings -> pipefail false-negative
+        if [[ -e "$cand" ]] && strings "$cand" | grep "kvcond: bound" > /dev/null; then
             echo "check-impl: kvcond gate found in $cand"; KVCOND_FOUND=1; break
         fi
     done
