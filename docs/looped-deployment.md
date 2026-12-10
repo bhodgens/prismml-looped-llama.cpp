@@ -522,7 +522,7 @@ byte-identical:
 |---|---|---|
 | `--kvq` flag on | llama-graph.cpp:77-80 | default-off doctrine |
 | `LLAMA_KVQ_DISABLE` unset | llama-graph.cpp:87-90 | presence-based |
-| tier | llama-graph.cpp:82-85 | (2026-12-08, CA-32) both tiers graph-reachable since the store wiring landed (2602a0ec8); tier 1 (VRAM) engages on HIP via the SIMT seam, tier 2 remains the default |
+| tier | llama-graph.cpp:82-85 | (2026-12-08, CA-32) both tiers graph-reachable since the store wiring landed (2602a0ec8); tier 1 (VRAM) engages on HIP via the SIMT seam, tier 2 remains the default. UPDATE (2026-12-10, gh #62): first live ship-geometry enablement dead-waits on R9700 (hang, fix lane running) - the CA-32 byte-identity was an n_coarse=0 smoke, NOT two-tier e2e proof |
 | flash attention on | llama-graph.cpp:92-94 | `--kvq` implies `-fa on` |
 | posmask OFF (CA-2 ruling, 2026-12-08, CA-32) | llama-graph.cpp:3326 (`!use_posmask` term) | SHIP MODE IS POSMASK-OFF-ONLY: with posmask ON (the default on CUDA builds) the kvq packed branch structurally never executes - the graph yields at llama-graph.cpp:3326. posmask OFF + `-fa on` engages packed nodes on both gfx targets, bitwise deterministic runs. `LLAMA_ATTN_POS_MASK_DISABLE=1` in kvq-parity.sh is now the RULING, not a caveat. Future kvq+posmask coexistence needs a C1 op-schema change (the kvq op has no kpos/qpos operand; posmask NULLs the FA mask, ggml.c:5714-5718, while kvq kernels read only their own mask slot, kvq-coarse-sm70.cu:188) - recorded, not scheduled |
 | causal attention | llama-graph.cpp:96-98 | |
