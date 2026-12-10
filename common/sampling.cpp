@@ -501,7 +501,9 @@ struct common_sampler * common_sampler_init(
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
     const bool adaptive_enabled = params.reasoning_budget_adaptive_trigger != 0
         || params.reasoning_budget_adaptive > 0.0f;
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || adaptive_enabled)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty()
+            && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control
+                || adaptive_enabled || common_reasoning_budget_trajectory_enabled())) {
         common_reasoning_budget_adaptive_opts adaptive;
         adaptive.trigger   = (common_reasoning_budget_trigger) params.reasoning_budget_adaptive_trigger;
         adaptive.threshold = params.reasoning_budget_adaptive;
@@ -846,9 +848,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     // top-k directly from the logits when nothing before the top-k sampler reads the full array
+    // (adaptive evidence needs the full-vocab softmax + true rank, so skip the shortlist while counting)
     bool fast = gsmpl->fast_topk > 0 &&
         !(grammar_first && grammar_should_apply(gsmpl)) &&
         !(rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING) &&
+        !(rbudget && common_reasoning_budget_needs_full_logits(rbudget)) &&
         gsmpl->set_logits_topk(ctx, idx, gsmpl->fast_topk);
 
     // a shortlist that was widened for penalties must give the same top k as the full array, including ties

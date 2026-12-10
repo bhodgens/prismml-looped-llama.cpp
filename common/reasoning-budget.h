@@ -76,13 +76,19 @@ bool common_reasoning_budget_trajectory_enabled();
 // Same as common_reasoning_budget_init with adaptive options. If no close token
 // can be resolved from the end sequences, adaptive is disabled with a warning.
 struct llama_sampler * common_reasoning_budget_init_adaptive(
-        const struct llama_vocab                  * vocab,
-        const std::vector<llama_tokens>           & start_seqs,
-        const std::vector<llama_tokens>           & end_seqs,
-        const llama_tokens                        & forced_tokens,
-        int32_t                                   budget,
+        const struct llama_vocab                    * vocab,
+        const std::vector<llama_tokens>             & start_seqs,
+        const std::vector<llama_tokens>             & end_seqs,
+        const llama_tokens                          & forced_tokens,
+        int32_t                                     budget,
         const common_reasoning_budget_adaptive_opts & adaptive,
-        common_reasoning_budget_state             initial_state = REASONING_BUDGET_IDLE);
+        common_reasoning_budget_state               initial_state = REASONING_BUDGET_IDLE);
+
+// True when the sampler evaluates per-step close evidence (adaptive on, or
+// trajectory logging on). The sampler chain must then run over the full
+// candidate list: on the fast top-k shortlist the close token is usually
+// absent, which truncates rank/gap/prob evidence (issue #42 v1 finding).
+bool common_reasoning_budget_needs_full_logits(const struct llama_sampler * smpl);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 

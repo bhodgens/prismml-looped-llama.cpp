@@ -84,6 +84,19 @@ static const char * common_reasoning_budget_name(const struct llama_sampler * /*
     return "reasoning-budget";
 }
 
+bool common_reasoning_budget_needs_full_logits(const struct llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    if (ctx->state != REASONING_BUDGET_COUNTING) {
+        return false;
+    }
+    const bool adaptive_on = ctx->adaptive_close != LLAMA_TOKEN_NULL
+        && (ctx->adaptive_trigger != REASONING_BUDGET_TRIGGER_PROB || ctx->adaptive_threshold > 0.0f);
+    return adaptive_on || ctx->trajectory;
+}
+
 bool common_reasoning_budget_trajectory_enabled(void) {
     static const bool enabled = []() {
         const char * v = std::getenv("LLAMA_REASONING_TRAJECTORY");
