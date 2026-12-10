@@ -3447,6 +3447,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
 
+    // issue #16: FA was requested but this node takes the dense mul_mat path -
+    // make the silent degradation visible once, reason from the same condition
+    if (cparams.flash_attn && !use_flash_attn) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: flash-attn requested but not used for layer %d (kq bias node - "
+                    "FA has no bias support) - graph runs dense attention, see issue #16\n", __func__, il);
+        }
+    }
+
     // posmask (C3/C4): FA node without a mask input; visibility derived in-kernel
     // from kpos/qpos. single-stream only; shapes are post-permute: k rows at ne[1], q rows at ne[1]
     const bool use_posmask = use_flash_attn && kpos != nullptr && qpos != nullptr && n_stream == 1 &&
@@ -3487,6 +3498,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             if (kq_mask && llm_graph_flash_attn_posmask_supported(pm_dev, cur)) {
                 ggml_set_name(cur, "attn_mha_posmask");
             } else {
+                // issue #16: the posmask node form was declined by the device shape
+                // probe - make the silent downgrade to dense-mask FA visible once
+                if (kq_mask) {
+                    static bool warned_posmask = false;
+                    if (!warned_posmask) {
+                        warned_posmask = true;
+                        LLAMA_LOG_WARN("%s: flash-attn posmask declined for layer %d on %s (node shape "
+                                "not accepted by the dispatch gate) - node runs dense-mask FA, see issue #16\n",
+                                __func__, il, pm_dev ? ggml_backend_dev_name(pm_dev) : "none");
+                    }
+                }
                 ggml_flash_attn_ext_set_posmask(cur, nullptr, nullptr, 0);
                 cur->src[3] = kq_mask;
             }
