@@ -39,7 +39,7 @@ Wave 1: 01 and 02 in parallel. Wave 2: 03 (board-queued). Wave 3: 04 (orchestrat
 |---|---|---|
 | 01 | REVIEWED (deck edits landed in deck repos; leaf doc on plan/loopmax) | fdefb59cd + deck 1651e79 + deck-x 38eeb85 |
 | 02 | REVIEWED | e9ea211c2 + fd3e4fa52 |
-| 03 | PENDING RUN - code + script done (97f42338c, pushed; crash fixed ef03c1b1e; gates H local PASS incl. bound-line + T=1 no-op byte-match). GPU arms BLOCKED on ws79/ws83 chains holding socrates GPU0; ~1.5h re-run recipe in /Users/caimlas/loopedqwen-kvcond-spike.md; kvspike-1209 off-arm rep clean (tau 2.24 in band) | 55ceabe0b..97f42338c |
+| 03 | VOID first pass - kvspike-1210 DONE-GATES-FAILED: ON arms tau 1.62/1.54 with ZERO bound/disabled lines (no mechanism proof; possible confound = window-flag rejection at ctx_dft creation). Fix+re-run lane dispatched (kvspike-1211). Prior code/script state unchanged | cea3f89a3; forensics #30 comment 2026-12-10 |
 | 04 | PENDING (orchestrator, after 03) | |
 
 SealKV fold branch plan/sealkv @ 0482a0c4e (5 commits, pushed; handover report
