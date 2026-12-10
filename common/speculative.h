@@ -34,6 +34,14 @@ int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * sp
 // drafter types that tighten the relay cold match to 16 at >= 32K depth
 bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type);
 
+// MMVQ 8-row sweet-spot batching policy: on Ampere, decode batches up to 8 rows stay in the fast path of the
+// mmvq-ptq1_0 quantized-KV kernels. Given a target's in-place rollback window (llama_n_rs_seq), return the max
+// number of ngram draft tokens that keep one verify batch (drafts + anchor) inside 8 rows; -1 = policy off.
+// Gated by LLAMA_SPEC_MMVQ_SWEET=1 (default off, existing behavior unchanged).
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f362d8274cc7ce6c202b21833be1055845
+bool common_spec_mmvq_sweet_spot_enabled();
+int32_t common_spec_mmvq_ngram_rs_cap(int32_t n_rs_seq);
+
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 

@@ -3630,6 +3630,10 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     common_params_speculative_ngram_mod params;
 
+    // MMVQ 8-row sweet spot: max draft tokens so one verify batch (drafts + anchor) stays in 8 rows on an RS
+    // target; -1 = policy off. Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f3
+    int32_t mmvq_cap = -1;
+
     // shared across all sequences
     common_ngram_mod mod;
 
@@ -3682,6 +3686,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         if (this->params.n_match < 16) {
             SPC_WRN("ngram_mod n_match=%d is too small - poor quality is possible, "
                     "see: https://github.com/ggml-org/llama.cpp/pull/19164\n", this->params.n_match);
+        }
+
+        // MMVQ 8-row sweet spot: on RS targets, cap ngram-mod drafts so the verify batch (drafts + anchor)
+        // stays inside the fast path. Off unless LLAMA_SPEC_MMVQ_SWEET=1.
+        if (params.draft.ctx_tgt != nullptr) {
+            mmvq_cap = common_spec_mmvq_ngram_rs_cap((int32_t) llama_n_rs_seq(params.draft.ctx_tgt));
+            if (mmvq_cap > 0) {
+                SPC_INF("ngram-mod: MMVQ 8-row sweet spot on, draft cap %d (n_rs_seq %d)\n",
+                        mmvq_cap, (int32_t) llama_n_rs_seq(params.draft.ctx_tgt));
+            }
         }
 
         sinfos.resize(n_seq);
@@ -3772,6 +3786,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // adaptive length: the n_min check above still sees the whole chain; only the returned draft is cut
         if (sinfo.n_cur > 0 && result.size() > (size_t) sinfo.n_cur) {
             result.resize(sinfo.n_cur);
+        }
+
+        // keep the verify batch (drafts + anchor) within the 8-row MMVQ sweet spot when enabled
+        if (mmvq_cap > 0 && (int32_t) result.size() > mmvq_cap) {
+            result.resize(mmvq_cap);
         }
 
         // store length of drafted n-gram for later acceptance analysis
@@ -3994,6 +4013,10 @@ struct common_speculative {
     common_spec_hybrid_ngram_params             hybrid_ngram;
     std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
+
+    // MMVQ 8-row sweet spot relay span cap (drafts; +anchor = <=8 rows on RS targets); -1 = off.
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f3
+    int32_t                                     mmvq_ngram_cap = -1;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4152,6 +4175,20 @@ int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * sp
         }
     }
     return 0;
+}
+
+bool common_spec_mmvq_sweet_spot_enabled() {
+    // re-read per call (cheap) so tests can flip the env; 0/off by default
+    const char * e = std::getenv("LLAMA_SPEC_MMVQ_SWEET");
+    return e != nullptr && std::atoi(e) != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "no") != 0;
+}
+
+int32_t common_spec_mmvq_ngram_rs_cap(int32_t n_rs_seq) {
+    if (!common_spec_mmvq_sweet_spot_enabled() || n_rs_seq <= 0) {
+        return -1;
+    }
+    // drafts + anchor row must stay within the 8-row MMVQ fast path
+    return std::min(n_rs_seq, (int32_t) 7);
 }
 
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
@@ -4664,6 +4701,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+
+    // MMVQ 8-row sweet spot: cap relay/ngram verify rows to the fast path on RS targets (off unless LLAMA_SPEC_MMVQ_SWEET=1)
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f3
+    result->mmvq_ngram_cap = params.draft.ctx_tgt
+        ? common_spec_mmvq_ngram_rs_cap((int32_t) llama_n_rs_seq(params.draft.ctx_tgt))
+        : -1;
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     std::vector<std::string> rates_str;
@@ -4786,6 +4829,11 @@ void common_speculative_draft(common_speculative * spec) {
             hs.active_n    = 0;
             hs.cooled_last = false;
             if (dp.prompt != nullptr && dp.n_hybrid_ngram_max > 0) {
+                // MMVQ 8-row sweet spot: tighten the relay's RS rollback cap so spans verify within 8 rows
+                // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f3
+                if (spec->mmvq_ngram_cap > 0 && (dp.n_hybrid_ngram_rs_cap < 0 || dp.n_hybrid_ngram_rs_cap > spec->mmvq_ngram_cap)) {
+                    dp.n_hybrid_ngram_rs_cap = spec->mmvq_ngram_cap;
+                }
                 llama_tokens span = hs.propose(spec->hybrid_ngram, dp.prompt->data(), (int32_t) dp.prompt->size(),
                         dp.id_last, dp.n_hybrid_ngram_max, dp.n_hybrid_ngram_rs_cap);
                 if (!span.empty()) {
