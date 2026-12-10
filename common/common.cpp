@@ -1254,6 +1254,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    // the n_threads = -1 auto-sentinel is normally resolved by postprocess_cpu_params() inside
+    // common_params_parse(); callers that skip CLI parsing (test harnesses) would otherwise pass
+    // -1 into the context and threadpool sizing, overflowing the workers allocation to ~16 TB
+    // and aborting (issue #15)
+    if (params.cpuparams.n_threads < 0) {
+        postprocess_cpu_params(params.cpuparams, nullptr);
+    }
+    if (params.cpuparams_batch.n_threads < 0) {
+        postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

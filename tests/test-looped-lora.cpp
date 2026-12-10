@@ -18,6 +18,7 @@
 // The in-graph coverage kill-circuit (every loaded family must be applied)
 // is a GGML_ASSERT in the shared builders: a violation aborts these runs.
 
+#include "common.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -367,6 +368,39 @@ int main(int argc, char ** argv) {
         }
     }
     CHECK_BOOL("P23 all three overlay norm sites route via 1e-5", overlay_sites, 3);
+
+    // issue #15: init from unparsed common_params must not blow up the output/
+    // threadpool sizing. Before the fix this aborted with a ~16 TB allocation
+    // (n_threads = -1 sentinel reaches ggml_threadpool_new_impl unchecked).
+    {
+        common_params p15;                    // struct defaults only, no CLI parsing
+        p15.model.path = zero;
+
+        common_init_result_ptr init15(common_init_from_params(p15));
+        llama_context * ctx15 = init15 ? init15->context() : nullptr;
+        CHECK_BOOL("I15 common_init_from_params without arg parsing succeeds", ctx15 != nullptr, true);
+
+        if (ctx15) {
+            // buffer sanity: batch sizing stayed bounded by the tiny model
+            // capacity (fixture n_ctx_train = 64), not the raw 2048 default
+            const uint32_t nb15 = llama_n_batch(ctx15);
+            CHECK_BOOL("I15 n_batch derived from model capacity", nb15 >= 1 && nb15 <= 64, true);
+
+            llama_token t15[4] = { 1, 2, 3, 4 };
+            llama_batch b15 = llama_batch_get_one(t15, 4);
+            bool ok15 = llama_decode(ctx15, b15) == 0;
+            CHECK_BOOL("I15 decode after unparsed init", ok15, true);
+            if (ok15) {
+                const int nvp15 = (int) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx15)));
+                const float * lg15 = llama_get_logits_ith(ctx15, 3);
+                bool finite15 = lg15 != nullptr;
+                for (int i = 0; finite15 && i < nvp15; i++) {
+                    finite15 = std::isfinite(lg15[i]);
+                }
+                CHECK_BOOL("I15 logits finite after unparsed init", finite15, true);
+            }
+        }
+    }
 
     printf("issue #19 loop-lora gates: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
