@@ -1826,8 +1826,10 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
                     std::vector<float> mu(D, 0.0f);
                     std::vector<double> cov((size_t) D*D, 0.0);
                     for (int32_t r = 0; r < n_crow; ++r) {
+                        // gh #62: the rows section is [G][C][2*ROW] (the writer above); the old
+                        // g*2*ROW stride read the wrong rows for G > 1 or C > 1
                         const uint8_t * row = pages->rows_ptr(page, (int32_t) l.li)
-                            + (size_t) g*2*ROW + (size_t) r*2*ROW + (is_v ? ROW : 0);
+                            + (size_t) (g*n_crow + r)*2*ROW + (is_v ? ROW : 0);
                         kvq_test_dequant_row(row, (int32_t) D, x.data() + (size_t) r*D);
                     }
                     for (int32_t r = 0; r < n_crow; ++r) {

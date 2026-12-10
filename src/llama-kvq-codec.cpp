@@ -383,6 +383,11 @@ std::vector<uint8_t> llama_kvq_alloc_bits(const std::vector<double> & var, float
     int64_t sum = 0;
     for (int c = 0; c < n; c++) {
         ideal[c] -= th;
+        // a non-finite variance would make (int) below INT_MIN and the bit
+        // adjustment loop would run for billions of passes (gh #62)
+        if (!std::isfinite(ideal[c])) {
+            ideal[c] = 0.0;
+        }
         b[c] = (int) std::clamp(std::nearbyint(ideal[c]), 0.0, (double) max_bits); // round half to even
         sum += b[c];
     }
