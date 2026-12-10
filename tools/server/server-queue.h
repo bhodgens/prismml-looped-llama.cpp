@@ -109,6 +109,19 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // ids of tasks a cancel was posted for and not yet handled by the main loop. Own mutex: readable from inside a
+    // decode yield, so a cancelled prefill can stop between ubatches (LLAMA_SERVER_PREFILL_CANCEL)
+    // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/a71b16b7
+    bool cancel_posted(int id_task) {
+        std::lock_guard<std::mutex> lock(mutex_cancel);
+        return cancel_ids.count(id_task) != 0;
+    }
+
+    void cancel_handled(int id_task) {
+        std::lock_guard<std::mutex> lock(mutex_cancel);
+        cancel_ids.erase(id_task);
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
@@ -138,6 +151,15 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // for cancel_posted(): written when a CANCEL task is posted, erased when the main loop handles it
+    std::mutex              mutex_cancel;
+    std::unordered_set<int> cancel_ids;
+
+    void note_cancel(int id_target) {
+        std::lock_guard<std::mutex> lock(mutex_cancel);
+        cancel_ids.insert(id_target);
+    }
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process
