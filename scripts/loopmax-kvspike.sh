@@ -248,7 +248,13 @@ if (( DRY_RUN )); then
 fi
 
 if (( CHECK_IMPL )); then
-    strings "$BUILD/bin/llama-server" | grep -q "kvcond: bound" \
+    # kvcond strings live in libllama.so on shared builds, llama-server on static ones
+    for cand in "$BUILD/bin/llama-server" "$BUILD/common/libllama.so" "$BUILD/src/libllama.so"; do
+        if [[ -e "$cand" ]] && strings "$cand" | grep -q "kvcond: bound"; then
+            echo "check-impl: kvcond gate found in $cand"; KVCOND_FOUND=1; break
+        fi
+    done
+    [[ "${KVCOND_FOUND:-0}" == 1 ]] \
         || die "build lacks the LLAMA_MTP_KVCOND gate (impl from leaf 02 not merged); --dry-run only"
 fi
 
