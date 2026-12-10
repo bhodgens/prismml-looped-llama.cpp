@@ -47,14 +47,22 @@ clamps) and compares:
   - matvec compositions (gate / mixer / lora chains): rel tol 1e-5
 
 ### Layer 2 - engine regression pins (NO oracle - labelled honestly)
-`engine_pins.json` + `rows/*.f32` are the FINAL LOGITS (plus greedy 8-token
-continuation) of THIS engine, on the tiny fixtures at fixed inputs (prompt
-tokens {1,2,3,4}, T=1/2/3, thinking on/off, nonzero/mixer/zero fixtures),
-generated from a specific HEAD (`manifest.json:source_rev`). They assert
-bit-exact reproducibility of current behaviour on this machine (CPU-only,
+`engine_pins.json` + `rows-<arch>/*.f32` are the FINAL LOGITS (plus greedy
+8-token continuation) of THIS engine, on the tiny fixtures at fixed inputs
+(prompt tokens {1,2,3,4}, T=1/2/3, thinking on/off, nonzero/mixer/zero
+fixtures), generated from a specific HEAD (`arches.<arch>.source_rev`). They
+assert bit-exact reproducibility of current behaviour on this machine (CPU-only,
 1 thread); they do NOT assert agreement with the reference implementation.
 A pin break = behaviour drift -> triage against the change. This layer is
 what a #19-style silent graph change trips even if layer 1 somehow passes.
+
+Issue #38: CPU bit-exactness is per-arch (arm64 NEON vs x86 AVX reduction
+order), so the manifest is keyed by arch - `arches.aarch64`, `arches.x86_64`,
+rows in `rows-aarch64/` / `rows-x86_64/`. The test resolves the host arch from
+a CMake define (`CMAKE_SYSTEM_PROCESSOR`, normalised; `WS_GOLDEN_ARCH` env
+overrides for testing) and compares against its own set only. A host with no
+pin set prints SKIP (ctest skip) instead of failing with 1-4 ULP drift. New
+arch sets are added by running the refresh target on that arch.
 
 ## Guards in test-looped-golden (agent D plan section 4)
   1. log proof: `looped graph passes = T` seen per build, value == T
@@ -79,16 +87,19 @@ after #23 lands: it changes rms eps, which invalidates every layer-2 pin BY
 DESIGN, and shifts layer-1 chain legs through the norm eps):
 ```
 cmake --build build --target looped-goldens-refresh
-# rewrites engine_pins.json + rows/ + overlay_goldens.json + manifest.json
+# rewrites overlay_goldens.json + inputs.json + manifest.json, and merges the
+# CURRENT ARCH's set: engine_pins.json arches.<arch> + rows-<arch>/ (other
+# arches' sets are left untouched)
 ```
 Then run `ctest -R looped` to confirm the new pins, and commit the goldens
 dir in the same commit as the change (pins are part of the repo, not gitignored).
-`git diff` on rows/*.f32 is the change-review surface for layer 2.
+`git diff` on rows-*/\*.f32 is the change-review surface for layer 2.
 
 ## Files
-  - `make_goldens.py` - the generator (layer 1 + pins fold-in)
+  - `make_goldens.py` - the generator (layer 1 + arch-keyed pins fold-in)
   - `overlay_goldens.json` - layer-1 oracle fixtures
-  - `engine_pins.json` + `rows/*.f32` - layer-2 regression pins
+  - `engine_pins.json` + `rows-aarch64/` (+ `rows-x86_64/` once generated on
+    an x86 host) - layer-2 regression pins, per CPU arch (issue #38)
   - `inputs.json` - fixed engine inputs + fixture geometry
   - `manifest.json` - sha256 of every file + source rev of the pin build
   - test: `tests/test-looped-golden.cpp` (ctest label behavior)
