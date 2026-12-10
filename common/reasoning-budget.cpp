@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -66,17 +67,42 @@ struct common_reasoning_budget_ctx {
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
 
-    // adaptive thinking stop (issue #42 v0)
-    float     adaptive_threshold; // 0 = disabled
+    // adaptive thinking stop (issue #42)
+    common_reasoning_budget_trigger adaptive_trigger;
+    float     adaptive_threshold; // PROB mode: 0 = disabled
     int32_t   adaptive_minrun;    // counted tokens before monitoring starts
     int32_t   adaptive_run;       // consecutive evidence steps to trigger the close
-    int32_t   adaptive_streak;    // consecutive steps with p_close >= threshold
-    bool      adaptive_checked;   // evidence already evaluated for this sampling step
+    int32_t   adaptive_topk;      // RANK mode: evidence when close rank <= topk
+    float     adaptive_gap;       // GAP mode: evidence when top1-close logit gap <= gap
+    int32_t   adaptive_streak;    // consecutive evidence steps
+    bool      adaptive_checked;   // this sampling step was already evaluated (trajectory or evidence)
+    bool      trajectory;         // LLAMA_REASONING_TRAJECTORY=1: log per-step close evidence
     llama_token adaptive_close;   // first token of the first end seq; LLAMA_TOKEN_NULL if unresolved
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
+}
+
+bool common_reasoning_budget_needs_full_logits(const struct llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    if (ctx->state != REASONING_BUDGET_COUNTING) {
+        return false;
+    }
+    const bool adaptive_on = ctx->adaptive_close != LLAMA_TOKEN_NULL
+        && (ctx->adaptive_trigger != REASONING_BUDGET_TRIGGER_PROB || ctx->adaptive_threshold > 0.0f);
+    return adaptive_on || ctx->trajectory;
+}
+
+bool common_reasoning_budget_trajectory_enabled(void) {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_REASONING_TRAJECTORY");
+        return v != nullptr && std::string(v) != "0";
+    }();
+    return enabled;
 }
 
 // softmax denominator sum(exp(l - m)) over finite logits
@@ -89,6 +115,55 @@ static double sum_exp_shifted(const llama_token_data_array * cur_p, float m) {
         }
     }
     return sum;
+}
+
+// one eval per sampling step fills these; rank/gap only count finite logits
+struct close_evidence {
+    bool  has_close;
+    int32_t rank;      // 1-based rank of close among finite logits (-1 if absent)
+    float   gap;       // top1 logit - close logit (INFINITY if close absent)
+    float   p_close;   // softmax over finite candidates (0 if absent); -1 when not computed
+};
+
+static close_evidence evaluate_close_evidence(const llama_token_data_array * cur_p, llama_token close_tok, bool need_prob) {
+    close_evidence ev = { false, -1, INFINITY, 0.0f };
+
+    float m = -INFINITY;
+    float l_close = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; i++) {
+        const float l = cur_p->data[i].logit;
+        if (!std::isfinite(l)) {
+            continue;
+        }
+        if (l > m) {
+            m = l;
+        }
+        if (cur_p->data[i].id == close_tok) {
+            l_close = l;
+            ev.has_close = true;
+        }
+    }
+    if (!ev.has_close) {
+        return ev;
+    }
+
+    // rank by value, not array index: cur_p is unsorted on the full-vocab path
+    int32_t greater = 0;
+    for (size_t i = 0; i < cur_p->size; i++) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l) && l > l_close) {
+            greater++;
+        }
+    }
+    ev.rank = greater + 1;
+    ev.gap  = m - l_close;
+
+    if (need_prob) {
+        ev.p_close = std::exp(l_close - m) / sum_exp_shifted(cur_p, m);
+    } else {
+        ev.p_close = -1.0f;
+    }
+    return ev;
 }
 
 static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
@@ -119,6 +194,11 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
         case REASONING_BUDGET_WAITING_UTF8:
         {
             const int32_t match = ctx->end_matcher.advance(token);
+            if (ctx->trajectory && token == ctx->adaptive_close) {
+                // marks where the model actually chose to close, vs the per-step logs
+                COM_DBG("trajectory close-emitted counted=%d matched_end=%d\n",
+                        ctx->budget - ctx->remaining, (int) (match >= 0));
+            }
             if (match >= 0) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
@@ -191,36 +271,45 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
-    if (ctx->state == REASONING_BUDGET_COUNTING && ctx->adaptive_threshold > 0.0f
-            && ctx->adaptive_close != LLAMA_TOKEN_NULL && !ctx->adaptive_checked) {
+    // adaptive needs a close token; PROB mode additionally needs threshold > 0
+    const bool adaptive_on = ctx->adaptive_close != LLAMA_TOKEN_NULL
+        && (ctx->adaptive_trigger != REASONING_BUDGET_TRIGGER_PROB || ctx->adaptive_threshold > 0.0f);
+
+    if (ctx->state == REASONING_BUDGET_COUNTING
+            && (adaptive_on || ctx->trajectory) && !ctx->adaptive_checked) {
         // one evaluation per sampling step; resampling passes must not inflate the streak
         ctx->adaptive_checked = true;
 
         const int32_t counted = ctx->budget - ctx->remaining;
-        if (counted >= ctx->adaptive_minrun) {
-            // softmax p over the candidate list, single pass; O(n_vocab), negligible vs the forward pass
-            float m = -INFINITY;
-            float l_close = -INFINITY;
-            bool  has_close = false;
-            for (size_t i = 0; i < cur_p->size; i++) {
-                const float l = cur_p->data[i].logit;
-                if (!std::isfinite(l)) {
-                    continue;
-                }
-                if (l > m) {
-                    m = l;
-                }
-                if (cur_p->data[i].id == ctx->adaptive_close) {
-                    l_close = l;
-                    has_close = true;
-                }
+
+        // PROB mode needs the softmax; RANK/GAP only need rank + gap, so skip the
+        // O(n_vocab) exp pass in the cheapest triggers
+        const bool need_prob = ctx->trajectory
+            || (adaptive_on && ctx->adaptive_trigger == REASONING_BUDGET_TRIGGER_PROB);
+        const close_evidence ev = evaluate_close_evidence(cur_p, ctx->adaptive_close, need_prob);
+
+        if (ctx->trajectory) {
+            // n = candidate list size: tells full-vocab evals from fast-topk trims
+            // p=-1 when the PROB softmax was not requested; rank/gap are always known
+            COM_DBG("trajectory counted=%d n=%zu rank=%d gap=%.3f p_close=%.4f\n",
+                    counted, cur_p->size, ev.rank, ev.gap, ev.p_close);
+        }
+
+        if (adaptive_on && counted >= ctx->adaptive_minrun) {
+            bool evidence;
+            switch (ctx->adaptive_trigger) {
+                case REASONING_BUDGET_TRIGGER_RANK:
+                    evidence = ev.has_close && ev.rank <= ctx->adaptive_topk;
+                    break;
+                case REASONING_BUDGET_TRIGGER_GAP:
+                    evidence = ev.has_close && ev.gap <= ctx->adaptive_gap;
+                    break;
+                default:
+                    evidence = ev.p_close >= ctx->adaptive_threshold;
+                    break;
             }
 
-            const float p_close = (has_close && std::isfinite(m))
-                ? std::exp(l_close - m) / sum_exp_shifted(cur_p, m)
-                : 0.0f;
-
-            if (p_close >= ctx->adaptive_threshold) {
+            if (evidence) {
                 ctx->adaptive_streak++;
             } else {
                 ctx->adaptive_streak = 0;
@@ -232,7 +321,8 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
                 ctx->force_pos = 0;
                 ctx->end_matcher.reset();
                 ctx->adaptive_streak = 0;
-                COM_TRC("adaptive close evidence (counted=%d, p=%.3f), forcing end sequence\n", counted, p_close);
+                COM_TRC("adaptive close evidence (counted=%d, rank=%d, gap=%.3f, p=%.3f), forcing end sequence\n",
+                        counted, ev.rank, ev.gap, ev.p_close);
             }
         }
     }
@@ -342,6 +432,7 @@ static struct llama_sampler * common_reasoning_budget_init_adaptive_impl(
     if (!end_seqs.empty() && !end_seqs.front().empty()) {
         close_tok = end_seqs.front()[0];
     }
+    const bool traj = common_reasoning_budget_trajectory_enabled() && close_tok != LLAMA_TOKEN_NULL;
     if (opts.threshold > 0.0f && close_tok == LLAMA_TOKEN_NULL) {
         COM_WRN("%s", "adaptive reasoning budget requested but no close token resolvable from end sequences; disabling adaptive\n");
         opts.threshold = 0.0f;
@@ -359,11 +450,15 @@ static struct llama_sampler * common_reasoning_budget_init_adaptive_impl(
             /* .state             = */ initial_state,
             /* .force_pos         = */ 0,
             /* .end_match         = */ -1,
+            /* .adaptive_trigger  = */ opts.trigger,
             /* .adaptive_threshold= */ opts.threshold,
             /* .adaptive_minrun   = */ opts.minrun,
             /* .adaptive_run      = */ opts.run,
+            /* .adaptive_topk     = */ opts.topk,
+            /* .adaptive_gap      = */ opts.gap,
             /* .adaptive_streak   = */ 0,
             /* .adaptive_checked  = */ false,
+            /* .trajectory        = */ traj,
             /* .adaptive_close    = */ close_tok,
         }
     );

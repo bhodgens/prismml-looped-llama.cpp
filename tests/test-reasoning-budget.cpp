@@ -484,6 +484,129 @@ static void test_reasoning_budget_adaptive_no_close_token() {
     llama_sampler_free(sampler);
 }
 
+// Adaptive trigger redesign tests (issue #42 v1).
+// (6) RANK trigger: evidence when close enters the top-k, run=1 fires on first step.
+static void test_reasoning_budget_adaptive_rank_trigger() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.trigger = REASONING_BUDGET_TRIGGER_RANK;
+    opts.threshold = 0.0f; // rank mode does not use threshold
+    opts.minrun = 2;
+    opts.run    = 1;
+    opts.topk   = 2;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1); // COUNTING, counted=0
+
+    auto step = [&](float l0, float l2, bool expect_fire) {
+        std::vector<llama_token_data> cur = { {0, l0, 0.0f}, {1, 0.0f, 0.0f}, {2, l2, 0.0f} };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        const bool forcing = common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING;
+        GGML_ASSERT(forcing == expect_fire);
+        if (!forcing) {
+            llama_sampler_accept(sampler, 0);
+        }
+    };
+
+    // counted 0,1 below minrun: even rank-1 evidence is not evaluated
+    step(0.0f, 0.6931472f, false); // counted 0 -> 1
+    step(0.0f, 0.6931472f, false); // counted 1 -> 2
+
+    // counted=2: close rank 2 <= topk -> evidence -> run=1 fires
+    step(0.6931472f, 0.4f, true);
+
+    fprintf(stderr, "  Test 'adaptive rank trigger run=1' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (7) RANK trigger with topk=1: rank 2 is NOT evidence, rank 1 is
+static void test_reasoning_budget_adaptive_rank_topk1() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.trigger = REASONING_BUDGET_TRIGGER_RANK;
+    opts.minrun = 0;
+    opts.run    = 1;
+    opts.topk   = 1;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+
+    { // close rank 2 behind token 0 -> no fire
+        std::vector<llama_token_data> cur = { {0, 0.6931472f, 0.0f}, {1, 0.0f, 0.0f}, {2, 0.4f, 0.0f} };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+        llama_sampler_accept(sampler, 0);
+    }
+    { // close rank 1 -> fire
+        std::vector<llama_token_data> cur = { {0, 0.0f, 0.0f}, {1, 0.0f, 0.0f}, {2, 0.6931472f, 0.0f} };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+    }
+
+    fprintf(stderr, "  Test 'adaptive rank trigger topk=1' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (8) GAP trigger: evidence when top1-close logit gap <= G, streak semantics hold
+static void test_reasoning_budget_adaptive_gap_trigger() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.trigger = REASONING_BUDGET_TRIGGER_GAP;
+    opts.minrun = 0;
+    opts.run    = 2;
+    opts.gap    = 0.5f;
+
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, {{2}}, {2}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+
+    auto step = [&](float l0, float l2, bool expect_fire) {
+        std::vector<llama_token_data> cur = { {0, l0, 0.0f}, {1, 0.0f, 0.0f}, {2, l2, 0.0f} };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler_apply(sampler, &cur_p);
+        const bool forcing = common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING;
+        GGML_ASSERT(forcing == expect_fire);
+        if (!forcing) {
+            llama_sampler_accept(sampler, 0);
+        }
+    };
+
+    step(1.0f, 0.0f, false); // gap 1.0 > 0.5
+    step(1.0f, 0.6f, false); // gap 0.4 -> streak 1
+    step(4.0f, 1.0f, false); // gap 3.0 -> streak reset
+    step(1.0f, 0.9f, false); // gap 0.1 -> streak 1
+    step(1.0f, 0.8f, true);  // gap 0.2 -> streak 2 -> fire
+
+    fprintf(stderr, "  Test 'adaptive gap trigger streak' passed\n");
+    llama_sampler_free(sampler);
+}
+
+// (9) trigger=rank with no resolvable close token: adaptive self-disables
+static void test_reasoning_budget_adaptive_rank_no_close_token() {
+    common_reasoning_budget_adaptive_opts opts;
+    opts.trigger = REASONING_BUDGET_TRIGGER_RANK;
+    opts.minrun = 0;
+    opts.run    = 1;
+
+    const std::vector<llama_tokens> empty_end;
+    auto * sampler = common_reasoning_budget_init_adaptive(
+        nullptr, {{1}}, empty_end, {}, 1000, opts, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 1);
+    for (int i = 0; i < 8; i++) {
+        GGML_ASSERT(!apply_forcing_step(sampler, 0, true));
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    }
+
+    fprintf(stderr, "  Test 'adaptive rank disabled without close token' passed\n");
+    llama_sampler_free(sampler);
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -651,8 +774,12 @@ int main(void) {
     test_reasoning_budget_adaptive_off_regression();
     test_reasoning_budget_adaptive_ceiling();
     test_reasoning_budget_adaptive_no_close_token();
+    test_reasoning_budget_adaptive_rank_trigger();
+    test_reasoning_budget_adaptive_rank_topk1();
+    test_reasoning_budget_adaptive_gap_trigger();
+    test_reasoning_budget_adaptive_rank_no_close_token();
 
-    printf("OK (17 tests passed)\n");
+    printf("OK (21 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
