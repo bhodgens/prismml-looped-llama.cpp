@@ -572,9 +572,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   at ship geometry is PROVEN by these 3 runs (first real two-tier e2e outputs bitwise equal);
   (2) pf_placed=0 persists live = gh #40 anchor never places end-to-end (publish happens after
   first graph build + graph reuse may freeze no-anchor graph) - open follow-on, NOT correctness-
-  blocking (fetch_state degrades to armed, reads coarse+tail - proven working); (3) publish fit
-  ~150 s/chunk synchronous in poll = gh #64 ship perf blocker - fix lane dispatched (parallelize
-  (layer,head,K/V) fits across gather pool + async publish option).
+  blocking (fetch_state degrades to armed, reads coarse+tail - proven working).
+- CA-41 (gh #64 CLOSED, commit d88e97a9b): phase profile (R9700): cov 74.6s + vshape 75.1s + encode
+  90.6s thread-us; eigh only 4.2s - the 'eigh is slow' guess was WRONG, hotspots were O(C*D^2) float
+  passes + per-row pack_perm rebuild in encode. Fix: bit-exact fan over (layer,head,K/V) units (cov
+  fixed-order per unit) + hoisted per-unit perm/scratch + LLAMA_KVQ_ASYNC_PUBLISH handoff to the
+  store worker (rows pinned sync; n_coarse moves only post-device-visible -> mid-publish graphs see
+  armed-state). 162-166 -> 10.7-11.0 s/chunk (15x), async per-boundary stall -> row-copy time.
+  Bit-exactness 2-layer: T17 memcmp serial-vs-parallel pages (Mac + HIP gcc), e2e six runs one md5
+  (f27e4ed6184f876a4c80cbb71bba0d54: CA-40's three gate outputs + old baseline + new sync + new
+  async, spinner/t-s/published-line-excluded recipe). HASH NOTE: CA-40's quoted bebbc890 prefix came
+  from a non-persisted normalization variant; the retained-file hash f27e4ed6 is authoritative from
+  this commit forward. Gates mine: 236/236 store (27 new), kvq 5/5, race 8/8, ASCII clean.
+  W2 campaign lane dispatched on the fixed tip (async determinism -n 64 3x, stat_pf anchor probe
+  -n 256, W1 ladder, 1.15x vs q8 cells with load>=10 VOID rule, board per-cell).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
