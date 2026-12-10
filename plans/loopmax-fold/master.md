@@ -1,0 +1,54 @@
+# LoopMax fold-in tree (issue #30)
+
+Parent: bhodgens/prismml-looped-llama.cpp issue #30 (LoopMax, arXiv 2612.11533).
+Goal: (A) deck + attribution mention with the non-comparability caveat; (B) measure the
+ONE foldable finding - conditioning the MTP draft on the target's FINAL-PASS KV - as a
+spike on qwen35_looped. No drafter training, no kernel port (port ruled NO in #30).
+
+## Constraints (inherited, binding)
+
+- Ship branch: looped-qwen35. Plan docs live in the primary checkout plans/loopmax-fold/;
+  implementation work happens in worktree .hermes/worktrees/loopmax (branch plan/loopmax).
+- GPU board: /Users/caimlas/git/prismml-looped-llama.cpp/GPU-own.log - read before any
+  GPU/heavy-CPU start, append IN/OUT with pid. socrates GPU0 held by ws72 chain (~8h,
+  started 06:38); borg queue ws71 -> ws78 -> kvq. Leaf 03 queues, never competes.
+- Measurement rules: canonical chat harness (WS51), acceptance from print_timing /
+  "draft acceptance =" only (statistics line overcounts), paired A/B in ONE server session
+  (WS22), n>=5 prompts x ~96 tokens, T=2/T=3 -fa off + T=1 control. T>=2 ships the
+  legacy MTP route (cb8e20715; staged route blocked by #37 - do not conflate: this spike
+  is the KV channel, not the hidden channel).
+- Deck editing hazard: never string.replace with a possibly-missing needle; use the patch
+  tool or assert find+count==1 first (2026-12-05 incident).
+- Verdict bar (from #30): tau >= legacy tau (2.28-2.31, ws73) + 0.1 to promote the KV
+  conditioning to a follow-up impl issue; below bar -> record NEGATIVE on #30, close fold.
+  Owner accepts NOT-NOW / STOPPED-WITH-EVIDENCE as completions; do not lower the bar.
+
+## Leaves
+
+| doc | status | deps |
+|---|---|---|
+| 01-deck-mention.md | PENDING | - (no GPU, file-disjoint from 02) |
+| 02-kv-conditioning-design.md | PENDING | - (read-only, no GPU) |
+| 03-kv-conditioning-spike.md | PENDING | 02 REVIEWED + board window |
+| 04-report-closeout.md | PENDING | 01 + 03 |
+
+Wave 1: 01 and 02 in parallel. Wave 2: 03 (board-queued). Wave 3: 04 (orchestrator).
+
+## Completion Tracking Table
+| doc | status | commit |
+|---|---|---|
+| 01 | REVIEWED (deck edits landed in deck repos; leaf doc on plan/loopmax) | fdefb59cd + deck 1651e79 + deck-x 38eeb85 |
+| 02 | REVIEWED | e9ea211c2 + fd3e4fa52 |
+| 03 | PENDING RUN - code + script done (97f42338c, pushed; crash fixed ef03c1b1e; gates H local PASS incl. bound-line + T=1 no-op byte-match). GPU arms BLOCKED on ws79/ws83 chains holding socrates GPU0; ~1.5h re-run recipe in /Users/caimlas/loopedqwen-kvcond-spike.md; kvspike-1209 off-arm rep clean (tau 2.24 in band) | 55ceabe0b..97f42338c |
+| 04 | PENDING (orchestrator, after 03) | |
+
+SealKV fold branch plan/sealkv @ 0482a0c4e (5 commits, pushed; handover report
+/Users/caimlas/sealkv-fold-report.md; results on #27 comment 2026-12-10 + band-critical
+v-writeback finding on #26). Not merged - plan/kvq owned by kvq-orch session.
+
+Orchestrator review notes (2026-12-09): leaf 01 anchors verified by parent (unique 9.9 = caveat
+line; deck1 was NOT a git repo, child git-init'd it, baseline 391364b). Leaf 02/03 code anchors
+spot-verified: qwen35.cpp:20-23 (full_attn_interval=4 -> 4 of 16 core layers attention; child
+brief correction ACCEPTED - spike conditions on deepest core attn slot, not 16 planes),
+speculative.cpp:2457, llama-kv-cache.cpp:514-518 (seq_cp no-op on shared caches - alias option
+rejection is real). Verdict bar tau>=2.38 unchanged per #30.
