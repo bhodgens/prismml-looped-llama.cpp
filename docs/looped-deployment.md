@@ -65,6 +65,13 @@ LCB matrix). T=1 is unaffected and keeps `--flash-attn on` (64/64 token-identity
 vs stock, 1/20 wall). Metal (M2 Ultra) FA path does not exhibit this; `--flash-attn on`
 stands on Metal.
 
+**Activation is now logged, not assumed (issue #16).** The `flash_attn = enabled` context line
+reflects the REQUEST only. When a node falls back to the dense mul_mat path despite `-fa on`
+(today: any layer whose attention carries a KQ bias - FA has no bias support), llama logs
+`flash-attn requested but not used for layer N ... see issue #16` once. Activation-gated harnesses
+that count FLASH_ATTN_EXT nodes should also grep that warning: its absence plus the node count is
+the activation proof.
+
 > **WARNING - do NOT combine `--flash-attn off` with `--spec-type draft-mtp` at T=3 until
 > the WS40 fix lands.** Measured (WS32 ship matrix): T=3 -fa off + MTP gives a catastrophic
 > **cross-request wall-contamination cascade - 2/20 pass**: after one request walls mid-gen,

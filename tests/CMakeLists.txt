@@ -540,6 +540,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-posmask-reuse-lifetime.cpp posmask-stubs/posmask-stubs.cpp
         LABEL posmask LINK llama)
     target_include_directories(test-llama-posmask-reuse-lifetime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # issue #16: build_attn_mha must warn when FA was requested but the node
+    # falls back to the dense mul_mat path (graph-build decision, CPU observable)
+    llama_build_and_test(test-llama-fa-fallback-warn.cpp
+        LABEL "behavior fa-fallback" LINK llama)
+    target_include_directories(test-llama-fa-fallback-warn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 if (TARGET gguf-model-data)
