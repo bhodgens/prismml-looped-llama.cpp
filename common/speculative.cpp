@@ -2546,6 +2546,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return !is_mem_shared && !chain_heads && !std::getenv("LLAMA_MTP_EAGER_CATCHUP");
     }
 
+    // loopmax-fold 02: with KV conditioning on, catch-up rows must not ride into the
+    // draft decode after the bind - they would overwrite the copied final-pass rows
+    static bool kvcond_on() {
+        const char * e = getenv("LLAMA_MTP_KVCOND");
+        return e && atoi(e) != 0;
+    }
+
     // decode the deferred rows on their own (fallback for prompts split into tiny ubatches, or a
     // sequence that stops drafting). Returns false on decode failure. Uses `batch`.
     bool flush_deferred(llama_seq_id seq_id) {
@@ -3244,7 +3251,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!d.pending) {
                 continue;
             }
-            const bool leads_in = dp.drafting && d.n_valid > 0 && d.pos[d.n_valid - 1] + 1 == dp.pos0;
+            const bool leads_in = !kvcond_on() && dp.drafting && d.n_valid > 0 && d.pos[d.n_valid - 1] + 1 == dp.pos0;
             if (!leads_in) {
                 if (!flush_deferred(seq_id)) {
                     dp.drafting = false;
@@ -3288,6 +3295,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result->clear();
             }
             return;
+        }
+
+        // loopmax-fold 02: condition the draft on the target's final-pass prefix KV
+        // before this round touches ctx_dft (no-op unless LLAMA_MTP_KVCOND=1 and T>=2)
+        if (!chain_mode) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    llama_kvcond_bind(params.ctx_tgt, ctx_dft, seq_id, dparams[seq_id].pos0);
+                }
+            }
         }
 
         g_mtp_dt.lap(g_mtp_dt.pre);
@@ -4367,7 +4384,15 @@ common_speculative_init_result::common_speculative_init_result(
     if (spec_mtp) {
         const int32_t window    = params.speculative.draft.n_window;
         const int32_t depth_max = params.speculative.draft.n_depth_max;
-        const int32_t span      = window > 0 ? window : (cparams.n_seq_max <= 1 ? depth_max : 0);
+        // loopmax-fold 02 3.3: the KVCOND draft attends on the full prefix, so its ctx
+        // must stay full-size; the window/depth shrink flags are rejected when on
+        const char *  kvcond_e  = std::getenv("LLAMA_MTP_KVCOND");
+        const bool    kvcond    = kvcond_e && std::atoi(kvcond_e) != 0;
+        if (kvcond && (window > 0 || depth_max > 0)) {
+            throw std::runtime_error(
+                "LLAMA_MTP_KVCOND requires the full draft context: drop --spec-draft-window / --spec-draft-depth-max");
+        }
+        const int32_t span      = kvcond ? 0 : (window > 0 ? window : (cparams.n_seq_max <= 1 ? depth_max : 0));
         if (span > 0) {
             const uint32_t n_seq  = std::max<uint32_t>(1, cparams.n_seq_max);
             const uint32_t need   = (uint32_t) span + 2*std::max<uint32_t>(cparams.n_batch, cparams.n_ubatch) + 256;

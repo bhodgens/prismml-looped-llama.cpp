@@ -98,6 +98,20 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// LoopMax KV conditioning (plans/loopmax-fold leaf 02, mechanism A): once per draft
+// round, drop the draft cache rows from pos0 up, then copy the target's final-pass
+// deepest core-attention K/V rows for positions [0, pos0) into the draft cache's own
+// cells at the matching positions. Gate LLAMA_MTP_KVCOND is read per call (per-build
+// style, like LLAMA_MTP_STAGED); unset/0 does zero work. T < 2 is a hard no-op.
+// Logs 'kvcond: bound pass= slot= rows=' when it binds; returns rows copied, or -1
+// when not bound (gate off / no-op / a contained precondition miss, logged once - the
+// plain legacy path then runs unchanged).
+LLAMA_API int64_t llama_kvcond_bind(
+        struct llama_context * ctx_tgt,
+        struct llama_context * ctx_dft,
+        llama_seq_id seq_id,
+        llama_pos pos0);
+
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits

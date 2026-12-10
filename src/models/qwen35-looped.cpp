@@ -4,12 +4,18 @@
 #include "qwen35-looped.h"
 
 #include "llama-impl.h"
+#include "llama-context.h"
 #include "llama-memory-recurrent.h"
+#include "llama-memory-hybrid.h"
 #include "llama-kv-cache.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // pure-math surface (C03-2 / master C4; consumed by tests/test-looped-config.cpp)
@@ -960,6 +966,265 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
     out = ggml_add(ctx0, out, ggml_mul(ctx0, delta, g_eff));
     cb(out, "loop_mixer", -1);
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// loopmax-fold 02: KV-conditioning bind (mechanism A, LLAMA_MTP_KVCOND)
+// ---------------------------------------------------------------------------
+
+// the copied prefix row width must match on both sides (02 3.2 pins f16 KV, no -ctk/-ctv)
+static void kvcond_disable_once(const char * reason) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_WARN("kvcond: disabled (%s)\n", reason);
+    }
+}
+
+// runtime pass count, resolved exactly as build_arch_graph does (per-build env knob)
+static uint32_t kvcond_passes(const llama_model_qwen35_looped & m) {
+    const bool ternary = m.tok_embd && m.tok_embd->type == GGML_TYPE_PTQ1_0;
+    uint32_t t = looped_clamp_passes(m.cfg.count, m.cfg.count, ternary);
+    if (const char * env = getenv("LLAMA_LOOPED_PASSES")) {
+        const uint32_t req     = (uint32_t) atoi(env);
+        const uint32_t clamped = looped_clamp_passes(req, m.cfg.count, ternary);
+        if (clamped != 0 || req == 0) {
+            t = clamped;
+        }
+    }
+    return t;
+}
+
+int64_t llama_kvcond_bind(llama_context * ctx_tgt, llama_context * ctx_dft,
+                          llama_seq_id seq_id, llama_pos pos0) {
+    // env read per call, not static: A/B both gates in one process (LLAMA_MTP_STAGED style)
+    const char * e = getenv("LLAMA_MTP_KVCOND");
+    if (!e || atoi(e) == 0) {
+        return -1;
+    }
+
+    const auto * m = dynamic_cast<const llama_model_qwen35_looped *>(&ctx_tgt->get_model());
+    if (m == nullptr) {
+        kvcond_disable_once("target model is not qwen35_looped");
+        return -1;
+    }
+
+    const uint32_t t = kvcond_passes(*m);
+
+    // hard no-op at T=1: extra-pass slots do not exist (looped_n_slots == n_phys)
+    if (t < 2) {
+        return -1;
+    }
+
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(ctx_tgt->get_memory());
+    if (hyb == nullptr || hyb->get_mem_attn() == nullptr) {
+        kvcond_disable_once("target memory is not hybrid");
+        return -1;
+    }
+    auto * kv_tgt = hyb->get_mem_attn();
+
+    auto * kv_dft = dynamic_cast<llama_kv_cache *>(ctx_dft->get_memory());
+    if (kv_dft == nullptr || kv_dft->get_layer_ids().empty()) {
+        kvcond_disable_once("draft memory is not a plain kv cache");
+        return -1;
+    }
+
+    const uint32_t span = m->cfg.end - m->cfg.start;
+    if (span == 0 || m->cfg.count < 2) {
+        kvcond_disable_once("invalid loop config");
+        return -1;
+    }
+
+    // final-pass deepest core slot (physical 39 -> virtual 79 at T=2, 95 at T=3);
+    // step down while recurrent: only core attention layers keep per-pass rows
+    const auto & hp = ctx_tgt->get_model().hparams;
+    const int32_t n_phys = (int32_t) hp.n_layer() - (int32_t) (m->cfg.count - 1) * (int32_t) span;
+    int32_t slot = n_phys + (int32_t) (t - 2) * (int32_t) span + (int32_t) span - 1;
+    while (slot > n_phys && slot < (int32_t) hp.n_layer_all && hp.is_recr((uint32_t) slot)) {
+        slot--;
+    }
+    if (slot < n_phys || slot >= (int32_t) hp.n_layer_all || hp.is_recr((uint32_t) slot)) {
+        kvcond_disable_once("no attention slot in the final pass");
+        return -1;
+    }
+
+    ggml_tensor * k_src = kv_tgt->get_k_storage(slot);
+    ggml_tensor * v_src = kv_tgt->get_v_storage(slot);
+    if (k_src == nullptr || v_src == nullptr) {
+        kvcond_disable_once("target slot absent from the attn cache");
+        return -1;
+    }
+
+    const int32_t il_dft = (int32_t) kv_dft->get_layer_ids().front();
+    ggml_tensor * k_dst = kv_dft->get_k_storage(il_dft);
+    ggml_tensor * v_dst = kv_dft->get_v_storage(il_dft);
+    if (k_dst == nullptr || v_dst == nullptr) {
+        kvcond_disable_once("draft kv storage missing");
+        return -1;
+    }
+
+    // same model + same f16 pins: planes must match cell-for-cell (02 3.2)
+    if (k_src->type != k_dst->type || v_src->type != v_dst->type ||
+            k_src->ne[0] != k_dst->ne[0] || v_src->ne[0] != v_dst->ne[0] ||
+            kv_tgt->get_v_trans() != kv_dft->get_v_trans() ||
+            kv_tgt->get_size() != kv_dft->get_size()) {
+        kvcond_disable_once("target/draft kv geometry mismatch");
+        return -1;
+    }
+
+    const uint32_t kv_size  = kv_tgt->get_size();
+    const uint32_t strm_src = kv_tgt->get_stream(seq_id);
+    const uint32_t strm_dst = kv_dft->get_stream(seq_id);
+    if ((int64_t) strm_src >= k_src->ne[2] || (int64_t) strm_dst >= k_dst->ne[2]) {
+        kvcond_disable_once("stream out of range");
+        return -1;
+    }
+
+    const bool v_trans = kv_tgt->get_v_trans();
+
+    const size_t k_plane  = (size_t) kv_size * k_src->ne[0] * ggml_element_size(k_src);
+    const size_t v_plane  = (size_t) kv_size * v_src->ne[0] * ggml_element_size(v_src);
+    const size_t k_row    = (size_t) k_src->ne[0] * ggml_element_size(k_src);
+    const size_t v_row    = v_trans ? ggml_element_size(v_src)
+                                    : (size_t) v_src->ne[0] * ggml_element_size(v_src);
+    const size_t v_stride = v_trans ? (size_t) kv_size * ggml_element_size(v_src) : v_row;
+    const size_t v_dims   = v_trans ? (size_t) v_src->ne[0] : 1;
+
+    const size_t k_base_src = (size_t) strm_src * k_plane;
+    const size_t v_base_src = (size_t) strm_src * v_plane;
+    const size_t k_base_dst = (size_t) strm_dst * k_plane;
+    const size_t v_base_dst = (size_t) strm_dst * v_plane;
+
+    // drop the draft's stale rows from pos0 up (same call shape as the re-draft reset)
+    llama_memory_seq_rm(ctx_dft->get_memory(), seq_id, pos0, -1);
+
+    const llama_kv_cells & cells_src = kv_tgt->get_cells(seq_id);
+    const llama_kv_cells & cells_dst = kv_dft->get_cells(seq_id);
+
+    const auto & sp_src = cells_src.seq_pos_get(seq_id);
+    const auto & sp_dst = cells_dst.seq_pos_get(seq_id);
+
+    // bulk path needs cell == position on both sides up to pos0 (monotonic fresh decode)
+    bool identity = pos0 > 0;
+    {
+        int64_t k = 0;
+        for (const auto & pc : sp_src) {
+            if (pc.first >= pos0) {
+                break;
+            }
+            if (pc.first != k || pc.second != (uint32_t) k) {
+                identity = false;
+            }
+            k++;
+        }
+        int64_t j = 0;
+        for (const auto & pc : sp_dst) {
+            if (pc.first >= pos0) {
+                break;
+            }
+            if (pc.first != j || pc.second != (uint32_t) j) {
+                identity = false;
+            }
+            j++;
+        }
+        if (k == 0 || k != j) {
+            identity = false;
+        }
+    }
+
+    long long rows = 0;
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx_scratch = ggml_init(ip);
+
+    auto copy_row = [&](ggml_tensor * src, size_t s_off, ggml_tensor * dst, size_t d_off, size_t nbytes) {
+        if (nbytes == 0) {
+            return;
+        }
+        auto * sv = ggml_view_1d(ctx_scratch, src, nbytes, s_off);
+        ggml_backend_view_init(sv);
+        auto * dv = ggml_view_1d(ctx_scratch, dst, nbytes, d_off);
+        ggml_backend_view_init(dv);
+        ggml_backend_tensor_copy(sv, dv);
+    };
+
+    auto copy_rows = [&](ggml_tensor * src, size_t s_base, ggml_tensor * dst, size_t d_base,
+                         size_t row, size_t stride, size_t dims) {
+        // prefix cells are positions [0, pos0): contiguous rows in the cell-major
+        // layout, pos0 cells of each row in the transposed V layout
+        copy_row(src, s_base, dst, d_base, (size_t) pos0 * row);
+        for (size_t j = 1; j < dims; ++j) {
+            copy_row(src, s_base + j * stride, dst, d_base + j * stride, (size_t) pos0 * row);
+        }
+    };
+
+    if (identity) {
+        copy_rows(k_src, k_base_src, k_dst, k_base_dst, k_row, k_row, 1);
+        copy_rows(v_src, v_base_src, v_dst, v_base_dst, v_row, v_stride, v_dims);
+
+        rows = pos0;
+    } else {
+        // staged gather: read both stream planes, remap rows by position, write back
+        std::vector<uint8_t> src_stage(k_plane + v_plane);
+        std::vector<uint8_t> dst_stage(k_plane + v_plane);
+
+        ggml_backend_tensor_get(k_src, src_stage.data(),             k_base_src, k_plane);
+        ggml_backend_tensor_get(v_src, src_stage.data() + k_plane,   v_base_src, v_plane);
+        ggml_backend_tensor_get(k_dst, dst_stage.data(),             k_base_dst, k_plane);
+        ggml_backend_tensor_get(v_dst, dst_stage.data() + k_plane,   v_base_dst, v_plane);
+
+        uint8_t * k_out = dst_stage.data();
+        uint8_t * v_out = dst_stage.data() + k_plane;
+
+        std::vector<int64_t> cell_at((size_t) (pos0 > 0 ? pos0 : 0), -1);
+        for (const auto & pc : sp_dst) {
+            if (pc.first >= pos0) {
+                break;
+            }
+            if (pc.first >= 0) {
+                cell_at[(size_t) pc.first] = pc.second;
+            }
+        }
+
+        for (const auto & pc : sp_src) {
+            if (pc.first >= pos0) {
+                break;
+            }
+            const int64_t d = (pc.first >= 0 && (size_t) pc.first < cell_at.size()) ? cell_at[pc.first] : -1;
+            if (d < 0 || d >= (int64_t) kv_size) {
+                continue; // no draft cell at this position: the head recomputes that row
+            }
+            std::memcpy(k_out + (size_t) d * k_row,
+                        src_stage.data() + (size_t) pc.second * k_row, k_row);
+
+            for (size_t j = 0; j < v_dims; ++j) {
+                std::memcpy(v_out + j * v_stride + (size_t) d * v_row,
+                            src_stage.data() + k_plane + j * v_stride + (size_t) pc.second * v_row,
+                            v_row);
+            }
+            rows++;
+        }
+
+        ggml_backend_tensor_set(k_dst, k_out, k_base_dst, k_plane);
+        ggml_backend_tensor_set(v_dst, v_out, v_base_dst, v_plane);
+    }
+
+    ggml_free(ctx_scratch);
+
+    // activation proof, deduped so a long generation logs once per state change
+    static thread_local int64_t last_rows = -1;
+    static thread_local int32_t last_slot = -1;
+    if (rows != last_rows || slot != last_slot) {
+        LLAMA_LOG_INFO("kvcond: bound pass=%d slot=%d rows=%d\n", (int) (t - 1), (int) slot, (int) rows);
+        last_rows = rows;
+        last_slot = slot;
+    }
+
+    return rows;
 }
 
 // spec section 4: LoopCD-Hidden; omega 0 short-circuits to m_prev unchanged.

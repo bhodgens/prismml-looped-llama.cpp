@@ -388,6 +388,104 @@ int main(int argc, char ** argv) {
     // T=1 (bit-equality config: looped-final == stock-final by construction)
     gate_g(1);
 
+    // H: loopmax-fold 02 kvcond plumbing. T=1 must be a hard no-op (return < 0,
+    // no bound/disabled line); T>=2 must bind and log the activation proof.
+    auto gate_h = [&](int T, long long want_min) {
+        llama_log_set(log_capture, nullptr);
+        g_logs.clear();
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.load_mtp = true;
+        llama_model * model = llama_model_load_from_file(mtp, mparams);
+        CHECK_BOOL("H model load", model != nullptr, true);
+        if (model == nullptr) {
+            return;
+        }
+        char tbuf[16];
+        snprintf(tbuf, sizeof(tbuf), "%d", T);
+        setenv("LLAMA_LOOPED_PASSES", tbuf, 1);
+        setenv("LLAMA_MTP_KVCOND", "1", 1);
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx   = 64;
+        cparams.n_batch = 32;
+        llama_context * ctx_tgt = llama_init_from_model(model, cparams);
+        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        llama_context * ctx_dft = llama_init_from_model(model, cparams);
+        llama_set_embeddings_nextn(ctx_tgt, true, false);
+
+        const int n_embd  = (int) llama_model_n_embd_out(model);
+        const int n_prompt = 10;
+        llama_token prompt[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        llama_batch batch = llama_batch_get_one(prompt, n_prompt);
+        bool g_ok = llama_decode(ctx_tgt, batch) == 0;
+
+        // draft prefill with staged target rows, same shape as run_draft
+        std::vector<float> h_all;
+        if (g_ok) {
+            const float * hr = llama_get_embeddings_nextn(ctx_tgt);
+            h_all.assign(hr, hr + (size_t) n_prompt * n_embd);
+            std::vector<float> zero_row((size_t) n_embd, 0.0f);
+            llama_batch_ext * pb = llama_batch_ext_init(ctx_dft);
+            for (int k = 0; k < n_prompt; k++) {
+                llama_pos pos = k;
+                int32_t ii = llama_batch_ext_add_token(pb, 0, prompt[k]);
+                llama_batch_ext_set_pos(pb, ii, &pos);
+                // row 0 gets the designed cold-start zero hidden (mirrors pending_h)
+                const float * h_row = k == 0 ? zero_row.data() : h_all.data() + (size_t) (k - 1) * n_embd;
+                llama_batch_ext_set_embd_state(pb, ii, { h_row, 1, (size_t) n_embd });
+            }
+            g_ok = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, pb) == 0;
+            llama_batch_ext_free(pb);
+        }
+        CHECK_BOOL("H prompt decode", g_ok, true);
+
+        const long long rows = llama_kvcond_bind(ctx_tgt, ctx_dft, 0, n_prompt);
+
+        bool bound_line = false;
+        bool disabled_line = false;
+        for (const auto & l : g_logs) {
+            if (l.find("kvcond: bound") != std::string::npos) {
+                bound_line = true;
+            }
+            if (l.find("kvcond: disabled") != std::string::npos) {
+                disabled_line = true;
+            }
+        }
+
+        if (T < 2) {
+            CHECK_BOOL("H T=1 bind no-op (rows < 0)", rows < 0, true);
+            CHECK_BOOL("H T=1 no bound line", bound_line, false);
+            CHECK_BOOL("H T=1 no disabled line", disabled_line, false);
+        } else {
+            CHECK_BOOL("H T>=2 bind rows", rows >= want_min, true);
+            CHECK_BOOL("H T>=2 bound line present", bound_line, true);
+        }
+
+        // draft decode right after bind must still succeed (cells stay consistent)
+        llama_batch_ext * db = llama_batch_ext_init(ctx_dft);
+        llama_pos pos = n_prompt;
+        int32_t idx = llama_batch_ext_add_token(db, 0, 11);
+        llama_batch_ext_set_pos(db, idx, &pos);
+        if (!h_all.empty()) {
+            llama_batch_ext_set_embd_state(db, idx, { h_all.data() + (size_t) (n_prompt - 1) * n_embd, 1, (size_t) n_embd });
+        }
+        llama_batch_ext_set_output_logits(db, idx, true);
+        CHECK_BOOL("H draft decode post-bind rc==0",
+                llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, db) == 0, true);
+        llama_batch_ext_free(db);
+
+        llama_free(ctx_tgt);
+        llama_free(ctx_dft);
+        llama_model_free(model);
+        unsetenv("LLAMA_LOOPED_PASSES");
+        unsetenv("LLAMA_MTP_KVCOND");
+        llama_log_set(nullptr, nullptr);
+    };
+
+    gate_h(1, -1);
+    gate_h(2, 0);
+
     llama_log_set(nullptr, nullptr);
 
     // E: target output identical to the same run without reading the draft -
