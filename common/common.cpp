@@ -1252,17 +1252,183 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// issue #46: drafter budget ladder + small-card draft-KV sizing.
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d9657e5b
+// Budget constants here reconcile with plan/kvq's store work at merge.
+int common_default_draft_window_cap(int n_parallel, bool small_card) {
+    const int np = std::max(1, n_parallel);
+    if (small_card) {
+        // Small cards (8 / 10 / 12 GB): 64K / 96K / 128K / 160K total for 1 / 2 / 3 / 4+ users,
+        // split evenly per user (65536 / 49152 / 43008 / 40960 / 163840/np), floor 4096.
+        const int total_budget = np == 1 ? 65536 : (np == 2 ? 98304 : (np == 3 ? 131072 : 163840));
+        const int aligned = ((total_budget / np) / 1024) * 1024;
+        return std::max(4096, aligned);
+    }
+    // 24 GB+ cards: 250K / 300K / 350K / 400K total for 1 / 2 / 3 / 4+ users,
+    // split evenly per user (249856 / 149504 / 116736 / 100352 / 400K/np), 1u <= 256K, floor 4096.
+    const int total_budget = np == 1 ? 250000 : (np == 2 ? 300000 : (np == 3 ? 350000 : 400000));
+    const int aligned = ((total_budget / np + 512) / 1024) * 1024;
+    const int capped  = np == 1 ? std::min(aligned, 256000) : aligned;
+    return std::max(4096, capped);
+}
+
+// issue #53 (harvested from https://github.com/JakeATX/llamAmpere/commit/47da6a6e Fix B): no
+// +256 MiB/slot cushion - spare VRAM goes to hot GPU KV, not to double-counted per-slot reserves.
+size_t common_kvgpu_auto_size_margin_bytes(size_t fit_target_bytes, uint32_t n_seq_max) {
+    size_t margin_mib = n_seq_max > 1 ? COMMON_KVGPU_MARGIN_MULTI_SLOT_MIB : COMMON_KVGPU_MARGIN_SINGLE_SLOT_MIB;
+    if (const char * e = std::getenv("LLAMA_KVGPU_AUTO_MARGIN_MIB"); e != nullptr && e[0] != '\0') {
+        margin_mib = (size_t) std::max<long>(0, std::strtol(e, nullptr, 10));
+    }
+    return std::max<size_t>(fit_target_bytes, margin_mib << 20);
+}
+
+bool common_is_small_card_gpu(const common_params & params) {
+    if (params.no_kv_offload || params.n_gpu_layers == 0) {
+        return false;
+    }
+    // Check smallest active GPU total VRAM (< 16 GiB = small-card class 8 / 10 / 12 GB).
+    std::vector<ggml_backend_dev_t> devs;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t d : params.devices) {
+            if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                devs.push_back(d);
+            }
+        }
+    } else {
+        ggml_backend_load_all();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            ggml_backend_dev_props p = {};
+            ggml_backend_dev_get_props(d, &p);
+            const bool dup = p.device_id != nullptr && std::any_of(devs.begin(), devs.end(), [&](ggml_backend_dev_t e) {
+                ggml_backend_dev_props ep = {};
+                ggml_backend_dev_get_props(e, &ep);
+                return ep.device_id != nullptr && std::strcmp(p.device_id, ep.device_id) == 0;
+            });
+            if (!dup) { devs.push_back(d); }
+        }
+    }
+    if (devs.empty()) {
+        return false;
+    }
+    size_t min_total = SIZE_MAX;
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < devs.size()) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(devs[params.main_gpu], &free_b, &total_b);
+        if (total_b > 0) { min_total = total_b; }
+    } else {
+        for (ggml_backend_dev_t d : devs) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(d, &free_b, &total_b);
+            if (total_b > 0 && total_b < min_total) { min_total = total_b; }
+        }
+    }
+    return min_total != SIZE_MAX && min_total < (size_t(16) << 30);
+}
+
+// budget math for one user's draft window, shared by arg parsing and the fit. n_slot_ctx is the
+// target's per-slot context, gpu_budget_bytes the VRAM the draft KV may use (0 = skip the size
+// check and use the window cap only), draft_kv_bytes_per_token the full-history cost per row.
+// Returns the window to use, 0 = keep full history. The step-down (65536 -> 16384 -> 4096) keeps
+// the draft KV on the GPU instead of forcing the MoE expert arena host offload; sinks (128 rows,
+// upstream 1b818b00) are not modeled here.
+int common_draft_window_budget(const common_params & params, uint32_t n_slot_ctx, size_t gpu_budget_bytes, size_t draft_kv_bytes_per_token) {
+    const int np = std::max(1, params.n_parallel);
+    const int cap = common_default_draft_window_cap(np, common_is_small_card_gpu(params));
+    int w = std::min<int>(cap, (int) n_slot_ctx);
+    if (gpu_budget_bytes == 0 || draft_kv_bytes_per_token == 0) {
+        return w;
+    }
+    const size_t margin = common_kvgpu_auto_size_margin_bytes(0, np); // issue #53: 1024 MiB at -np>1, 896 MiB floor
+    if (w > 0 && (size_t) w * draft_kv_bytes_per_token + margin <= gpu_budget_bytes) {
+        return w;
+    }
+    for (int step : {65536, 16384}) {
+        if (step < w && (size_t) step * draft_kv_bytes_per_token + margin <= gpu_budget_bytes) {
+            return step;
+        }
+    }
+    return (size_t) COMMON_DRAFT_WINDOW_FLOOR * draft_kv_bytes_per_token + margin <= gpu_budget_bytes ? COMMON_DRAFT_WINDOW_FLOOR : 0;
+}
+
+// full-history draft KV cost of one row in bytes, from the draft GGUF metadata (0 = unknown, skip the size check)
+size_t common_draft_kv_bytes_per_token(const std::string & path_model, const common_params & params) {
+    if (path_model.empty()) {
+        return 0;
+    }
+
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path_model.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return 0;
+    }
+
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return 0;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+
+    auto u32 = [&](const std::string & key, uint32_t def) -> uint32_t {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), key.c_str());
+        if (id < 0 || (gguf_get_kv_type(gguf_ctx.get(), id) != GGUF_TYPE_UINT32 && gguf_get_kv_type(gguf_ctx.get(), id) != GGUF_TYPE_INT32)) {
+            return def;
+        }
+        return gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32
+             ? gguf_get_val_u32(gguf_ctx.get(), id) : (uint32_t) gguf_get_val_i32(gguf_ctx.get(), id);
+    };
+
+    const uint32_t n_head_kv = u32(arch + ".attention.head_count_kv", 0);
+    const uint32_t n_embd_k  = u32(arch + ".attention.key_length", u32(arch + ".embedding_length", 0) / std::max(1u, u32(arch + ".attention.head_count", 1)));
+    const uint32_t n_embd_v  = u32(arch + ".attention.value_length", n_embd_k);
+    if (!n_head_kv || !n_embd_k || !n_embd_v) {
+        return 0;
+    }
+
+    const ggml_type ck = params.speculative.draft.cache_type_k;
+    const ggml_type cv = params.speculative.draft.cache_type_v;
+    return ggml_row_size(ck, (int64_t) n_head_kv * n_embd_k)
+         + ggml_row_size(cv, (int64_t) n_head_kv * n_embd_v);
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool draft_uses_kv = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+            [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                       t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            });
+
+    // issue #46 (adapted from https://github.com/JakeATX/llamAmpere/commit/d9657e5b): on a small card the
+    // drafter KV defaults to q8_0 instead of silently inheriting f16. --no-draft-ladder or an explicit
+    // -ctkd/-ctvd wins. Draft-KV store constants reconcile with plan/kvq at merge.
+    const bool small_card = params.speculative.draft.window_ladder && draft_uses_kv &&
+                            common_is_small_card_gpu(params);
+    if (small_card && !params.speculative.draft.cache_type_set) {
+        if (params.speculative.draft.cache_type_k == GGML_TYPE_F16) {
+            params.speculative.draft.cache_type_k = GGML_TYPE_Q8_0;
+        }
+        if (params.speculative.draft.cache_type_v == GGML_TYPE_F16) {
+            params.speculative.draft.cache_type_v = GGML_TYPE_Q8_0;
+        }
+        COM_INF("%s", "draft KV f16 -> q8_0 (small card default; --no-draft-ladder or -ctkd/-ctvd f16 keeps f16)\n");
+    }
 
     if (params.fit_params) {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
         // the draft context is created from the same base params and follows the main context, fit both together
-        const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
@@ -1287,6 +1453,25 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.fit_params_min_ctx,
             has_draft || spec_mtp ? &extra : nullptr,
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    }
+
+    // issue #46 (adapted from https://github.com/JakeATX/llamAmpere/commit/1b818b00): cap/step down the
+    // uncapped draft (MTP) window so full draft KV cannot force MoE host offload; explicit
+    // --spec-draft-window or --no-draft-ladder wins. 128-row sinks are not modeled here (no runtime
+    // sink knob on this branch).
+    if (params.speculative.draft.window_ladder && draft_uses_kv && !params.speculative.draft.n_window_set &&
+            cparams.n_ctx > 0) {
+        const int np = std::max(1, params.n_parallel);
+        const uint32_t n_slot_ctx = cparams.n_ctx / (cparams.kv_unified ? 1 : np);
+        const size_t per_tok = common_draft_kv_bytes_per_token(has_draft ? params.speculative.draft.mparams.path : params.model.path, params);
+        // the ladder runs before any device budget is measured here; the cap decides, the size
+        // check engages once a budget is known (0 = cap-only path in the helper)
+        const int w = common_draft_window_budget(params, n_slot_ctx, 0, per_tok);
+        if (w > 0 && (uint32_t) w < n_slot_ctx && w != params.speculative.draft.n_window) {
+            COM_INF("draft window %d -> %d (budget ladder for -np %d, slot ctx %u; --no-draft-ladder or --spec-draft-window wins)\n",
+                    params.speculative.draft.n_window, w, np, n_slot_ctx);
+            params.speculative.draft.n_window = w;
+        }
     }
 
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
