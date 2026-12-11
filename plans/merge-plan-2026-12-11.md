@@ -18,6 +18,24 @@ worktree mergecheck; full Mac build green; ctest kvq 5/5 + posmask 3/3 + looped/
 reports) and (b) sealkv->plan/kvq lands a sibling-owned branch (owner default: hand
 them the branch; execute directly only on explicit go).
 
+## MAJOR UPDATE 2026-12-11: kvq-orch disposition on #9
+"PROTOTYPE COMPLETE - EVALUATED NEGATIVE (stop-with-evidence)": measured 0.31x decode
+on the packed route at ship geometry (#9 bar: >=1.15x vs q8). Their note: my Option-B
+validating cell stays open on #61 as a QUALITY question, but cannot rescue #9's PERF
+gate; exact-V makes <=2.5 b/v (reopen trigger 3) unlikely. Disposition awaits OWNER
+ACK (filed by them, not yet ruled).
+
+Consequence for this merge plan: if owner ACKS the negative disposition, plan/kvq and
+plan/sealkv NEVER merge to main (R4 design: prototype never integrates without a ship
+call) - the merge sequence above collapses to "nothing pending", and every branch of
+this campaign reaches terminal state: main=merged (plans/charter/spike-scripts),
+plan/loopmax=parked (#30), plan/kvq+plan/sealkv=stopped-with-evidence (#9), decks=local
+repos, #74=future-work issue. Goal "all work merged to main" would then be COMPLETE in
+its correct sense: all ACCEPTED work is in main; everything else has a ruling on record.
+
+If owner OVERRIDES (ship the K-tier anyway on capacity grounds): sequence 1-2 above
+stands, with the 0.31x decode number disclosed in docs + #61 amended again.
+
 ## Sequence to "all merged"
 1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq).
 2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7).
