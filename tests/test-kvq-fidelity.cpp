@@ -321,13 +321,15 @@ static int run_self_test() {
     const int n_vocab = 512;
     FILE * fa = fopen("/tmp/kvq-selftest-a.ndjson", "w");
     FILE * fb = fopen("/tmp/kvq-selftest-b.ndjson", "w");
-    if (!fa || !fb) {
+    FILE * fc = fopen("/tmp/kvq-selftest-c.ndjson", "w");
+    if (!fa || !fb || !fc) {
         return 2;
     }
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> ud(0.0f, 1.0f);
     write_header(fa, n_vocab, 64, 64);
     write_header(fb, n_vocab, 64, 64);
+    write_header(fc, n_vocab, 64, 64);
     for (int p = 0; p < 64; p++) {
         std::vector<float> pr(n_vocab);
         float s = 0.0f;
@@ -347,11 +349,34 @@ static int run_self_test() {
         r.margin = std::log((double) pr[idx[0]]) - std::log((double) pr[idx[1]]);
         write_record(fa, r);
         write_record(fb, r);
+        // every 8th position swaps the two best tokens' probabilities: argmax flips,
+        // so top-1 lands at 0.875 < 0.98 and KLD rises (the compare reads argmax from
+        // the probability values, not from the written order)
+        pos_record bad = r;
+        if (p % 8 == 0 && bad.top.size() >= 2) {
+            const float t = bad.top[0].second;
+            bad.top[0].second = bad.top[1].second;
+            bad.top[1].second = t;
+        }
+        write_record(fc, bad);
     }
     fclose(fa);
     fclose(fb);
+    fclose(fc);
     printf("self-test: identical dumps\n");
-    return run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
+    const int rc_same = run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
+    printf("self-test: perturbed dump must FAIL the C5b gate\n");
+    const int rc_bad = run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-c.ndjson", 0.005, 0.98, true);
+    if (rc_same != 0) {
+        printf("self-test FAIL: identical dumps did not pass\n");
+        return 1;
+    }
+    if (rc_bad != 1) {
+        printf("self-test FAIL: perturbed dump did not fail the gate (a gate that cannot fail is useless)\n");
+        return 1;
+    }
+    printf("self-test: PASS (identical passes, perturbed fails)\n");
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
