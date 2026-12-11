@@ -1,0 +1,20 @@
+# Merge-to-main plan (goal owner: "completion of all work merged to main")
+
+Main = looped-qwen35. Rehearsal facts verified 2026-12-11 (git merge-tree).
+
+| branch | state | merge gate | status |
+|---|---|---|---|
+| plan/loopmax | parked | OWNER RULING: do NOT merge (#30 7611845835, two-backend negative). Stays research branch. | N/A by design |
+| plan/sealkv (#27 shaping + #39 docs + #61 drivers + #68 phase 1/2 code) | active: #68 phase-2 child committing to it NOW | wait for phase-2 cells + GO/NO-GO; then single merge into plan/kvq (zero-conflict at 7457efc09; re-run merge-tree at tip). K-side shaping fold is IN per Option-B ruling (#61 7611846401). | queued |
+| plan/kvq | active sibling lane (CA-49 tip; gh26 W2 pending their ruling-validating cell) | Option-B validating cell (K-only 128K rerun, #9 ask 7612972080) must land >=0.98 -> then plan/kvq -> looped-qwen35 merge via CA-35 rehearsed 3-conflict resolution + full gates (ctest kvq+posmask+looped, identity replay, default-off proof) | gated on owner-asked cell |
+| deck repos (loopedqwen-deck/-x) | refresh child running | separate repos; 'merge' = their commits + no remote configured (local only unless owner asks push) | running |
+| #74 | phase 0 measuring | phase 1-4 are future leaves; nothing to merge yet | running |
+
+## Sequence to "all merged"
+1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq).
+2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7).
+3. If cell <0.98 -> escalate owner (no merge, no re-amend).
+4. loopmax stays parked; loopdeck worktree + fix37/stagedflip/attrib/fix29 belong to closed/sibling trees - sweep with owner OK.
+5. Deck repos commit once verified; push only on owner ask.
+
+Nothing merges while a child is writing its branch (pitfall-9/13 class). Latest local main tip ff79d3423 pushed to origin.
