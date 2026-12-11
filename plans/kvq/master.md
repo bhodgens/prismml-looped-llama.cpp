@@ -662,7 +662,24 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   mine: build 0 err, 236/236, kvq 5/5, race 6/6, ASCII clean. gh #65/#66 commented FIXED.
   FAIR 128K (plain K2V1): sim rc=0; TWO compares launched - vs shared f16ref (cross-machine,
   ulp-noise caveat) + selfcmp pass1-vs-pass2 (same-harness, mirrors 32K recipe). Shaped fair cell
-  racing on socrates (~20% at last check). Deck slide 6 updated to post-fix numbers.
+  shaped fair cell racing on socrates (~20% at last check). Deck slide 6 updated to post-fix numbers.
+- CA-46 (FAIR 128K row lands 2026-12-11, borg fair128/{fair-cmp,selfcmp}.txt identical 4dp - same
+  machine deterministic streams, cross-harness equality per CA-33): plain K2V1 fair 128K = KLD
+  0.008762 (bar 0.005, 1.75x BREACH), top-1 0.9686 (bar 0.98, BREACH), 4110 flips, max margin
+  11.6001 (floor-class anatomy holds). vs K2-only 128K (CA-42): 0.005667/0.9786. FULL BAND TABLE
+  (f16 reference, 131072 pos | KLD | top-1 | flips): q8 floor 0.000764/0.9969/403; K2-only sim
+  0.005667/0.9786/2807; K2V1 fair 0.008762/0.9686/4110. 32K refs: floor 0.000760/0.9969; K2 sim
+  0.004235/0.9840; fair-base 0.006156/0.9779; shaped 0.005120/0.9803. RULING A condition met at
+  NEITHER depth on any protocol; last hope = shaped-128K cell (socrates, pass-1 ~37% at check,
+  ETA ~+8-10h) - if shaped clears 0.98 top-1 option (a) survives at 128K; if not, STOP-with-
+  evidence is the only bar-honest branch. AMD CAMPAIGN (deleg_ee89420e, b12424): packed determinism
+  x4 one md5 ff2f6983...; parity trio PROVES dense-fallback == stock q8 BIT-EXACT (42e7f92c...);
+  W1 QUIET numbers clean: tg128 15.21+-0.05 (supersedes 13.81), pp2048 346.76; Strix hip:1 --kvq
+  smoke RC=0 post-LDS-fix (no #41 abort; kvq layers stayed CPU at -ngl 5 - path clean, not exec).
+  NEW gh #71: packed route degenerate ('3333...') on adversarial fixture, coherent controls;
+  disambiguation lane running on two natural-English 9K prompts (verdict: OOD artifact vs packed
+  numerics defect - the packed path's first-ever real execution may hide CA-39-class bugs).
+  llama-server --kvq smoke BLOCKED at approval gate (parent relaunch pending; mandatory pre-merge).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
