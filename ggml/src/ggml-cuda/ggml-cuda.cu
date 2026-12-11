@@ -28,6 +28,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/kvq-attn.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -2689,6 +2690,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             ggml_cuda_flash_attn_ext(ctx, dst);
+            break;
+        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a)
+            ggml_cuda_op_kvq_attn(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
@@ -8382,6 +8386,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_KVQ_ATTN: // plans/kvq (leaf 02a): sm_80+ gate + shape gates; (leaf 02b): sm_70 SIMT;
+            // (leaf 06): the mma arm (kvq_attn_supported_cc) declines every AMD cc; the SIMT arm
+            // (kvq_attn_simt_ready_cc) is PROVEN for RDNA3/4 (F9 green on borg, GGML_HIP_KVQ_SIMT_PROVEN)
+            return ggml_cuda_kvq_attn_supported(dev_ctx->device, op) ||
+                   ggml_cuda_kvq_attn_supported_sm70(dev_ctx->device, op);
+        case GGML_OP_KVQ_FIT:
+            // plans/kvq (leaf 04): fit kernels land in 02a; CUDA must not claim
+            // the op until then (a silent CPU offload of the fitter graphs is
+            // exactly the posmask C3b failure class).
+            return false;
 
         default:
             return false;
@@ -8459,6 +8473,18 @@ static bool ggml_backend_cuda_device_supports_flash_attn_posmask(ggml_backend_de
 #endif // GGML_USE_HIP
 }
 
+// kvq capability (plans/kvq C6, leaf 02a): per-cc, so a device is only claimed by the
+// kernels that actually run on it. Leaf 02b adds the Volta SIMT path (kvq-coarse-sm70.cu):
+// the sm_70 arm is true only while its kernels execute (mirrors kvq_attn_supported_cc gating
+// on the 02a kernels) - a true marker with an aborting kernel is the posmask C3b silent-offload
+// class; the node-level probe in 03's build path is the C3b guard, this marker is necessary
+// but not sufficient.
+static bool ggml_backend_cuda_device_supports_kvq_attn(ggml_backend_dev_t dev) {
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return kvq_attn_supported_cc(ggml_cuda_info().devices[ctx->device].cc) ||
+           ggml_cuda_kvq_attn_sm70_ready(ctx->device);
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -8476,6 +8502,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
     /* .supports_flash_attn_posmask = */ ggml_backend_cuda_device_supports_flash_attn_posmask,
+    /* .supports_kvq_attn       = */ ggml_backend_cuda_device_supports_kvq_attn, // per-cc gate (02a sm_80+, 02b sm_70)
 };
 
 // backend reg

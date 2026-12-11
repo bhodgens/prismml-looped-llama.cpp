@@ -190,11 +190,21 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const; // kvq (CA-29): the V half of the same buffer
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
+
+    // kvq (plans/kvq G1, leaf 04): minimal ring-mode surface the host-tier store
+    // consumes. Ring mode is an assert-on layout flag: the K/V cells of a
+    // sequence occupy one contiguous run [pos % n_cell] of the cache tensors
+    // (rows 0 .. kv_size-1 used cyclically), so the store can read them as a
+    // ring without cell indirection. Default path never calls these.
+    void set_ring(bool enable);
+    void move_bufs(ggml_backend_buffer_type_t buft);
+    void ring_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
@@ -339,6 +349,9 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    // kvq (plans/kvq G1, leaf 04): ring-mode layout flag (see set_ring)
+    bool ring_mode = false;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;

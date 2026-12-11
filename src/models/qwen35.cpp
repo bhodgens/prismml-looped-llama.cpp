@@ -875,6 +875,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
         cb(Kcur, "k_cache_in", il);
+        // kvq (CA-7 surprise 2): this kv-only store bypasses build_attn, so the
+        // MTP/spec-verify path must never engage kvq
+        GGML_ASSERT(!cparams.kvq.enabled && "kvq refuses the MTP kv-only store path");
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
         return;
@@ -1410,6 +1413,9 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
         cb(Kcur, "k_cache_in", il);
+        // kvq (CA-7 surprise 2): the chain decode path bypasses build_attn and
+        // must stay dense; refuse before any kvq wiring could run
+        GGML_ASSERT(!cparams.kvq.enabled && "kvq refuses the MTP chain decode path");
         ggml_build_forward_expand(gf, kvc->cpy_k(ctx0, Kcur, k_idxs, il));
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 

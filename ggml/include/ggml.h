@@ -613,8 +613,87 @@ extern "C" {
 
         GGML_OP_GATED_DELTA_NET_REPLAY, // ARC-LAB: appended last so the existing op numbers do not move
 
+        GGML_OP_KVQ_ATTN, // plans/kvq: appended last so the existing op numbers do not move
+        GGML_OP_KVQ_FIT,  // plans/kvq (leaf 04, CA-6): device fit steps of the codec, appended last
+
         GGML_OP_COUNT,
     };
+
+// flip marker for header-only consumers (tests/kvq-stubs/kvq-stubs.h detects
+// leaf 01 via this macro; enum values are not visible to the preprocessor).
+#define GGML_KVQ_API 1
+
+    // kvq: fused code-domain attention over the two-tier KV cache (plans/kvq C1).
+    // The op reads packed K/V code rows + per-(chunk, kv head) codec tables and
+    // computes attention (or prefetch scores) against them, with a q8_0 tail
+    // and a q8_0 resident-row override.
+    enum ggml_kvq_mode {
+        GGML_KVQ_ATTN       = 1,   // res [D, n_head, L, S] f32
+        GGML_KVQ_SCORE      = 2,   // res [n_coarse_max, G, L, S] f32 (prefetch scoring)
+        GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
+        GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
+        GGML_KVQ_NO_VGAIN   = 0x100 // flag: vc carries no per-row f16 gain word
+    };
+#define GGML_KVQ_MAX_STREAM 8
+
+    // src slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask.
+    // op_params (C1b): [0]=scale(f32) [1]=n_coarse [2]=mode [3]=n_coarse_max
+    //   [4]=n_chunk_rows [5..12]=per-stream n_coarse (streams ctor, leaf 03+;
+    //   0 = read slot 1) [13..15]=reserved 0.
+    GGML_API struct ggml_tensor * ggml_kvq_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor * q,     // [D, n_head, L, S]       f32
+            struct ggml_tensor * kc,    // [nwk, C, G, n_pages]    i32 (packed K codes)
+            struct ggml_tensor * vc,    // [nwv(+1), C, G, n_pages] i32 (packed V codes)
+            struct ggml_tensor * tab,   // [D*D + 3*D*4, 2*G, n_pages] i8 (codec tables)
+            struct ggml_tensor * pt,    // [n_chunk_max, S]        i32 (page table)
+            struct ggml_tensor * k,     // [D, n_tail, G, S]       q8_0 tail K
+            struct ggml_tensor * v,     // [D, n_tail, G, S]       q8_0 tail V
+            struct ggml_tensor * rkv,   // [D, cap, G, 2*S]        q8_0 resident K/V
+            struct ggml_tensor * ridx,  // [cap, G, S]             i32
+            struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
+            float scale, int n_coarse, int n_chunk_rows, int mode);
+
+    // gh #40 (plans/kvq C1): the fused score/top-k ctor - same operand set as
+    // ggml_kvq_attn, mode fixed to GGML_KVQ_SCORE_TOPK, res [n_top, G*L*S, 2] f32
+    // (plane 0 = int32 row ids reinterpreted, plane 1 = their scores). n_top/n_sink
+    // ride the C1b reserved slots [13]/[14].
+    GGML_API struct ggml_tensor * ggml_kvq_score_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor * q,
+            struct ggml_tensor * kc,
+            struct ggml_tensor * vc,
+            struct ggml_tensor * tab,
+            struct ggml_tensor * pt,
+            struct ggml_tensor * k,
+            struct ggml_tensor * v,
+            struct ggml_tensor * rkv,
+            struct ggml_tensor * ridx,
+            struct ggml_tensor * mask,
+            float scale, int n_coarse, int n_chunk_rows, int n_top, int n_sink);
+
+    // kvq fit (plans/kvq leaf 04, CA-6): device steps of the codec fit, one graph
+    // per (chunk, layer-group) built by the fitter between ubatches. Minimal
+    // surface this leaf lands; the CUDA kernels are leaf 02a territory, the CPU
+    // forward computes the math per mode (fit runs on the main backend).
+    //
+    // x:   [D, n, B] f32, rows of each task contiguous (nb1 == D*sizeof(float))
+    // par: [D, k, B] f32, mode-dependent (ROT: k = D forward transform; GAIN and
+    //      CODE: k = 4, rows of step/bits/bit-offset/den)
+    // res: [D, n, B] (MEAN, ROT, GAIN) or [D, D, B] (COV); CODE and the packing
+    //      modes are leaf 02a: not constructible yet (GGML_ABORT at build).
+    enum ggml_kvq_fit_mode {
+        GGML_KVQ_FIT_MEAN = 0,
+        GGML_KVQ_FIT_COV  = 1,
+        GGML_KVQ_FIT_ROT  = 2,
+        GGML_KVQ_FIT_GAIN = 3,
+    };
+
+    GGML_API struct ggml_tensor * ggml_kvq_fit(
+            struct ggml_context * ctx,
+            int                   mode,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * par); // ROT, GAIN
 
     enum ggml_unary_op {
         GGML_UNARY_OP_ABS,

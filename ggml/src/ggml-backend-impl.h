@@ -221,6 +221,11 @@ extern "C" {
         // NULL/absent = false. Only CUDA/HIP set it true, and only after the
         // kernels derive visibility (02a/02b); CPU/Metal must stay false.
         bool (*supports_flash_attn_posmask)(ggml_backend_dev_t dev);
+
+        // (optional) kvq capability (plans/kvq C6). NULL/absent = false.
+        // CPU sets it true for the reference forward; CUDA/HIP flip after
+        // their kernels land (02a/02b/06).
+        bool (*supports_kvq_attn)(ggml_backend_dev_t dev);
     };
 
     struct ggml_backend_device {

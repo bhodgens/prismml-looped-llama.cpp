@@ -1808,6 +1808,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
+    // kvq (plans/kvq C4): flags land in cparams; eligibility runs at graph build
+    cparams.kvq_enabled      = params.kvq.enabled ? 1 : 0;
+    cparams.kvq_tier         = params.kvq.tier;
+    cparams.kvq_bits_k       = params.kvq.bits_k;
+    cparams.kvq_bits_v       = params.kvq.bits_v;
+    cparams.kvq_chunk_rows   = params.kvq.chunk_rows;
+    cparams.kvq_resident_cap = params.kvq.resident_cap;
+    cparams.kvq_n_sink       = params.kvq.n_sink;
+    cparams.kvq_lead         = params.kvq.lead;
+    cparams.kvq_prefetch_n   = params.kvq.prefetch_n;
+    cparams.kvq_max_batch    = params.kvq.max_batch;
+
     // note: params (and therefore params.kv_mean_center_path) is kept alive by the caller for
     // at least as long as it takes to call llama_init_from_model() with the returned cparams
     cparams.path_kv_mean_center = params.kv_mean_center_path.empty() ? nullptr : params.kv_mean_center_path.c_str();

@@ -5,6 +5,8 @@
 !llama-context/
 !posmask-stubs/
 !posmask-stubs/*.*
+!kvq-stubs/
+!kvq-stubs/*.*
 *.o
 ggml-common.h
 **/*.swp

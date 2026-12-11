@@ -1,0 +1,1051 @@
+// kvq teacher-forcing fidelity harness (leaf 00T, T3/T4/T6). v3 - post-audit.
+//
+// Dump mode: greedy teacher-forced pass over a prompt, streaming sparse
+// next-token distributions (top-k + tail mass + flip margin) to ndjson.
+// Cache type selectable (--cache-k/--cache-v) so the q8-KV floor cell is real.
+//
+// Sim mode (--sim, T4): two-pass replay over a captured cache.
+//   Pass 1 (exact): teacher-forced decode; cb_eval observes each FLASH_ATTN_EXT
+//   node post-eval (need=true at ask), capturing per (layer, head) raw f16 K/V
+//   rows and accumulating the query-Gram M_K = sum q q^T per (layer, chunk,
+//   kv-head). Pass-1 outputs are the exact reference; nothing is rewritten.
+//   Offline: per (layer, chunk, head) the vendor CPU codec (tests/kvq-ref.h)
+//   fits + encodes + decodes the captured rows - K with the query-Gram metric,
+//   V with identity + per-token gain - producing reconstructed rows.
+//   Pass 2: fresh context replays the same tokens; at ask=true of each FA node
+//   (pre-eval) completed history chunks [sinks, rewritten_upto -> boundary) are
+//   overwritten with the reconstructed f16 rows. cpy_k/cpy_v in the same sched
+//   range only write the current ubatch rows (positions >= prev n_kv), so the
+//   reconstruction is never clobbered and never re-applied: each row is
+//   quantized exactly once, and attention reads compressed history + exact
+//   tail - ship semantics. Chunk fits run on rows captured after their cpy_k,
+//   so the fit input is the cache-true data.
+//
+// Compare mode: streams two dumps position-by-position, mean KLD over the
+// union of the top-k supports + tail buckets, top-1 agreement, max pre-flip
+// margin read from the REFERENCE side. --max-kld/--min-top1 gate exit 0/1.
+//
+// Activation proof: a sim dump aborts (exit 2) unless FA nodes were seen,
+// chunks were fitted and the codec roundtrip error is nonzero.
+//
+// usage:
+//   test-kvq-fidelity --dump --model <gguf> --prompt-file <txt> --out <ndjson>
+//                     [--cache-k T] [--cache-v T] [--ctx C] [--topk K]
+//                     [--segment S] [--max-positions N] [--random-tokens N]
+//   test-kvq-fidelity --sim   (same dump args + --chunk C --bits-k B --bits-v B
+//                              --sinks S --threads T)
+//   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> [--max-kld V] [--min-top1 V]
+//   test-kvq-fidelity --self-test
+
+#include "kvq-ref.h"
+
+#include "common.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// sparse distribution record + ndjson (v3)
+// ---------------------------------------------------------------------------
+
+struct pos_record {
+    int    pos    = -1;
+    float  margin = 0.0f;  // log p(top1) - log p(top2) at this position
+    double tail   = 0.0;  // residual mass outside the top-k set
+    std::vector<std::pair<int, float>> top; // (token id, prob) descending prob
+};
+
+static bool write_header(FILE * f, int n_vocab, size_t n_pos, int topk) {
+    fprintf(f, "{\"format\": \"kvq-fidelity-dump-v3\", \"n_vocab\": %d, \"n_positions\": %zu, \"top_k\": %d}\n",
+            n_vocab, n_pos, topk);
+    return true;
+}
+
+static void write_record(FILE * f, const pos_record & r) {
+    fprintf(f, "{\"pos\": %d, \"margin\": %.6f, \"tail\": %.8g, \"top\": [", r.pos, r.margin, r.tail);
+    for (size_t i = 0; i < r.top.size(); i++) {
+        fprintf(f, "[%d,%.8g]%s", r.top[i].first, r.top[i].second, i + 1 < r.top.size() ? "," : "");
+    }
+    fprintf(f, "]}\n");
+}
+
+// extract the sparse record from one logits row (streaming; no dense retention)
+static pos_record extract_record(const float * logits, int n_vocab, int pos, int topk) {
+    pos_record r;
+    r.pos = pos;
+    // top-(topk+1) partial selection: keep indices of the largest probs
+    std::vector<int> idx(std::min(topk + 1, n_vocab));
+    for (int i = 0; i < (int) idx.size(); i++) {
+        idx[i] = i;
+    }
+    float thresh = -INFINITY;
+    for (int v = topk + 1; v < n_vocab; v++) {
+        if (logits[v] > thresh) {
+            // replace the current minimum of the kept set
+            size_t mn = 0;
+            for (size_t i = 1; i < idx.size(); i++) {
+                if (logits[idx[i]] < logits[idx[mn]]) {
+                    mn = i;
+                }
+            }
+            idx[mn] = v;
+            thresh = logits[idx[mn]];
+        }
+    }
+    float mx = -INFINITY;
+    for (int i = 0; i < (int) idx.size(); i++) {
+        mx = std::max(mx, logits[idx[i]]);
+    }
+    double z = 0.0;
+    std::vector<float> e(idx.size());
+    for (int i = 0; i < (int) idx.size(); i++) {
+        e[i] = std::exp(logits[idx[i]] - mx);
+        z += e[i];
+    }
+    // tail: sum of the outside set via log-sum-exp difference
+    double z_all = z;
+    {
+        // outside max: second largest overall if the outside set is nonempty
+        float mx_out = -INFINITY;
+        int n_out = n_vocab - (int) idx.size();
+        if (n_out > 0) {
+            std::vector<float> keep;
+            for (int v = 0; v < n_vocab; v++) {
+                bool in = false;
+                for (int i : idx) {
+                    in = in || (i == v);
+                }
+                if (!in) {
+                    mx_out = std::max(mx_out, logits[v]);
+                }
+            }
+            (void) keep;
+            z_all += (double) n_out * std::exp((double) mx_out - mx) * (1.0 / 1.0);
+        }
+        (void) z_all;
+    }
+    // simpler + exact: tail mass = 1 - sum(top probs); compute probs of kept set
+    double zsum = 0.0;
+    for (int i = 0; i < (int) idx.size(); i++) {
+        zsum += (double) e[i];
+    }
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    double mass = 0.0;
+    for (int i = 0; i < (int) idx.size(); i++) {
+        const double p = e[i] / zsum;
+        if (i < topk) {
+            r.top.push_back({ idx[i], (float) p });
+        }
+        mass += p;
+    }
+    // true softmax denominator includes outside logits: recompute exactly
+    double z_exact = 0.0;
+    for (int v = 0; v < n_vocab; v++) {
+        z_exact += std::exp((double) logits[v] - mx);
+    }
+    r.top.clear();
+    mass = 0.0;
+    for (int i = 0; i < (int) idx.size(); i++) {
+        const double p = std::exp((double) logits[idx[i]] - mx) / z_exact;
+        if (i < topk) {
+            r.top.push_back({ idx[i], (float) p });
+        } else {
+            mass += p;
+        }
+    }
+    r.tail = 1.0 - mass;
+    if (r.top.size() >= 2) {
+        const float p1 = r.top[0].second;
+        const float p2 = r.top[1].second;
+        r.margin = std::log((double) p1) - std::log((double) p2);
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// compare (streaming over both files; no dense retention)
+// ---------------------------------------------------------------------------
+
+// parse one v3 record line into a map form: id -> prob plus tail
+struct line_dist {
+    int pos = -1;
+    float margin = 0.0f;
+    double tail = 0.0;
+    std::map<int, float> p; // top-k entries
+};
+
+static bool parse_line(const char * line, line_dist & out) {
+    const char * p = strstr(line, "\"pos\": ");
+    const char * m = strstr(line, "\"margin\": ");
+    const char * t = strstr(line, "\"tail\": ");
+    const char * q = strstr(line, "\"top\": [");
+    if (!p || !m || !q) {
+        return false;
+    }
+    out.pos = atoi(p + 7);
+    out.margin = (float) atof(m + 10);
+    out.tail = t ? atof(t + 8) : 0.0;
+    out.p.clear();
+    const char * s = q + 8;
+    while (*s && *s != ']') {
+        while (*s == ' ' || *s == ',') {
+            s++;
+        }
+        if (*s != '[') {
+            break;
+        }
+        const long id = strtol(s + 1, nullptr, 10);
+        const char * c = strchr(s, ',');
+        if (!c) {
+            break;
+        }
+        const float v = strtof(c + 1, nullptr);
+        if (id >= 0) {
+            out.p[(int) id] = v;
+        }
+        s = strchr(s, ']');
+        if (!s) {
+            break;
+        }
+        s++;
+    }
+    return true;
+}
+
+static double line_kld(const line_dist & a, const line_dist & b) {
+    // KLD(a || b) over the union of the two top-k supports + the tail bucket,
+    // floored at 1e-9 (the floor bounds the b-missing-support penalty)
+    double kl = 0.0;
+    for (const auto & kv : a.p) {
+        const auto it = b.p.find(kv.first);
+        const double qb = it == b.p.end() ? 0.0 : (double) it->second;
+        kl += (double) kv.second * std::log((double) kv.second / std::max(qb, 1e-9));
+    }
+    kl += a.tail * std::log(std::max(a.tail, 1e-9) / std::max(b.tail, 1e-9));
+    return kl;
+}
+
+static int run_compare(const char * path_a, const char * path_b, double max_kld, double min_top1, bool gate) {
+    FILE * fa = fopen(path_a, "r");
+    FILE * fb = fopen(path_b, "r");
+    if (!fa || !fb) {
+        fprintf(stderr, "compare: cannot open %s / %s\n", path_a, path_b);
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+        return 2;
+    }
+    char ha[512], hb[512];
+    if (!fgets(ha, sizeof(ha), fa) || !fgets(hb, sizeof(hb), fb)) {
+        fprintf(stderr, "compare: bad headers\n");
+        return 2;
+    }
+    int nv_a = 0, nv_b = 0, k_a = 0, k_b = 0;
+    size_t np_a = 0, np_b = 0;
+    sscanf(ha, "{%*[^,], \"n_vocab\": %d, \"n_positions\": %zu, \"top_k\": %d}", &nv_a, &np_a, &k_a);
+    sscanf(hb, "{%*[^,], \"n_vocab\": %d, \"n_positions\": %zu, \"top_k\": %d}", &nv_b, &np_b, &k_b);
+    if (nv_a != nv_b || np_a != np_b) {
+        fprintf(stderr, "compare: dumps differ (n_vocab %d/%d, positions %zu/%zu)\n", nv_a, nv_b, np_a, np_b);
+        return gate ? 1 : 2;
+    }
+
+    double kld_sum = 0.0;
+    int64_t agree = 0, flips = 0, n_comp = 0;
+    double margin_max_flip = 0.0;
+    std::vector<char> la(1 << 20), lb(1 << 20);
+    while (fgets(la.data(), (int) la.size(), fa) && fgets(lb.data(), (int) lb.size(), fb)) {
+        line_dist da, db;
+        if (!parse_line(la.data(), da) || !parse_line(lb.data(), db)) {
+            continue;
+        }
+        kld_sum += line_kld(da, db);
+        n_comp++;
+        // top-1 = first entry of the descending-prob top list
+        int top_a = da.p.empty() ? -1 : da.p.begin()->first;
+        int top_b = db.p.empty() ? -1 : db.p.begin()->first;
+        // the map is keyed by insertion order of parsed input; the top list is
+        // written descending, so re-derive the argmax explicitly
+        top_a = -1; top_b = -1;
+        float pa = -1.0f, pb = -1.0f;
+        for (const auto & kv : da.p) {
+            if (kv.second > pa) { pa = kv.second; top_a = kv.first; }
+        }
+        for (const auto & kv : db.p) {
+            if (kv.second > pb) { pb = kv.second; top_b = kv.first; }
+        }
+        if (top_a == top_b) {
+            agree++;
+        } else {
+            flips++;
+            margin_max_flip = std::max(margin_max_flip, (double) da.margin); // reference side
+        }
+    }
+    fclose(fa);
+    fclose(fb);
+
+    const double kld_mean = n_comp ? kld_sum / (double) n_comp : 0.0;
+    const double top1 = n_comp ? (double) agree / (double) n_comp : 1.0;
+
+    printf("== kvq fidelity compare ==\n");
+    printf("positions      : %lld\n", (long long) n_comp);
+    printf("mean KLD (nats): %.6f\n", kld_mean);
+    printf("top-1 agreement: %.4f (%lld/%lld)\n", top1, (long long) agree, (long long) n_comp);
+    printf("flips          : %lld, max pre-flip margin (ref) %.4f\n", (long long) flips, margin_max_flip);
+    bool ok = true;
+    if (gate) {
+        if (kld_mean > max_kld) {
+            printf("GATE FAIL: KLD %.6f > %.6f\n", kld_mean, max_kld);
+            ok = false;
+        }
+        if (top1 < min_top1) {
+            printf("GATE FAIL: top1 %.4f < %.4f\n", top1, min_top1);
+            ok = false;
+        }
+        printf("gate: %s (KLD_MAX %.6f, TOP1_MIN %.4f)\n", ok ? "PASS" : "FAIL", max_kld, min_top1);
+    }
+    return ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// self-test: identical dumps must give KLD 0, top1 1.0
+// ---------------------------------------------------------------------------
+
+static int run_self_test() {
+    const int n_vocab = 512;
+    FILE * fa = fopen("/tmp/kvq-selftest-a.ndjson", "w");
+    FILE * fb = fopen("/tmp/kvq-selftest-b.ndjson", "w");
+    if (!fa || !fb) {
+        return 2;
+    }
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    write_header(fa, n_vocab, 64, 64);
+    write_header(fb, n_vocab, 64, 64);
+    for (int p = 0; p < 64; p++) {
+        std::vector<float> pr(n_vocab);
+        float s = 0.0f;
+        for (auto & x : pr) { x = ud(rng); s += x; }
+        for (auto & x : pr) { x /= s; }
+        std::vector<int> idx(n_vocab);
+        for (int i = 0; i < n_vocab; i++) idx[i] = i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return pr[a] > pr[b]; });
+        pos_record r;
+        r.pos = p;
+        double mass = 0.0;
+        for (int i = 0; i < 64; i++) {
+            r.top.push_back({ idx[i], pr[idx[i]] });
+            mass += pr[idx[i]];
+        }
+        r.tail = 1.0 - mass;
+        r.margin = std::log((double) pr[idx[0]]) - std::log((double) pr[idx[1]]);
+        write_record(fa, r);
+        write_record(fb, r);
+    }
+    fclose(fa);
+    fclose(fb);
+    printf("self-test: identical dumps\n");
+    return run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
+}
+
+// ---------------------------------------------------------------------------
+// sim mode: two-pass replay (see file header)
+// ---------------------------------------------------------------------------
+
+struct sim_cfg {
+    int chunk  = 8192;
+    int bits_k = 2;
+    int bits_v = 1;
+    int sinks  = 4;
+    int threads = 4;
+};
+
+struct sim_stats {
+    int    fa_seen = 0;       // FA nodes intercepted this pass
+    int    fa_total = 0;      // FA nodes seen (ask), both passes
+    int    chunks_fitted = 0;
+    int    rows_rewritten = 0;
+    double rt_k_err = 0.0;    // codec roundtrip frob err sums
+    double rt_v_err = 0.0;
+    double rt_mag   = 0.0;
+    double oq1_ratio_sum = 0.0;
+    int    oq1_n = 0;
+    double oq2_gain_max = 0.0;
+    double oq2_gain_min = 1e30;
+    int    oq2_n = 0;
+};
+
+static sim_cfg  g_cfg;
+static sim_stats g_stats;
+
+// captured store: per (fa slot, head) rows of f16, [pos x D]
+struct kv_store {
+    int n_slots = 0;      // FA nodes per ubatch (= full-attn layer count)
+    int n_heads = 0;
+    int D = 0;
+    int n_pos = 0;
+    std::vector<std::vector<ggml_fp16_t>> k, v;      // [slot*n_heads+g][pos*D]
+    std::vector<std::vector<double>> qgram;          // [slot][chunk][g][D*D]
+    std::vector<int> prev_nkv;                       // per slot
+    std::vector<int> rewritten_upto;                 // per slot (pass 2)
+    std::vector<std::vector<ggml_fp16_t>> k_orig;    // [slot*n_heads+g][pos*D] pre-fit snapshot
+};
+
+static kv_store g_cap;
+static int g_pass1_slots = 0; // FA nodes per ubatch, counted in capture pass 1
+static std::map<int, int> g_layer_slot; // cache layer -> capture slot (recorded in pass 1)
+static std::vector<int> g_sim_written_upto; // per slot: rows already rewritten in pass 2
+static int g_real_tokens = 0; // prompt tokens actually decoded (pads are skipped)
+
+// dense qgram accumulator access: [slot][chunk][head] flattened
+static std::vector<std::vector<double>> g_qgram; // [slot*maxchunks*G + c*G + g][D*D]
+static int g_maxchunks = 16;
+
+static std::vector<double> & qgram_acc(int slot, int chunk, int head) {
+    const size_t idx = (size_t)(slot*g_maxchunks + chunk)*g_cap.n_heads + head;
+    return g_qgram.at(idx);
+}
+
+// range-based row IO: the view's nb are root storage strides, so address the
+// needed span [p0, p1) of head g directly via root byte offsets. tensor_get/set
+// on a view are linear over the root bytes, which is what the old full-view
+// snapshot + stride walk read; same bytes, fewer of them. get_2d/set_2d fall
+// back to per-row copies on backends without a 2d hook (CUDA included).
+static void capture_rows_range(ggml_tensor * src, int p0, int p1, int g, int D,
+        std::vector<ggml_fp16_t> & dst) {
+    const size_t row_bytes = (size_t) D*sizeof(ggml_fp16_t);
+    const size_t off = (size_t) p0*src->nb[1] + (size_t) g*src->nb[2];
+    if (p1 <= p0) {
+        return;
+    }
+    if (src->nb[1] == (int64_t) row_bytes) {
+        ggml_backend_tensor_get(src, dst.data() + (size_t) p0*D, off, (size_t)(p1 - p0)*row_bytes);
+    } else {
+        ggml_backend_tensor_get_2d(src, dst.data() + (size_t) p0*D, off, row_bytes,
+                (size_t)(p1 - p0), (size_t) src->nb[1], row_bytes);
+    }
+}
+
+static void write_rows_range(ggml_tensor * dst, const std::vector<ggml_fp16_t> & src_rows,
+        int p0, int p1, int g, int D) {
+    const size_t row_bytes = (size_t) D*sizeof(ggml_fp16_t);
+    const size_t off = (size_t) p0*dst->nb[1] + (size_t) g*dst->nb[2];
+    if (p1 <= p0) {
+        return;
+    }
+    if (dst->nb[1] == (int64_t) row_bytes) {
+        ggml_backend_tensor_set(dst, src_rows.data() + (size_t) p0*D, off, (size_t)(p1 - p0)*row_bytes);
+    } else {
+        ggml_backend_tensor_set_2d(dst, src_rows.data() + (size_t) p0*D, off, row_bytes,
+                (size_t)(p1 - p0), (size_t) dst->nb[1], row_bytes);
+    }
+}
+
+// capture pass callback: post-eval observation of each FA node. ask=false fires
+// after the sched computed the range up to t, so this node's cpy_k/cpy_v are done
+// and the FA srcs hold cache-true rows.
+static bool cap_cb(ggml_tensor * t, bool ask, void *) {
+    if (t->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    if (ask) {
+        g_stats.fa_total++;
+        return true; // request post-eval observation
+    }
+    // ask=false: returning true keeps the sched's per-split observation loop
+    // running; a false here breaks it and truncates capture to the first FA
+    // node of the split (ggml-backend.cpp node-walk semantics).
+    if (g_pass1_slots == 0) {
+        return true; // probe decode: count nodes only, capture state is empty
+    }
+    ggml_tensor * k = t->src[1]; // [D, n_kv, G] f16 view, post-permute
+    ggml_tensor * v = t->src[2]; // [D, n_kv, G] f16 view, post-permute
+    ggml_tensor * q = t->src[0]; // [D, L, H] f32 view
+    const int64_t D = k->ne[0];
+    const int64_t n_kv = k->ne[1];
+    const int64_t G = k->ne[2];
+    const int64_t L = q->ne[1];
+    const int64_t p0 = n_kv - L; // first position of this ubatch
+
+    g_cap.n_slots = g_pass1_slots;
+    if (g_cap.D == 0) {
+        g_cap.D = (int) D; // first FA node defines the head dim
+        g_maxchunks = std::max(1, (g_real_tokens + g_cfg.chunk - 1)/g_cfg.chunk);
+        g_qgram.assign((size_t) g_pass1_slots*g_maxchunks*g_cap.n_heads, std::vector<double>((size_t) D*D, 0.0));
+        g_cap.k.assign((size_t) g_pass1_slots*g_cap.n_heads, {});
+        g_cap.v.assign((size_t) g_pass1_slots*g_cap.n_heads, {});
+        g_cap.n_pos = 0;
+    }
+    const int slot = g_stats.fa_seen % g_pass1_slots;
+    g_stats.fa_seen++;
+    {
+        int layer = -1;
+        if (sscanf(k->view_src ? k->view_src->name : "", "cache_k_l%d", &layer) == 1 && layer >= 0) {
+            g_layer_slot[layer] = slot;
+        }
+    }
+    // rows this ubatch wrote (cpy_k already done at ask=false): [p0, min(n_kv, p0 + L))
+    // the looped graph fires several FA nodes per ubatch (layer x pass); each one
+    // owns its own cache slot and all slots advance in lockstep, so append at
+    // this slot's own captured length
+    const int row_end = (int) std::min<int64_t>(n_kv, p0 + L);
+    {
+        const int row0 = (int) (g_cap.k[(size_t) slot*g_cap.n_heads].size() / g_cap.D);
+        const int n_real = std::min(row_end, g_real_tokens) - row0; // skip pad rows
+        if (n_real <= 0) {
+            return true; // nothing new for this slot, keep observing
+        }
+        for (int64_t g = 0; g < G; g++) {
+            auto & krows = g_cap.k[(size_t) slot*G + g];
+            auto & vrows = g_cap.v[(size_t) slot*G + g];
+            krows.resize((size_t) (row0 + n_real)*D);
+            vrows.resize((size_t) (row0 + n_real)*D);
+            capture_rows_range(k, row0, row0 + n_real, (int) g, g_cap.D, krows);
+            capture_rows_range(v, row0, row0 + n_real, (int) g, g_cap.D, vrows);
+        }
+        // query-Gram accumulation into the owning chunk's accumulator
+        const int chunk_rows = g_cfg.chunk;
+        for (int64_t h = 0; h < q->ne[2]; h++) {
+            const int64_t g = h / (q->ne[2] / G);
+            for (int64_t lp = 0; lp < L; lp++) {
+                std::vector<float> qrow(D);
+                // row (lp, h) at lp*nb[1] + h*nb[2] from the view base, as before
+                ggml_backend_tensor_get(q, qrow.data(),
+                        (size_t) lp*q->nb[1] + (size_t) h*q->nb[2], (size_t) D*sizeof(float));
+                // owning chunk by real row position; p0 drifts on looped graphs
+                // because each loop pass appends rows again
+                int c = (int)((row0 + lp) / chunk_rows);
+                c = std::min(c, g_maxchunks - 1);
+                auto & acc = qgram_acc(slot, c, (int) g);
+                for (int64_t i = 0; i < D; i++) {
+                    const float qi = qrow[(size_t) i];
+                    if (qi == 0.0f) continue;
+                    for (int64_t j = i; j < D; j++) {
+                        acc[(size_t) i*D + j] += (double) qi*qrow[(size_t) j];
+                    }
+                }
+            }
+        }
+        g_cap.n_pos = row0 + n_real;
+    }
+    return true; // keep the sched observation loop running
+}
+
+// ---------------------------------------------------------------------------
+// main passes
+// ---------------------------------------------------------------------------
+
+struct dump_params {
+    const char * model       = nullptr;
+    const char * prompt_file = nullptr;
+    const char * out         = nullptr;
+    const char * cache_k     = nullptr;
+    const char * cache_v     = nullptr;
+    int    ctx               = 0;
+    int    topk              = 64;
+    int    segment           = 2048;
+    int    max_positions     = 0;
+    int    random_tokens     = 0;
+    int    ubatch            = 0;
+    bool   sim               = false;
+    std::string sim_pass1_out; // sim mode: pass-1 dump path (differing-dump proof)
+};
+
+static bool load_tokens(const dump_params & dp, const llama_vocab * vocab, std::vector<llama_token> & toks) {
+    if (dp.random_tokens > 0) {
+        std::mt19937 rng(42);
+        std::uniform_int_distribution<int> ud(0, llama_vocab_n_tokens(vocab) - 1);
+        for (int i = 0; i < dp.random_tokens; i++) {
+            toks.push_back((llama_token) ud(rng));
+        }
+        return true;
+    }
+    FILE * f = fopen(dp.prompt_file, "r");
+    if (!f) {
+        return false;
+    }
+    std::string text;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        text.append(buf, n);
+    }
+    fclose(f);
+    toks = common_tokenize(vocab, text, false, false);
+    return !toks.empty();
+}
+
+static llama_context * make_ctx(llama_model * model, const dump_params & dp, ggml_backend_sched_eval_callback cb) {
+    llama_context_params cparams = llama_context_default_params();
+    const int n_pos = dp.max_positions > 0 ? dp.max_positions : dp.ctx;
+    cparams.n_ctx     = dp.ctx ? (uint32_t) dp.ctx : (uint32_t) std::max(n_pos, 512);
+    cparams.n_batch   = 2048;
+    cparams.n_ubatch  = dp.ubatch > 0 ? (uint32_t) dp.ubatch : 512;
+    cparams.n_threads = 8;
+    cparams.n_threads_batch = 8;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.type_k = GGML_TYPE_F16;
+    cparams.type_v = GGML_TYPE_F16;
+    // hand-mapped: the harness only needs the band cell cache types
+    if (dp.cache_k) {
+        cparams.type_k = !strcmp(dp.cache_k, "q8_0") ? GGML_TYPE_Q8_0 :
+                         !strcmp(dp.cache_k, "q8_KV") ? GGML_TYPE_Q8_0 :
+                         !strcmp(dp.cache_k, "q4_0") ? GGML_TYPE_Q4_0 : GGML_TYPE_F16;
+    }
+    if (dp.cache_v) {
+        cparams.type_v = !strcmp(dp.cache_v, "q8_0") ? GGML_TYPE_Q8_0 :
+                         !strcmp(dp.cache_v, "q8_KV") ? GGML_TYPE_Q8_0 :
+                         !strcmp(dp.cache_v, "q4_0") ? GGML_TYPE_Q4_0 : GGML_TYPE_F16;
+    }
+    cparams.cb_eval = cb;
+    return llama_init_from_model(model, cparams);
+}
+
+// one teacher-forced decode over toks[0..n); invoke cb(pos_of_row, logits_row) streaming
+static bool decode_dump_stream(llama_context * ctx, const std::vector<llama_token> & toks, int n_tok,
+                               FILE * out, int n_vocab, int topk) {
+    write_header(out, n_vocab, (size_t) n_tok, topk);
+    const int seg = 2048;
+    for (int s0 = 0; s0 < n_tok; s0 += seg) {
+        const int n = std::min(seg, n_tok - s0);
+        common_batch batch(ctx);
+        for (int i = 0; i < n; i++) {
+            batch.add(toks[s0 + i], s0 + i, { 0 }, true);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            fprintf(stderr, "decode failed at segment %d\n", s0);
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            const float * row = llama_get_logits_ith(ctx, i);
+            write_record(out, extract_record(row, n_vocab, s0 + i, topk));
+        }
+    }
+    return true;
+}
+
+static int run_dump(const dump_params & dp) {
+    llama_model_params mparams = llama_model_default_params();
+    llama_model_ptr model(llama_model_load_from_file(dp.model, mparams));
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", dp.model);
+        return 2;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token> toks;
+    if (!load_tokens(dp, vocab, toks)) {
+        fprintf(stderr, "prompt tokenize failed or empty\n");
+        return 2;
+    }
+    if (dp.max_positions > 0 && (int) toks.size() > dp.max_positions) {
+        toks.resize(dp.max_positions);
+    }
+    const int n_tok = (int) toks.size();
+
+    llama_context * ctx = make_ctx(model.get(), dp, nullptr);
+    if (!ctx) {
+        fprintf(stderr, "failed to create context\n");
+        return 2;
+    }
+    FILE * out = fopen(dp.out, "w");
+    if (!out) {
+        fprintf(stderr, "cannot open %s\n", dp.out);
+        return 2;
+    }
+    const bool ok = decode_dump_stream(ctx, toks, n_tok, out, n_vocab, dp.topk);
+    fclose(out);
+    printf("dumped %d positions, n_vocab %d, cache k=%s v=%s -> %s\n", n_tok, n_vocab,
+            dp.cache_k ? dp.cache_k : "f16", dp.cache_v ? dp.cache_v : "f16", dp.out);
+    return ok ? 0 : 2;
+}
+
+// ---------------------------------------------------------------------------
+
+static void fit_offline(int chunk_rows) {
+    // per (slot, head, complete chunk): vendor fit -> encode -> decode
+    const int D = g_cap.D;
+    const int G = g_cap.n_heads;
+    std::vector<double> ident((size_t) D*D, 0.0);
+    for (int i = 0; i < D; ++i) {
+        ident[(size_t) i*D + i] = 1.0;
+    }
+    for (int s = 0; s < g_cap.n_slots; s++) {
+        const int n_full = (int)(g_cap.k[(size_t) s*G].size() / D) / chunk_rows;
+        for (int c = 0; c < n_full; c++) {
+            for (int g = 0; g < G; g++) {
+                auto & krows = g_cap.k[(size_t) s*G + g];
+                auto & vrows = g_cap.v[(size_t) s*G + g];
+                std::vector<float> kx((size_t) chunk_rows*D), vx((size_t) chunk_rows*D);
+                for (int p = 0; p < chunk_rows; p++) {
+                    for (int i = 0; i < D; i++) {
+                        kx[(size_t) p*D + i] = ggml_fp16_to_fp32(krows[(size_t) (c*chunk_rows + p)*D + i]);
+                        vx[(size_t) p*D + i] = ggml_fp16_to_fp32(vrows[(size_t) (c*chunk_rows + p)*D + i]);
+                    }
+                }
+                // K: query-Gram metric M_K = sum q q^T accumulated in pass 1
+                std::vector<double> mk = qgram_acc(s, c, g);
+                for (int i = 0; i < D; i++) {
+                    for (int j = 0; j < i; j++) {
+                        mk[(size_t) j*D + i] = mk[(size_t) i*D + j]; // symmetrize
+                    }
+                }
+                llama_kvq_table tk, tv;
+                std::vector<int8_t> kc((size_t) chunk_rows*D), vc((size_t) chunk_rows*D);
+                std::vector<float>  gv((size_t) chunk_rows, 1.0f);
+                bool okk = kvq_ref_fit_encode(tk, kx.data(), chunk_rows, D,
+                        mk.data(), (float) g_cfg.bits_k, false, kc.data(), nullptr, g_cfg.threads);
+                bool okv = kvq_ref_fit_encode(tv, vx.data(), chunk_rows, D,
+                        ident.data(), (float) g_cfg.bits_v, true, vc.data(), gv.data(), g_cfg.threads);
+                if (okk && okv) {
+                    g_stats.chunks_fitted++;
+                    std::vector<float> rec((size_t) chunk_rows*D);
+                    kvq_ref_decode(tk, kc.data(), nullptr, chunk_rows, rec.data(), g_cfg.threads);
+                    for (int p = 0; p < chunk_rows; p++) {
+                        for (int i = 0; i < D; i++) {
+                            const double d = (double) kx[(size_t) p*D + i] - rec[(size_t) p*D + i];
+                            g_stats.rt_k_err += d*d;
+                            g_stats.rt_mag   += (double) kx[(size_t) p*D + i]*kx[(size_t) p*D + i];
+                            krows[(size_t) (c*chunk_rows + p)*D + i] = ggml_fp32_to_fp16(rec[(size_t) p*D + i]);
+                        }
+                    }
+                    kvq_ref_decode(tv, vc.data(), gv.data(), chunk_rows, rec.data(), g_cfg.threads);
+                    for (int p = 0; p < chunk_rows; p++) {
+                        for (int i = 0; i < D; i++) {
+                            const double d = (double) vx[(size_t) p*D + i] - rec[(size_t) p*D + i];
+                            g_stats.rt_v_err += d*d;
+                            g_stats.rt_mag   += (double) vx[(size_t) p*D + i]*vx[(size_t) p*D + i];
+                            // OQ2: per-token gain structure
+                            const float g_v = gv[p];
+                            g_stats.oq2_gain_max = std::max(g_stats.oq2_gain_max, (double) g_v);
+                            g_stats.oq2_gain_min = std::min(g_stats.oq2_gain_min, (double) g_v);
+                        }
+                    }
+                    g_stats.oq2_n++;
+                    // OQ1: whitening off-diagonal energy of the K forward basis
+                    double off = 0.0, tot = 0.0;
+                    for (int i = 0; i < D; i++) {
+                        for (int j = 0; j < D; j++) {
+                            const double fij = (double) tk.fwd[(size_t) i*D + j]*(double) tk.fwd[(size_t) j*D + i];
+                            if (i != j) {
+                                off += fij*fij;
+                            } else {
+                                tot += fij*fij;
+                            }
+                        }
+                    }
+                    const double den = std::sqrt(off + tot);
+                    if (den > 0) {
+                        g_stats.oq1_ratio_sum += std::sqrt(off)/den;
+                        g_stats.oq1_n++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sim mode: pass 1 capture (exact reference dump), offline codec fit,
+// pass 2 replay with reconstructed history rows written into the cache between
+// the ubatch's cpy_k/cpy_v fills and the FA read (see sim2_cb), so the fills
+// cannot restore the exact rows and every later FA attends over the rewrite
+// ---------------------------------------------------------------------------
+
+// pass-2 replay callback. The rewrite must land on the cache buffer AFTER the
+// ubatch's cpy_k/cpy_v fills and BEFORE the FA node reads them. Probe evidence on
+// the looped graph: the sched walk batches [fills ... FA] into one compute range,
+// so a write issued at FA ask=true runs before the fills and is restored by them
+// (pass-2 dump byte-identical to pass-1). Claiming the K/V PERMUTE nodes (the FA
+// inputs, evaluated between the fills and FA) splits the range
+// [.. fills .. perm] -> write at post-eval (synced) -> [FA reads rewrite]. The
+// permute tensor is a view over the persistent cache buffer, so writes through it
+// are visible to the following FA compute.
+static bool sim2_cb(ggml_tensor * t, bool ask, void *) {
+    const bool is_k = t->op == GGML_OP_PERMUTE && strstr(t->name, "cache_k_l") == t->name;
+    const bool is_v = t->op == GGML_OP_PERMUTE && strstr(t->name, "cache_v_l") == t->name;
+    if (!ask) {
+        if (is_k || is_v) {
+            int layer = -1;
+            if (sscanf(t->name, is_k ? "cache_k_l%d" : "cache_v_l%d", &layer) != 1 || layer < 0) {
+                return true;
+            }
+            const int slot = g_layer_slot.count(layer) ? g_layer_slot[layer] : (layer % g_pass1_slots);
+            const int upto = std::min(g_cap.rewritten_upto[slot], (int) t->ne[1]);
+            const int p = g_cfg.sinks;
+            if (p < upto) {
+                auto & rows = is_k ? g_cap.k : g_cap.v;
+                for (int64_t g = 0; g < g_cap.n_heads; g++) {
+                    write_rows_range(t, rows[(size_t) slot*g_cap.n_heads + g], p, upto, (int) g, g_cap.D);
+                }
+                if (is_k && upto > g_sim_written_upto[slot]) {
+                    g_stats.rows_rewritten += upto - std::max(g_sim_written_upto[slot], p);
+                    g_sim_written_upto[slot] = upto;
+                }
+            }
+        }
+        return true; // keep the sched node walk alive (CA-21)
+    }
+    if (is_k || is_v) {
+        return true; // split the compute range here; rewrite lands at post-eval
+    }
+    if (t->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    g_stats.fa_seen++;
+    return true; // claim FA post-eval, keeping the walk alive (CA-21)
+}
+
+static int run_sim(dump_params dp) {
+    llama_model_params mparams = llama_model_default_params();
+    llama_model_ptr model(llama_model_load_from_file(dp.model, mparams));
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", dp.model);
+        return 2;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token> toks;
+    if (!load_tokens(dp, vocab, toks)) {
+        fprintf(stderr, "prompt tokenize failed or empty\n");
+        return 2;
+    }
+    if (dp.max_positions > 0 && (int) toks.size() > dp.max_positions) {
+        toks.resize(dp.max_positions);
+    }
+    const int n_tok = (int) toks.size();
+    g_real_tokens = n_tok;
+
+    // ---- pass 1: exact capture ----
+    llama_context * ctx1 = make_ctx(model.get(), dp, cap_cb);
+    if (!ctx1) {
+        fprintf(stderr, "pass 1: failed to create context\n");
+        return 2;
+    }
+    // count FA nodes per ubatch first (one 1-token probe decode)
+    {
+        common_batch probe(ctx1);
+        probe.add(toks[0], 0, { 0 }, true); // outputs=true: outputs=false gives n_outputs=0 and a zero-row out_ids get_rows SIGFPE on the looped graph
+        g_stats.fa_total = 0;
+        if (llama_process(ctx1, LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) {
+            fprintf(stderr, "probe decode failed\n");
+            return 2;
+        }
+        g_pass1_slots = g_stats.fa_total;
+        if (g_pass1_slots == 0) {
+            fprintf(stderr, "sim: no FLASH_ATTN_EXT nodes in the graph - model has no full-attn layers\n");
+            return 2;
+        }
+        printf("sim: %d FA nodes per ubatch\n", g_pass1_slots);
+    fflush(stdout);
+        // head count from the model; head dim arrives with the first FA tensor
+        g_cap.n_heads = (int) llama_model_n_head_kv(model.get());
+        if (g_cap.n_heads <= 0) {
+            fprintf(stderr, "sim: bad model dims\n");
+            return 2;
+        }
+        // restart the cache cleanly for the capture pass
+        llama_memory_clear(llama_get_memory(ctx1), true);
+    }
+    g_stats.fa_seen = 0;
+    static std::string s_pass1_out; // outlives dp2.out pointer
+    s_pass1_out = std::string(dp.out) + ".pass1";
+    dump_params dp2 = dp; // pass 1 writes to a side file
+    dp2.out = s_pass1_out.c_str();
+    FILE * out1 = fopen(dp2.out, "w");
+    if (!out1) {
+        fprintf(stderr, "cannot open %s\n", dp.out);
+        return 2;
+    }
+    const bool ok1 = decode_dump_stream(ctx1, toks, n_tok, out1, n_vocab, dp.topk);
+    fclose(out1);
+    if (!ok1) {
+        return 2;
+    }
+    dp.sim_pass1_out = s_pass1_out;
+    const int pass1_fa = g_stats.fa_seen;
+    printf("pass 1 done: %d FA post-eval observations, %d positions captured\n", pass1_fa, g_cap.n_pos);
+
+    // ---- offline codec fit over captured rows ----
+    // diagnostic snapshot of the pre-fit rows (differing-dump proof reference)
+    g_cap.k_orig = g_cap.k;
+    fit_offline(g_cfg.chunk);
+    if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
+        fprintf(stderr, "sim: activation proof FAILED (chunks_fitted=%d, rt_mag=%g)\n",
+                g_stats.chunks_fitted, g_stats.rt_mag);
+        return 2;
+    }
+    printf("offline fit: %d chunks fitted, roundtrip K %.3g V %.3g (frob rel)\n",
+            g_stats.chunks_fitted,
+            std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_mag)),
+            std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_mag)));
+    if (g_stats.oq1_n) {
+        printf("OQ1 whitening offdiag ||F - diag||_F/||F||_F: mean %.4f over %d chunks\n",
+                g_stats.oq1_ratio_sum/g_stats.oq1_n, g_stats.oq1_n);
+    }
+    if (g_stats.oq2_n) {
+        printf("OQ2 V gain: min %.4g max %.4g over %d chunks\n",
+                g_stats.oq2_gain_min, g_stats.oq2_gain_max, g_stats.oq2_n);
+    }
+
+    // ---- pass 2: replay with reconstructed history ----
+    g_sim_written_upto.assign(g_pass1_slots, 0);
+    g_cap.rewritten_upto.assign(g_pass1_slots, (g_cap.n_pos/g_cfg.chunk)*g_cfg.chunk);
+    g_stats.fa_seen = 0;
+    llama_context * ctx2 = make_ctx(model.get(), dp, sim2_cb);
+    if (!ctx2) {
+        fprintf(stderr, "pass 2: failed to create context\n");
+        return 2;
+    }
+    FILE * out2 = fopen(dp.out, "w");
+    if (!out2) {
+        fprintf(stderr, "cannot open %s\n", dp.out);
+        return 2;
+    }
+    const bool ok2 = decode_dump_stream(ctx2, toks, n_tok, out2, n_vocab, dp.topk);
+    fclose(out2);
+    printf("pass 2 done: %d rows rewritten, %d FA intercepts\n", g_stats.rows_rewritten, g_stats.fa_seen);
+
+    // activation proof gate: history rows must have been rewritten, the rewritten
+    // rows must differ from the originals (codec actually quantized), and the
+    // dump must differ from pass 1 (the rewrite is visible to attention).
+    if (g_stats.rows_rewritten == 0) {
+        fprintf(stderr, "sim: activation proof FAILED (0 rows rewritten)\n");
+        return 2;
+    }
+    {
+        int rows_differing = 0, rows_total = 0;
+        for (size_t i = 0; i < g_cap.k_orig.size() && i < g_cap.k.size(); i++) {
+            const size_t n = std::min(g_cap.k_orig[i].size(), g_cap.k[i].size());
+            for (size_t j = 0; j < n; j += g_cap.D) {
+                rows_total++;
+                if (memcmp(&g_cap.k_orig[i][j], &g_cap.k[i][j], (size_t) g_cap.D*sizeof(ggml_fp16_t)) != 0) {
+                    rows_differing++;
+                }
+            }
+        }
+        if (rows_differing == 0) {
+            fprintf(stderr, "sim: activation proof FAILED (%d rows rewritten but none differ from capture)\n", g_stats.rows_rewritten);
+            return 2;
+        }
+        printf("activation: %d/%d rows differ from capture\n", rows_differing, rows_total);
+    }
+    {
+        // differing-dump proof: pass 2 ran with --out = dp.out; compare against pass 1
+        FILE * a = fopen(dp.sim_pass1_out.c_str(), "rb");
+        FILE * b = fopen(dp.out, "rb");
+        if (!a || !b) {
+            fprintf(stderr, "sim: cannot reopen dumps for differing-dump proof\n");
+            if (a) fclose(a);
+            if (b) fclose(b);
+            return 2;
+        }
+        bool differ = false;
+        int c;
+        while ((c = fgetc(a)) != EOF) {
+            if (c != fgetc(b)) { differ = true; break; }
+        }
+        if (!differ && fgetc(b) != EOF) {
+            differ = true;
+        }
+        fclose(a);
+        fclose(b);
+        if (!differ) {
+            fprintf(stderr, "sim: activation proof FAILED (pass-2 dump identical to pass-1 - rewrite did not reach attention)\n");
+            return 2;
+        }
+        printf("differing-dump proof: pass-2 dump differs from pass-1 - rewrite reaches attention\n");
+    }
+    return ok2 ? 0 : 2;
+}
+
+// ---------------------------------------------------------------------------
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        return run_self_test(); // bare run = harness self check (ctest default)
+    }
+    if (!strcmp(argv[1], "--self-test")) {
+        return run_self_test();
+    }
+    dump_params dp;
+    sim_cfg * sim = nullptr;
+    if (!strcmp(argv[1], "--compare")) {
+        if (argc < 4) {
+            fprintf(stderr, "usage: --compare <a> <b> [--max-kld V] [--min-top1 V]\n");
+            return 2;
+        }
+        double max_kld = 1.0, min_top1 = 0.0;
+        for (int i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--max-kld") && i + 1 < argc) {
+                max_kld = atof(argv[++i]);
+            } else if (!strcmp(argv[i], "--min-top1") && i + 1 < argc) {
+                min_top1 = atof(argv[++i]);
+            } else {
+                fprintf(stderr, "compare: unknown arg %s\n", argv[i]);
+                return 2;
+            }
+        }
+        return run_compare(argv[2], argv[3], max_kld, min_top1, true);
+    }
+    if (strcmp(argv[1], "--dump") && strcmp(argv[1], "--sim")) {
+        fprintf(stderr, "unknown mode %s\n", argv[1]);
+        return 2;
+    }
+    dp.sim = !strcmp(argv[1], "--sim");
+    (void) sim;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--model") && i + 1 < argc) {
+            dp.model = argv[++i];
+        } else if (!strcmp(argv[i], "--prompt-file") && i + 1 < argc) {
+            dp.prompt_file = argv[++i];
+        } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+            dp.out = argv[++i];
+        } else if (!strcmp(argv[i], "--cache-k") && i + 1 < argc) {
+            dp.cache_k = argv[++i];
+        } else if (!strcmp(argv[i], "--cache-v") && i + 1 < argc) {
+            dp.cache_v = argv[++i];
+        } else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) {
+            dp.ctx = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--topk") && i + 1 < argc) {
+            dp.topk = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--segment") && i + 1 < argc) {
+            dp.segment = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--max-positions") && i + 1 < argc) {
+            dp.max_positions = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--random-tokens") && i + 1 < argc) {
+            dp.random_tokens = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ubatch") && i + 1 < argc) {
+            dp.ubatch = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) {
+            g_cfg.chunk = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-k") && i + 1 < argc) {
+            g_cfg.bits_k = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-v") && i + 1 < argc) {
+            g_cfg.bits_v = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--sinks") && i + 1 < argc) {
+            g_cfg.sinks = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
+            g_cfg.threads = atoi(argv[++i]);
+        } else {
+            fprintf(stderr, "dump: unknown arg %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!dp.model || !dp.out || (!dp.prompt_file && !dp.random_tokens)) {
+        fprintf(stderr, "usage: --dump/--sim --model <gguf> (--prompt-file <txt> | --random-tokens N) --out <ndjson>\n");
+        return 2;
+    }
+    if (dp.sim) {
+        return run_sim(dp);
+    }
+    return run_dump(dp);
+}

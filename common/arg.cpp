@@ -2495,6 +2495,65 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_mean_center_path = value;
         }
     ).set_env("LLAMA_ARG_KV_MEAN_CENTER"));
+    // kvq (plans/kvq C4): opt-in two-tier KV mode, default OFF. --kvq implies
+    // -ctk q8_0 -ctv q8_0 and FA on (CA-7 surprise 4: flash_attn_type, not a bool).
+    add_opt(common_arg(
+        {"--kvq"},
+        "enable the kvq two-tier KV cache for the full-attention layers (default: off);\n"
+        "implies -ctk q8_0 -ctv q8_0 and --flash-attn on; deep-context opt-in, see plans/kvq",
+        [](common_params & params) {
+            params.kvq.enabled = true;
+            if (params.cache_type_k != GGML_TYPE_Q8_0 || params.cache_type_v != GGML_TYPE_Q8_0) {
+                params.cache_type_k = GGML_TYPE_Q8_0;
+                params.cache_type_v = GGML_TYPE_Q8_0;
+            }
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+    ).set_env("LLAMA_ARG_KVQ"));
+    add_opt(common_arg(
+        {"--kvq-tier"}, "N",
+        string_format("kvq residency tier: 1 = VRAM-only (stage-1), 2 = host mirror (default: %d)", params.kvq.tier),
+        [](common_params & params, int value) {
+            if (value != LLAMA_KVQ_TIER_VRAM && value != LLAMA_KVQ_TIER_HOST) {
+                throw std::invalid_argument("invalid --kvq-tier value");
+            }
+            params.kvq.tier = value;
+        }
+    ).set_env("LLAMA_ARG_KVQ_TIER"));
+    add_opt(common_arg(
+        {"--kvq-resident-cap"}, "N",
+        string_format("kvq resident LRU capacity in rows (default: %d)", params.kvq.resident_cap),
+        [](common_params & params, int value) {
+            params.kvq.resident_cap = value;
+        }
+    ).set_env("LLAMA_ARG_KVQ_RESIDENT_CAP"));
+    add_opt(common_arg(
+        {"--kvq-bits-k"}, "N",
+        string_format("kvq average bits per key component (default: %d)", params.kvq.bits_k),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 8) {
+                throw std::invalid_argument("invalid --kvq-bits-k value");
+            }
+            params.kvq.bits_k = value;
+        }
+    ).set_env("LLAMA_ARG_KVQ_BITS_K"));
+    add_opt(common_arg(
+        {"--kvq-bits-v"}, "N",
+        string_format("kvq average bits per value component (default: %d)", params.kvq.bits_v),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 8) {
+                throw std::invalid_argument("invalid --kvq-bits-v value");
+            }
+            params.kvq.bits_v = value;
+        }
+    ).set_env("LLAMA_ARG_KVQ_BITS_V"));
+    add_opt(common_arg(
+        {"--kvq-lead"}, "N",
+        string_format("kvq N-2 lookahead depth in chunks (default: %d)", params.kvq.lead),
+        [](common_params & params, int value) {
+            params.kvq.lead = value;
+        }
+    ).set_env("LLAMA_ARG_KVQ_LEAD"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

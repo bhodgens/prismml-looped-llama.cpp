@@ -800,6 +800,17 @@ bool ggml_backend_dev_supports_flash_attn_posmask(ggml_backend_dev_t device) {
     return false;
 }
 
+bool ggml_backend_dev_supports_kvq_attn(ggml_backend_dev_t device) {
+    GGML_ASSERT(device);
+    // default false: a device must opt in via the reg iface (CPU ref forward;
+    // CUDA/HIP after 02a/02b/06). RPC never claims it (plans/kvq CA-13).
+    if (device->iface.supports_kvq_attn != NULL) {
+        return device->iface.supports_kvq_attn(device);
+    }
+
+    return false;
+}
+
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {
@@ -978,6 +989,12 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+
+    // kvq (plans/kvq CA-3): fired BEFORE the split's GPU wait inside copy_input,
+    // so a prefetch readback can be enqueued while the previous split computes.
+    // NULL (the default) keeps control flow bit-identical to the plain path.
+    ggml_backend_sched_copy_callback callback_copy_early;
+    void * callback_copy_early_user_data;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -1856,6 +1873,17 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
+    // kvq (plans/kvq CA-3): the early callback fires BEFORE the late wait below,
+    // so its handler can enqueue readback/uploads on a copy stream while this
+    // split's compute is still in flight. Returning true skips the physical
+    // copy of the trigger tensor (kvq trigger adds are never read). NULL
+    // short-circuits on the first conjunct: zero change to the default path.
+    if (sched->callback_copy_early != NULL && ggml_backend_sched_is_host_weight(input) &&
+        sched->callback_copy_early(split_backend, input, input_cpy, &split->graph,
+            sched->callback_copy_early_user_data)) {
+        return;
+    }
+
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2235,6 +2263,15 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+// kvq (plans/kvq CA-3): early variant fires before the split's GPU wait, so the
+// callback can enqueue async copies that overlap the previous split's compute.
+// Fork-only API; NULL (the default) is proven zero change.
+void ggml_backend_sched_set_copy_callback_early(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_copy_early = callback;
+    sched->callback_copy_early_user_data = user_data;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

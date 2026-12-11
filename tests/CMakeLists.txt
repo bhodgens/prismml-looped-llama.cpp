@@ -436,9 +436,10 @@ endif()
 llama_build(test-export-graph-ops.cpp)
 
 # qwen35-looped gate tests: slot math, config validation, T clamp,
-# rms_match/extrapolate algebra. RED (undefined symbols) until leaf 01.
-# Not wired into ctest: currently fails to link by design.
-llama_build(test-looped-config.cpp)
+# rms_match/extrapolate algebra. Leaf 01 landed the symbols in
+# src/models/qwen35-looped.cpp, so the binary links and runs (pure math,
+# no model needed at runtime). Label looped keeps -R kvq counts intact.
+llama_build_and_test(test-looped-config.cpp LABEL looped)
 
 # issue #19: loop LoRA application - nonzero fixture build + bit-comparison
 # tests. The fixture files are regenerated at build time from the checked-in
@@ -547,6 +548,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL posmask LINK llama)
     target_include_directories(test-llama-posmask-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # kvq leaf 03 (F6): eligibility predicate table; links the real llama lib
+    # (the predicate lives in llama-graph.cpp, no stubs needed after leaf 01)
+    llama_build_and_test(test-llama-kvq-eligibility.cpp
+        LABEL kvq LINK llama)
+    target_include_directories(test-llama-kvq-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
     # posmask leaf 05 (C6): text-only ubatch check + sticky vision degrade units
     llama_build_and_test(test-llama-posmask-mrope.cpp posmask-stubs/posmask-stubs.cpp
         LABEL posmask LINK llama)
@@ -564,6 +571,40 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL "behavior fa-fallback" LINK llama)
     target_include_directories(test-llama-fa-fallback-warn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
+
+# kvq leaf 00T test gate (plans/kvq/). Leaf 01 landed the real headers, so
+# KVQ_API_AVAILABLE flips and the stub TU compiles away; the codec symbols
+# come from the production TU (src/llama-kvq-codec.cpp, CA-4 orchestrator
+# append to LLAMA_CORE_SOURCES pending - linked directly here meanwhile).
+# kvq leaf 02a: fused attention vs the CPU reference oracle (F4 gate cells).
+# CPU cells run everywhere; CUDA cells run only when the device gate accepts
+# the node (sm_80+ from 02a, sm_70 after 02b), declined cells print a line.
+llama_build_and_test(test-kvq-attn.cpp ../src/llama-kvq-codec.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set_source_files_properties(test-kvq-attn.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
+llama_build_and_test(test-kvq-codec.cpp ../src/llama-kvq-codec.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set_source_files_properties(test-kvq-codec.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
+# kvq leaf 00T fidelity harness (dump/compare/self-test + simulated-kvq mode)
+# kvq-ref.h defers to the production codec (leaf 01), so the codec TU rides
+# the link line until the orchestrator appends it to LLAMA_CORE_SOURCES (CA-4).
+llama_build_and_test(test-kvq-fidelity.cpp ../src/llama-kvq-codec.cpp
+    LABEL kvq LINK llama-common)
+target_include_directories(test-kvq-fidelity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set_source_files_properties(test-kvq-fidelity.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
+# kvq leaf 04 (CA-16): host-tier store/pool units. T1-T8 CPU-only must pass;
+# T9-T13 print an explicit skip on a CPU-only host. The pool TU rides the link
+# line until the orchestrator appends llama-kvq-store.cpp/llama-kvq-pool.cpp to
+# LLAMA_CORE_SOURCES (CA-4; store.cpp needs a GPU ring cache, so only the pool
+# TU links here).
+llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp
+    LABEL kvq LINK llama-common)
+target_include_directories(test-kvq-store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

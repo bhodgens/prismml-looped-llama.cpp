@@ -481,9 +481,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SSM_SCAN:
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
+        case GGML_OP_KVQ_ATTN:
+            // plans/kvq C6: CPU true for the reference forward (correctness
+            // tests); llama never routes kvq to CPU at runtime (leaf 03).
+            return true;
+        case GGML_OP_KVQ_FIT:
+            // plans/kvq (leaf 04): same doctrine - CPU reference for tests.
+            return true;
         default:
             return true;
     }
+}
+
+static bool ggml_backend_cpu_device_supports_kvq_attn(ggml_backend_dev_t dev) {
+    // reference forward only, see ggml_backend_cpu_device_supports_op above
+    return true;
+
+    GGML_UNUSED(dev);
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -507,6 +521,8 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
     /* .event_new            = */ NULL,
     /* .event_free           = */ NULL,
     /* .event_synchronize    = */ NULL,
+    /* .supports_flash_attn_posmask = */ NULL,
+    /* .supports_kvq_attn    = */ ggml_backend_cpu_device_supports_kvq_attn,
 };
 
 // CPU backend - backend (reg)

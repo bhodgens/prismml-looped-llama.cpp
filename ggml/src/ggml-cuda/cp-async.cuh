@@ -1,5 +1,7 @@
 // Simplified API for asynchronous data loading.
 
+#pragma once
+
 #include "common.cuh"
 
 
@@ -53,5 +55,15 @@ static __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_all;");
 #else
     NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+// Commits all cp.async copies issued by this thread so far into one group (leaf 06: hoisted from
+// the local shim in kvq-attn.cu, CA-8 gap 1). Under SIMT staging (no CP_ASYNC_AVAILABLE) copies are
+// synchronous, so there is nothing to commit and the group is empty; call sites pair this with
+// cp_async_wait_all, which stays NO_DEVICE_CODE on HIP, so an accidental HIP-side use still traps.
+static __device__ __forceinline__ void cp_async_commit_group() {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.commit_group;");
 #endif // CP_ASYNC_AVAILABLE
 }

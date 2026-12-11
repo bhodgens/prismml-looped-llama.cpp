@@ -27,6 +27,8 @@ class llama_io_write_i;
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
+class llama_kvq_store;
+class llama_kv_cache;
 
 // stores copy of the memory in device buffer. used for fast state save/load
 struct llama_memory_buffer {
@@ -307,6 +309,8 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static bool sched_copy_kvq(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    void kvq_store_init();
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -336,6 +340,12 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+
+    // kvq (plans/kvq CA-29): the two-tier store, null unless --kvq passed eligibility.
+    // declared after memory: destroyed before it, so the cache tensors outlive the store (CA-16)
+    std::unique_ptr<llama_kvq_store> kvq_store;
+    llama_kv_cache * kvq_kv = nullptr;
+    llama_kvq_store * kvq_gstore = nullptr; // the store engaged for the graph being built
     // dspark drafter: staged target-tap context window for the next decode call.
     // see llama_dspark_ctx in llama-graph.h for why this needs its own side channel
     // instead of riding batch.token/embd.

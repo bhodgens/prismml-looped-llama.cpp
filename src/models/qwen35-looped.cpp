@@ -645,6 +645,15 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     passes = (int) t;
     LLAMA_LOG_INFO("%s: looped graph passes = %d\n", __func__, passes);
 
+    // kvq (CA-7 surprise 1): plumb the pass count into cparams before any
+    // attention layer builds so the eligibility predicate can refuse T>=2.
+    // mutable cparams: llm_graph_context holds a const ref to the live struct
+    const_cast<llama_cparams &>(cparams).loop_passes = passes;
+    if (cparams.kvq.enabled && passes != 1) {
+        LLAMA_LOG_INFO("%s: kvq refused, loop passes = %d (T=1 only until leaf 05)\n",
+                __func__, passes);
+    }
+
     // per spec section 3: max_slot = T_max - 2 when configured, pass slots clamp
     const uint32_t span = m.cfg.end - m.cfg.start;
     const int max_slot = m.cfg.count >= 2 ? (int) m.cfg.count - 2 : 0;
@@ -1034,4 +1043,42 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_loopcd_hidden(
     }
     cb(h, "loop_cd_hidden", -1);
     return h;
+}
+
+// master C4: one core pass at the pass's cache slots. Pass 0 runs the physical
+// slots (identity path); extra passes run the virtual slots n_phys + (p-1)*span.
+ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cur, int pass,
+        llm_graph_input_rs * inp, llm_graph_input_attn_kv * inp_attn) {
+    const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
+    const uint32_t span = m.cfg.end - m.cfg.start;
+    const int n_phys_l = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
+    const int base = pass == 0 ? (int) m.cfg.start : n_phys_l + (pass - 1) * (int) span;
+
+    // kvq (CA-7 surprise 1): the per-slot build path refuses too, matching the
+    // main eligibility check; keep this a no-op when kvq is off.
+    if (cparams.kvq.enabled && cparams.loop_passes != 1) {
+        LLAMA_LOG_INFO("%s: kvq refused at per-slot build, pass = %d\n", __func__, pass);
+    }
+
+    for (uint32_t i = 0; i < span; ++i) {
+        const int il = base + (int) i;
+        res->t_layer_inp[il] = cur;
+
+        ggml_tensor * tmp = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_build_forward_expand(gf, tmp);
+
+        ggml_tensor * out;
+        if (hparams.is_recr(il)) {
+            out = build_layer_attn_linear(inp, tmp, il);
+        } else {
+            out = build_layer_attn(inp_attn, tmp, inp_pos_m, sections_m, il);
+        }
+        out = ggml_add(ctx0, out, cur);
+
+        ggml_tensor * ffn_residual = out;
+        ggml_tensor * attn_post_norm = build_norm(out, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        out = build_layer_ffn(attn_post_norm, il);
+        cur = ggml_add(ctx0, out, ffn_residual);
+    }
+    return cur;
 }

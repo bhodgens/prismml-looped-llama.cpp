@@ -354,3 +354,15 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
 }
+
+void ggml_cuda_top_k_f32(ggml_cuda_pool & pool, const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    // the kvq score-topk path (plans/kvq leaf 02a): the bitonic/radix kernels of the op, never CUB
+    // (DeviceTopK is not output-order deterministic - the vendor determinism contract needs stable sorted indices)
+    const int device = ggml_cuda_get_device();
+    const int ncols_pad = next_power_of_2(ncols);
+    if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && (int64_t) ncols_pad*sizeof(int) <= ggml_cuda_info().devices[device].smpb) {
+        top_k_argsort_cuda(pool, src, dst, ncols, nrows, k, false, stream);
+        return;
+    }
+    top_k_radix_cuda(pool, src, dst, ncols, nrows, k, stream);
+}

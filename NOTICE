@@ -1,0 +1,36 @@
+NOTICE
+
+This repository includes portions derived from JetBrains s.r.o. / llama.cpp
+contributors source, licensed under the MIT License:
+
+  - ggml/src/ggml-cuda/kvq-attn.cu (design/impl excerpts; leaf 02a, pending)
+  - ggml/src/ggml-cuda/kvq-attn-launch.cuh (design/impl excerpts; leaf 02a, pending)
+  - src/llama-kvq-codec.{h,cpp}, src/llama-kvq-pool.{h,cpp},
+    src/llama-kvq-store.{h,cpp} (ported from vendor src/llama-kvq-*)
+  - tests/kvq-ref.h (CPU reference codec port; leaf 00T)
+
+kvq design/impl excerpts (c) JetBrains s.r.o. / llama.cpp contributors, MIT
+
+The upstream source these derive from: branch JetBrains-Hardware/llama.cpp,
+inkling2-mini-500k snapshot.
+
+Every ported file carries the same provenance header line in its file header;
+this NOTICE is the aggregate. The MIT License text follows.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

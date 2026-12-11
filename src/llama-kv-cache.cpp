@@ -1437,6 +1437,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1473,6 +1479,82 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return seq_to_stream[seq_id];
+}
+
+// kvq (plans/kvq G1, leaf 04): ring mode. The layout contract the store asserts
+// at enable() is: K/V rows addressed by pos % kv_size, nb[1] == G*row_bytes,
+// nb[2] == n_cell*G*row_bytes (one q8_0 K row then V row per kv head per cell).
+// set_ring() only records the flag; the tensors already have that shape when
+// type_k/type_v are q8_0 with -fa (v_trans == false). move_bufs() re-homes the
+// per-layer K/V tensors into a caller-supplied buffer type (the pinned host
+// buft of the device, so the store reads cells with async copies).
+void llama_kv_cache::set_ring(bool enable) {
+    ring_mode = enable;
+}
+
+void llama_kv_cache::move_bufs(ggml_backend_buffer_type_t buft) {
+    if (!ring_mode) {
+        GGML_ABORT("llama_kv_cache::move_bufs without set_ring (kvq G1 misuse)");
+    }
+    if (hparams.no_alloc) {
+        GGML_ABORT("llama_kv_cache::move_bufs on a no_alloc cache");
+    }
+
+    // rebuild the per-layer K/V tensors in the new buffer type, same shapes
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> old;
+    old.swap(ctxs_bufs);
+
+    for (auto & l : layers) {
+        ggml_context * ctx = nullptr;
+        ggml_init_params ip;
+        ip.mem_size   = 4*ggml_tensor_overhead();
+        ip.mem_buffer = nullptr;
+        ip.no_alloc   = true;
+        ctxs_bufs.emplace_back(ggml_context_ptr(ggml_init(ip)), nullptr);
+        ctx = ctxs_bufs.back().first.get();
+
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, l.k->type, l.k->ne[0], l.k->ne[1], l.k->ne[2]);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, l.v->type, l.v->ne[0], l.v->ne[1], l.v->ne[2]);
+        ggml_format_name(k, "cache_k_l%d", l.il);
+        ggml_format_name(v, "cache_v_l%d", l.il);
+
+        l.k = k;
+        l.v = v;
+        l.k_stream.assign(l.k_stream.size(), nullptr);
+        l.v_stream.assign(l.v_stream.size(), nullptr);
+        for (uint32_t s = 0; s < l.k_stream.size(); ++s) {
+            l.k_stream[s] = ggml_view_2d(ctx, k, k->ne[0], k->ne[1], k->nb[1], s*k->nb[2]);
+            l.v_stream[s] = ggml_view_2d(ctx, v, v->ne[0], v->ne[1], v->nb[1], s*v->nb[2]);
+        }
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            throw std::runtime_error("failed to allocate kv cache buffers (kvq move_bufs)");
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        ctxs_bufs.back().second.reset(buf);
+    }
+    LLAMA_LOG_INFO("%s: KV cells re-homed to %s (kvq ring mode)\n", __func__, ggml_backend_buft_name(buft));
+}
+
+void llama_kv_cache::ring_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // tail_restore path: the host store holds the rows, the cells come back as
+    // a bookkeeping-only marker (the ring layout never freed the tensor rows).
+    // With the minimal surface this leaf ships, ring mode keeps every cell of
+    // the run alive, so this is an assertion that the range is still present.
+    GGML_ASSERT(ring_mode);
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    for (llama_pos p = p0; p < p1; ++p) {
+        bool found = false;
+        for (uint32_t i = cells.used_min(); i < cells.used_max_p1(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_get(i) == p) {
+                found = true;
+                break;
+            }
+        }
+        GGML_ASSERT(found && "kvq ring_add: the cell of a restored position is gone");
+    }
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {

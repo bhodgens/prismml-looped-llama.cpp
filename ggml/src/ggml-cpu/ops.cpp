@@ -5,12 +5,14 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-quants.h"
 #include "unary-ops.h"
 #include "vec.h"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -11799,6 +11801,372 @@ void ggml_compute_forward_gated_delta_net_replay(
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_gated_delta_net_replay_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_kvq_attn (plans/kvq C6, leaf 01): CPU reference forward
+// of the fused code-domain attention - the correctness oracle the CUDA/HIP
+// kernels diff against. Correctness only, no perf claim.
+//
+// Decode path (C2): a packed row's component c sits at bit offset o_c in the
+// i32 words; the i8 inv table carries a per-component scale folded into aux
+// step[c] (llama_kvq_pack_table). Attention = standard softmax(s*q.k + mask)
+// over coarse rows (decoded), resident slots (q8_0 override) and the q8_0
+// tail; an all -inf row of weights gives 0.
+
+static void ggml_kvq_attn_dequant_row_q8_0(const ggml_tensor * t, int64_t row_flat, float * out, int64_t d) {
+    GGML_ASSERT(t->nb[1] == (size_t) ggml_row_size(GGML_TYPE_Q8_0, d)); // contiguous rows
+    const block_q8_0 * blocks = (const block_q8_0 *) ((const char *) t->data + row_flat*t->nb[1]);
+    dequantize_row_q8_0(blocks, out, d);
+}
+
+// element (i1, i2, i3) as a flat row index under the tensor strides (row = i1 axis, nb1 = row size)
+static int64_t ggml_kvq_row_index(const ggml_tensor * t, int64_t i1, int64_t i2, int64_t i3) {
+    return (int64_t) (i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3])/t->nb[1];
+}
+
+// decode one packed K/V row into f32: x[i] = sum_c (u_c - 2^(b-1) + 0.5)*step_c*inv_c[i]*scale_c + mu[i]
+// with the i8 grid + per-component scale of llama_kvq_pack_table (inv[c][i]*scale_c summed against
+// the code, so the kernel multiply is (code + 0.5)*step*scale per component)
+static void ggml_kvq_attn_decode_row(
+        const ggml_tensor * tab, int64_t slot,      // tab slot of this (page, kv head, K/V)
+        const int32_t * words, int32_t n_words,     // packed row (K) or codes+gain (V reads word n_words as f16)
+        float gain, int64_t D, float * out) {
+    const int8_t * inv = (const int8_t *) ((const char *) tab->data + slot*tab->nb[1]);
+    const float  * aux = (const float *)  ((const char *) tab->data + slot*tab->nb[1] + D*D);
+
+    for (int64_t i = 0; i < D; i++) {
+        out[i] = aux[D + i]; // mu
+    }
+    // packed fields are in perm order (bits descending, ties by component - llama_kvq_pack_perm);
+    // rebuild the offsets from the aux bits so the walk visits fields in the stored order
+    std::vector<int32_t> order(D);
+    for (int64_t c = 0; c < D; c++) {
+        order[c] = (int32_t) c;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return aux[2*D + a] > aux[2*D + b];
+    });
+    int32_t o = 0;
+    for (int64_t j = 0; j < D; j++) {
+        const int64_t c = order[j];
+        const int32_t bits = (int32_t) aux[2*D + c];
+        if (bits == 0) {
+            continue;
+        }
+        uint32_t u = (uint32_t) words[o/32] >> (o % 32);
+        if (o % 32 + bits > 32) {
+            u |= (uint32_t) words[o/32 + 1] << (32 - o % 32);
+        }
+        u &= (1u << bits) - 1;
+        const float val = ((float) u - (float) (1 << (bits - 1)) + 0.5f)*aux[c]*gain;
+        const int8_t * inv_c = inv + c*D;
+        for (int64_t i = 0; i < D; i++) {
+            out[i] += val*(float) inv_c[i];
+        }
+        o += bits;
+    }
+    GGML_ASSERT(o <= 32*n_words);
+}
+
+static void ggml_kvq_attn_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * kc   = dst->src[1];
+    const ggml_tensor * vc   = dst->src[2];
+    const ggml_tensor * tab  = dst->src[3];
+    const ggml_tensor * pt   = dst->src[4];
+    const ggml_tensor * k    = dst->src[5];
+    const ggml_tensor * v    = dst->src[6];
+    const ggml_tensor * rkv  = dst->src[7];
+    const ggml_tensor * ridx = dst->src[8];
+    const ggml_tensor * mask = dst->src[9];
+
+    const float scale       = ggml_get_op_params_f32(dst, 0);
+    const int   n_coarse    = ggml_get_op_params_i32(dst, 1);
+    const int   mode        = ggml_get_op_params_i32(dst, 2);
+    const int   n_chunk_rows= ggml_get_op_params_i32(dst, 4);
+
+    GGML_ASSERT((mode & 0xff) == GGML_KVQ_ATTN); // SCORE/LSE/TOPK are leaf 03+ modes
+
+    const int64_t D  = q->ne[0];
+    const int64_t H  = q->ne[1]; // n_head
+    const int64_t L  = q->ne[2];
+    const int64_t S  = q->ne[3];
+    const int64_t G  = k->ne[2]; // kv heads
+    const int64_t HG = H/G;
+    const int64_t n_tail = k->ne[1];
+    const int64_t cap    = ridx ? ridx->ne[0] : 0;
+
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
+
+    // per-thread scratch: one decoded row
+    std::vector<float> krow(D), vrow(D);
+
+    // rows [D, n_head, L, S]; stream s slices the last dim of every tensor
+    for (int64_t s = 0; s < S; s++) {
+        const int64_t n_kv = n_coarse + n_tail;
+
+        // each (l, h) attention: parallelize over l
+        for (int64_t l = 0; l < L; l++) {
+            if (l % params->nth != params->ith) {
+                continue;
+            }
+            for (int64_t h = 0; h < H; h++) {
+                const int64_t g    = h/HG;
+                const float * qrowp = (const float *) ((const char *) q->data + (l*S + s)*q->nb[2] + h*q->nb[1]);
+
+                // logits over: coarse rows, then resident slots (override), then tail
+                std::vector<float> logit(n_kv > 0 ? n_kv : 1, -INFINITY);
+                std::vector<uint8_t> overridden(n_kv > 0 ? n_kv : 1, 0);
+                std::vector<float> wsum;
+
+                // coarse K rows: row r of the coarse region = row r % n_chunk_rows of page pt[r / n_chunk_rows]
+                if (kc) {
+                    for (int64_t r = 0; r < n_coarse; r++) {
+                        const int64_t chunk = r/n_chunk_rows;
+                        const int64_t rrow  = r % n_chunk_rows;
+                        const int64_t page  = ((const int32_t *) ((const char *) pt->data + chunk*pt->nb[0] + s*pt->nb[1]))[0];
+                        // tab [slot bytes, 2*G, n_pages]: slot i1 = 2*g (K) at page (i2)
+                        const int64_t kslot = ((2*g + 0)*tab->nb[1] + page*tab->nb[2])/tab->nb[1];
+                        const int64_t krow_i = (rrow*kc->nb[1] + g*kc->nb[2] + page*kc->nb[3])/kc->nb[1]; // kc [nwk, C, G, n_pages]
+                        ggml_kvq_attn_decode_row(tab, kslot, (const int32_t *) ((const char *) kc->data + krow_i*kc->nb[1]),
+                            (int32_t) kc->ne[0], 1.0f, D, krow.data());
+                        float dot = 0.0f;
+                        for (int64_t i = 0; i < D; i++) {
+                            dot += qrowp[i]*krow[i];
+                        }
+                        float m = mask ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ((const char *) mask->data
+                            + r*mask->nb[0] + l*mask->nb[1] + s*mask->nb[3])) : 0.0f;
+                        logit[r] = scale*dot + m;
+                    }
+                }
+
+                // resident slots override their coarse row (per kv head); slots of g hold distinct rows.
+                // rkv [D, cap, G, 2*S]: K of stream s at i3 = 2*s, V at i3 = 2*s + 1
+                if (rkv && cap > 0) {
+                    for (int64_t c = 0; c < cap; c++) {
+                        const int64_t rr = ((const int32_t *) ((const char *) ridx->data + c*ridx->nb[0] + g*ridx->nb[1] + s*ridx->nb[2]))[0];
+                        if (rr < 0 || rr >= n_coarse) {
+                            continue; // empty slot
+                        }
+                        const int64_t kflat = ggml_kvq_row_index(rkv, c, g, 2*s + 0); // rkv [D, cap, G, 2*S]
+                        ggml_kvq_attn_dequant_row_q8_0(rkv, kflat, krow.data(), D);
+                        float dot = 0.0f;
+                        for (int64_t i = 0; i < D; i++) {
+                            dot += qrowp[i]*krow[i];
+                        }
+                        float m = mask ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ((const char *) mask->data
+                            + rr*mask->nb[0] + l*mask->nb[1] + s*mask->nb[3])) : 0.0f;
+                        logit[rr] = scale*dot + m;
+                        overridden[rr] = 1;
+                    }
+                }
+
+                // tail rows (precise q8_0): tail row r is cache row n_coarse + r
+                for (int64_t r = 0; r < n_tail; r++) {
+                    const int64_t kidx = n_coarse + r;
+                    const int64_t kflat = ggml_kvq_row_index(k, r, g, s); // k [D, n_tail, G, S]
+                    ggml_kvq_attn_dequant_row_q8_0(k, kflat, krow.data(), D);
+                    float dot = 0.0f;
+                    for (int64_t i = 0; i < D; i++) {
+                        dot += qrowp[i]*krow[i];
+                    }
+                    float m = mask ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ((const char *) mask->data
+                        + kidx*mask->nb[0] + l*mask->nb[1] + s*mask->nb[3])) : 0.0f;
+                    logit[kidx] = scale*dot + m;
+                }
+
+                // softmax over the non-resident coarse rows + resident + tail (one pass, standard max-shift)
+                float mx = -INFINITY;
+                for (int64_t r = 0; r < n_kv; r++) {
+                    mx = std::max(mx, logit[r]);
+                }
+                if (std::isinf(mx)) {
+                    // all -inf row of weights gives 0
+                    float * out = (float *) ((char *) dst->data + (s*dst->nb[3]) + (h*dst->nb[1]) + (l*dst->nb[2]));
+                    std::fill(out, out + D, 0.0f);
+                    continue;
+                }
+                wsum.assign(n_kv > 0 ? n_kv : 1, 0.0f);
+                float den = 0.0f;
+                for (int64_t r = 0; r < n_kv; r++) {
+                    wsum[r] = std::exp(logit[r] - mx);
+                    den += wsum[r];
+                }
+
+                float * out = (float *) ((char *) dst->data + (s*dst->nb[3]) + (h*dst->nb[1]) + (l*dst->nb[2]));
+                std::fill(out, out + D, 0.0f);
+
+                // weighted V: coarse V rows, resident V slots (override their coarse row), tail V
+                if (kc) {
+                    for (int64_t r = 0; r < n_coarse; r++) {
+                        if (wsum[r] == 0.0f || overridden[r]) {
+                            continue; // resident slots replace their coarse row
+                        }
+                        const int64_t chunk = r/n_chunk_rows;
+                        const int64_t rrow  = r % n_chunk_rows;
+                        const int64_t page  = ((const int32_t *) ((const char *) pt->data + chunk*pt->nb[0] + s*pt->nb[1]))[0];
+                        const int64_t vslot = ((2*g + 1)*tab->nb[1] + page*tab->nb[2])/tab->nb[1]; // tab slot i1 = 2*g + 1 (V)
+                        const bool no_vgain = (mode & GGML_KVQ_NO_VGAIN) != 0;
+                        int32_t nwv = (int32_t) vc->ne[0] - (no_vgain ? 0 : 1);
+                        const int64_t vrow_idx = (rrow*vc->nb[1] + g*vc->nb[2] + page*vc->nb[3])/vc->nb[1]; // row start
+                        const int32_t * words = (const int32_t *) ((const char *) vc->data + vrow_idx*vc->nb[1]);
+                        const float gain = no_vgain ? 1.0f
+                            : ggml_fp16_to_fp32((ggml_fp16_t) (words[nwv] & 0xffff));
+                        ggml_kvq_attn_decode_row(tab, vslot, words, nwv, gain, D, vrow.data());
+                        const float w = wsum[r]/den;
+                        for (int64_t i = 0; i < D; i++) {
+                            out[i] += w*vrow[i];
+                        }
+                    }
+                }
+
+                if (rkv && cap > 0) {
+                    for (int64_t c = 0; c < cap; c++) {
+                        const int64_t rr = ((const int32_t *) ((const char *) ridx->data + c*ridx->nb[0] + g*ridx->nb[1] + s*ridx->nb[2]))[0];
+                        if (rr < 0 || rr >= n_coarse) {
+                            continue;
+                        }
+                        const int64_t vflat = ggml_kvq_row_index(rkv, c, g, 2*s + 1);
+                        ggml_kvq_attn_dequant_row_q8_0(rkv, vflat, vrow.data(), D);
+                        const float w = wsum[rr]/den;
+                        for (int64_t i = 0; i < D; i++) {
+                            out[i] += w*vrow[i];
+                        }
+                    }
+                }
+
+                for (int64_t r = 0; r < n_tail; r++) {
+                    const int64_t vflat = ggml_kvq_row_index(v, r, g, s);
+                    ggml_kvq_attn_dequant_row_q8_0(v, vflat, vrow.data(), D);
+                    const float w = wsum[n_coarse + r]/den;
+                    for (int64_t i = 0; i < D; i++) {
+                        out[i] += w*vrow[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_kvq_attn(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_kvq_attn_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_kvq_fit (plans/kvq leaf 04, CA-6): CPU reference of the
+// fit steps (MEAN/COV/ROT/GAIN), matching the CPU codec math (f32 products,
+// double-accumulated sums). CODE and packing arrive with 02a; the op rejects
+// them at graph build, so a reached-abort here is a kernel bug, not a contract.
+static void ggml_kvq_fit_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x   = dst->src[0];
+    const ggml_tensor * par = dst->src[1];
+
+    const int32_t mode = ggml_get_op_params_i32(dst, 0);
+    const int64_t D    = x->ne[0];
+    const int64_t n    = x->ne[1];
+    const int64_t B    = x->ne[2];
+
+    for (int64_t b = 0; b < B; b++) {
+        const float * xb   = (const float *) ((const char *) x->data + b*x->nb[2]);
+        float * res        = (float *) ((char *) dst->data + b*dst->nb[2]);
+
+        if (mode == GGML_KVQ_FIT_MEAN) {
+            // res [D, n]: running mean over the rows, summed in double
+            std::vector<double> acc(D, 0.0);
+            for (int64_t r = 0; r < n; r++) {
+                const float * row = xb + r*D;
+                for (int64_t i = 0; i < D; i++) {
+                    acc[i] += row[i];
+                }
+                const double c = (double) (r + 1);
+                for (int64_t i = 0; i < D; i++) {
+                    res[r*D + i] = (float) (acc[i]/c);
+                }
+            }
+        } else if (mode == GGML_KVQ_FIT_COV) {
+            // res [D, D]: sum over the rows of x x^T, f32 products
+            const int ith = params->ith;
+            const int nth = params->nth;
+            for (int64_t i = ith; i < D; i += nth) {
+                float * out = res + i*D;
+                for (int64_t j = 0; j <= i; j++) {
+                    double acc = 0.0;
+                    for (int64_t r = 0; r < n; r++) {
+                        acc += (double) (xb[r*D + i] * xb[r*D + j]);
+                    }
+                    out[j] = (float) acc;
+                    res[j*D + i] = out[j]; // symmetric fill
+                }
+            }
+        } else if (mode == GGML_KVQ_FIT_ROT) {
+            // x = y: res [D, n], y[c] = sum_i x[i]*fwd[i][c], f32 products
+            const float * fwd = (const float *) par->data; // [D, D], element [c, i] = fwd[i][c]
+            for (int64_t r = 0; r < n; r++) {
+                const float * row = xb + r*D;
+                float * out = res + r*D;
+                for (int64_t c = 0; c < D; c++) {
+                    double acc = 0.0;
+                    for (int64_t i = 0; i < D; i++) {
+                        acc += (double) (row[i] * fwd[c*D + i]);
+                    }
+                    out[c] = (float) acc;
+                }
+            }
+        } else { // GGML_KVQ_FIT_GAIN
+            // x = y; res [D, n]: sigma[c] = sqrt(mean of (y[c]/g)^2), g = sqrt(sum_c y^2/den) + 1e-8
+            const float * gpar = (const float *) par->data; // [D, 4]: row 3, element 0 = den
+            const float den = gpar[3*D + 0];
+            GGML_ASSERT(den > 0.0f);
+            for (int64_t r = 0; r < n; r++) {
+                float * y = res + r*D;
+                const float * row = xb + r*D;
+                double s2 = 0.0;
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = row[c];
+                    s2 += (double) (y[c] * y[c]);
+                }
+                const float g = (float) std::sqrt(s2/(double) den) + 1e-8f;
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = y[c]/g;
+                }
+                double m2 = 0.0;
+                for (int64_t c = 0; c < D; c++) {
+                    m2 += (double) (y[c] * y[c]);
+                }
+                const float sigma = (float) std::sqrt(m2/(double) n);
+                for (int64_t c = 0; c < D; c++) {
+                    y[c] = sigma;
+                }
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_kvq_fit(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_kvq_fit_f32(params, dst);
             } break;
         default:
             {

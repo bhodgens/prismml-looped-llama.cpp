@@ -1142,9 +1142,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 
     "GATED_DELTA_NET_REPLAY",
+
+    "KVQ_ATTN",
+
+    "KVQ_FIT",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1260,9 +1264,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 
     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
+
+    "kvq_attn(q,kc,vc,tab,pt,k,v,rkv,ridx,mask)",
+
+    "kvq_fit(mode,x,par)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6718,6 +6726,210 @@ struct ggml_tensor * ggml_gated_delta_net_replay(
     return result;
 }
 
+// ggml_kvq_attn (plans/kvq C1): fused code-domain attention over the two-tier
+// KV cache. CPU reference forward is the correctness oracle (leaf 01).
+// The ctor keeps only structural asserts; the full C1 shape/type contract is
+// checked at graph build (ggml_kvq_attn_validate, posmask precedent).
+struct ggml_tensor * ggml_kvq_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * kc,
+        struct ggml_tensor  * vc,
+        struct ggml_tensor  * tab,
+        struct ggml_tensor  * pt,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * rkv,
+        struct ggml_tensor  * ridx,
+        struct ggml_tensor  * mask,
+        float                 scale,
+        int                   n_coarse,
+        int                   n_chunk_rows,
+        int                   mode) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[0] == 128 || q->ne[0] == 256); // D in {128, 256}
+    GGML_ASSERT(q->ne[3] >= 1 && q->ne[3] <= GGML_KVQ_MAX_STREAM); // S streams
+    GGML_ASSERT(n_chunk_rows > 0);
+
+    const int base = mode & 0xff;
+    GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_SCORE ||
+                base == GGML_KVQ_ATTN_LSE || base == GGML_KVQ_SCORE_TOPK);
+    GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_ATTN_LSE); // SCORE_TOPK has its own ctor (leaf 03)
+
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    }
+
+    int64_t ne[4];
+    if (base == GGML_KVQ_ATTN || base == GGML_KVQ_ATTN_LSE) {
+        ne[0] = q->ne[0]; ne[1] = q->ne[1]; ne[2] = q->ne[2]; ne[3] = q->ne[3]; // [D, n_head, L, S]
+    } else {
+        GGML_ABORT("GGML_KVQ_SCORE needs the score ctor (leaf 03)");
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, n_coarse);
+    ggml_set_op_params_i32(result, 2, mode);
+    ggml_set_op_params_i32(result, 3, kc ? (int32_t) (kc->ne[1]*kc->ne[3]) : 0); // n_coarse_max
+    ggml_set_op_params_i32(result, 4, n_chunk_rows);
+    // op_params[5..12] (per-stream n_coarse) and [13..15] (reserved) stay 0
+
+    result->op     = GGML_OP_KVQ_ATTN;
+    result->src[0] = q;
+    result->src[1] = kc;
+    result->src[2] = vc;
+    result->src[3] = tab;
+    result->src[4] = pt;
+    result->src[5] = k;
+    result->src[6] = v;
+    result->src[7] = rkv;
+    result->src[8] = ridx;
+    result->src[9] = mask;
+
+    return result;
+}
+
+// gh #40: the production SCORE_TOPK ctor (the leaf-03 home of the C1b slots
+// [13]/[14]); operand set and param slots mirror ggml_kvq_attn, res is the
+// fused [n_top, G*L*S, 2] plane pair (ids reinterpreted as int32 in plane 0)
+struct ggml_tensor * ggml_kvq_score_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * kc,
+        struct ggml_tensor  * vc,
+        struct ggml_tensor  * tab,
+        struct ggml_tensor  * pt,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * rkv,
+        struct ggml_tensor  * ridx,
+        struct ggml_tensor  * mask,
+        float                 scale,
+        int                   n_coarse,
+        int                   n_chunk_rows,
+        int                   n_top,
+        int                   n_sink) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[0] == 128 || q->ne[0] == 256); // D in {128, 256}
+    GGML_ASSERT(q->ne[3] >= 1 && q->ne[3] <= GGML_KVQ_MAX_STREAM); // S streams
+    GGML_ASSERT(n_chunk_rows > 0 && n_top >= 1 && n_sink >= 0);
+    GGML_ASSERT(kc && n_coarse > 0); // the score path scans the coarse region only
+    if (mask) {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+    }
+
+    const int64_t G = k ? k->ne[2] : kc->ne[2];
+    GGML_ASSERT(G > 0);
+
+    const int64_t ne[4] = { n_top, G*q->ne[2]*q->ne[3], 2, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, n_coarse);
+    ggml_set_op_params_i32(result, 2, GGML_KVQ_SCORE_TOPK);
+    ggml_set_op_params_i32(result, 3, (int32_t) (kc->ne[1]*kc->ne[3])); // n_coarse_max
+    ggml_set_op_params_i32(result, 4, n_chunk_rows);
+    ggml_set_op_params_i32(result, 13, n_top);
+    ggml_set_op_params_i32(result, 14, n_sink);
+
+    result->op     = GGML_OP_KVQ_ATTN;
+    result->src[0] = q;
+    result->src[1] = kc;
+    result->src[2] = vc;
+    result->src[3] = tab;
+    result->src[4] = pt;
+    result->src[5] = k;
+    result->src[6] = v;
+    result->src[7] = rkv;
+    result->src[8] = ridx;
+    result->src[9] = mask;
+
+    return result;
+}
+
+// full C1 contract check, run at graph build (fail at build, not in kernels)
+static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
+    const struct ggml_tensor * q    = node->src[0];
+    const struct ggml_tensor * kc   = node->src[1];
+    const struct ggml_tensor * vc   = node->src[2];
+    const struct ggml_tensor * tab  = node->src[3];
+    const struct ggml_tensor * pt   = node->src[4];
+    const struct ggml_tensor * k    = node->src[5];
+    const struct ggml_tensor * v    = node->src[6];
+    const struct ggml_tensor * ridx = node->src[8];
+
+    const int64_t D = q->ne[0];
+    const int64_t G = k->ne[2];
+
+    GGML_ASSERT(q->ne[1] % G == 0); // n_head % G == 0
+    GGML_ASSERT(kc->type == GGML_TYPE_I32 && vc->type == GGML_TYPE_I32);
+    GGML_ASSERT(tab->type == GGML_TYPE_I8 && pt->type == GGML_TYPE_I32);
+    GGML_ASSERT(k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(ridx->type == GGML_TYPE_I32);
+    GGML_ASSERT(tab->ne[0] == D*D + 3*D*4 && tab->ne[1] == 2*G); // one slot per (kv head, K/V)
+    GGML_ASSERT(kc->ne[2] == G && vc->ne[2] == G);
+    GGML_ASSERT(kc->ne[3] == vc->ne[3] && tab->ne[2] == kc->ne[3]); // same pages
+
+    const int32_t n_chunk_rows = ggml_get_op_params_i32(node, 4);
+    GGML_ASSERT(kc->ne[1] == n_chunk_rows && vc->ne[1] == n_chunk_rows);
+
+    const int32_t n_coarse = ggml_get_op_params_i32(node, 1);
+    GGML_ASSERT(n_coarse <= ggml_get_op_params_i32(node, 3)); // n_coarse_max
+    GGML_ASSERT(pt->ne[0] >= (n_coarse + n_chunk_rows - 1)/n_chunk_rows);
+
+    const int32_t kvq_mode = ggml_get_op_params_i32(node, 2);
+    const int i0 = (kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK ? 15 : 13; // topk uses [13]=n_top [14]=n_sink
+    for (int i = i0; i < 16; i++) {
+        GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved
+    }
+}
+
+// ggml_kvq_fit (plans/kvq leaf 04, CA-6): device steps of the codec fit. The
+// fit runs between ubatches on the main backend, in the store's shared memory;
+// op_params[0] carries the mode. CODE and the packing modes arrive with 02a.
+struct ggml_tensor * ggml_kvq_fit(
+        struct ggml_context * ctx,
+        int                   mode,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * par) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[1] == ggml_row_size(GGML_TYPE_F32, x->ne[0])); // rows contiguous
+    const int64_t D = x->ne[0];
+
+    GGML_ASSERT(mode == GGML_KVQ_FIT_MEAN || mode == GGML_KVQ_FIT_COV ||
+                mode == GGML_KVQ_FIT_ROT  || mode == GGML_KVQ_FIT_GAIN);
+
+    if (mode == GGML_KVQ_FIT_ROT) {
+        GGML_ASSERT(par != NULL && par->type == GGML_TYPE_F32 &&
+                par->ne[0] == D && par->ne[1] == D);
+    } else if (mode == GGML_KVQ_FIT_GAIN) {
+        GGML_ASSERT(par != NULL && par->type == GGML_TYPE_F32 &&
+                par->ne[0] == D && par->ne[1] == 4);
+    } else {
+        GGML_ASSERT(par == NULL); // MEAN, COV take no par
+    }
+
+    int64_t ne[4];
+    if (mode == GGML_KVQ_FIT_COV) {
+        ne[0] = D; ne[1] = D; ne[2] = x->ne[2]; ne[3] = 1; // [D, D, B]
+    } else {
+        ne[0] = D; ne[1] = x->ne[1]; ne[2] = x->ne[2]; ne[3] = 1; // [D, n, B]
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+
+    ggml_set_op_params_i32(result, 0, mode);
+
+    result->op     = GGML_OP_KVQ_FIT;
+    result->src[0] = x;
+    result->src[1] = par;
+
+    return result;
+}
+
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(
@@ -7581,6 +7793,11 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         ggml_flash_attn_posmask_validate(node);
     }
 
+    if (node->op == GGML_OP_KVQ_ATTN) {
+        // fail at build, not in kernels (plans/kvq leaf 01)
+        ggml_kvq_attn_validate(node);
+    }
+
     if (node->op != GGML_OP_NONE && compute) {
         node->flags |= GGML_TENSOR_FLAG_COMPUTE;
     }
@@ -7720,6 +7937,14 @@ void ggml_build_backward_expand(
 
         if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6]) {
             GGML_ABORT("posmask FLASH_ATTN_EXT does not support backward pass (training unsupported)");
+        }
+
+        if (node->op == GGML_OP_KVQ_ATTN) {
+            GGML_ABORT("KVQ_ATTN does not support backward pass (training unsupported, plans/kvq)");
+        }
+
+        if (node->op == GGML_OP_KVQ_FIT) {
+            GGML_ABORT("KVQ_FIT does not support backward pass (training unsupported, plans/kvq)");
         }
 
         if (node->type == GGML_TYPE_I32) {
