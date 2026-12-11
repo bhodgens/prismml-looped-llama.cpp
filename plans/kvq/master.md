@@ -710,7 +710,10 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   labeled stock/no-MTP vs the 80.2 MTP legacy rows (no conflation). (2) SERVER SMOKE first-ever:
   RC0 start/health/gen/SIGTERM BUT server default n_parallel=4 -> eligibility REFUSES --kvq
   'staying dense' silently = gh #73 (--kvq on server today needs -np 1; clamp+warn vs doc at
-  merge-checklist). Posmask-off arms pending in lane detail. #65 server-path validation partial.
+  merge-checklist). Posmask-off arm DONE parent-side: server --kvq -np 1 starts + serves CLEAN
+  under BOTH posmask modes (#65 server-path VALIDATED; first zero-token POST = stop-eos on raw
+  prompt for a chat model, not a defect - trivial prompt generated 34 t/s both arms, 'Paris.').
+  Borg cleaned, board OUT logged, VRAM baseline 60MB.
   (3) #55 fit port LANDED ampere @ this push (binary-halving + cliff tests; LSA/presets skipped
   per absent-subsystem rule). (4) #59 SamLookup + #71/#72 fix lanes still running; #71 lane mid-
   edit on kvq-attn-launch.cuh + store (do not touch kvq sources until it reports).
