@@ -773,6 +773,21 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   store init when loop_passes is still 1 (llama-context.cpp:343), and qwen35-looped.cpp:468 then
   sets passes via const_cast while :470/:751 only log. Audit blocker 1 is now scoped: corruption is
   HIP-only or publish-boundary-specific, unproven either way; the T>=2 gate bug is new and separate.
+- CA-54 (gh #71 ARCH-NEUTRAL verdict, 2026-12-11, socrates:1 RTX 3060 sm_86, T=1 forced,
+  14063-token prompt, -c 16384, /tmp/kvq-t{2,3}.log, report .scratch/gh71-sm86-boundary.md,
+  comment posted on #71): the packed route crosses the publish boundary ("published 1
+  chunk(s), n_coarse = 8192") and degenerates to 'We' + a 62-token '3' burst at 0.7 t/s,
+  while the dense q8_0 control at the identical prompt stays coherent at 29.1 t/s. Same
+  signature as the R9700 cells on a different vendor + kernel path: the defect is in
+  store publish/read ordering or kernel consumption, NOT backend-specific. Earlier
+  short-prompt sm_86 cells were vacuous for #71 (boundary never crossed; a 5023-token
+  prompt attempt proved token count, not file size, decides). T=3 degeneration cells on
+  this card are #78 evidence (log-only refusal), not #71 evidence; #78 fixed d44cdc9fa
+  (kvq.enabled cleared at the pass-count site, eligibility 13/13). Perf corollary: #66's
+  0.31x includes wall-time garbage work post-publish; re-measure with clean-output
+  protocol after the fix. F10 gate landed 177213ad7 (test-kvq-quality-band pins C5b
+  defaults + proves pass/fail; ctest -R kvq = 7/7).
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
