@@ -39,8 +39,8 @@ Wave 1: 01 and 02 in parallel. Wave 2: 03 (board-queued). Wave 3: 04 (orchestrat
 |---|---|---|
 | 01 | REVIEWED (deck edits landed in deck repos; leaf doc on plan/loopmax) | fdefb59cd + deck 1651e79 + deck-x 38eeb85 |
 | 02 | REVIEWED | e9ea211c2 + fd3e4fa52 |
-| 03 | VOID first pass - kvspike-1210 DONE-GATES-FAILED: ON arms tau 1.62/1.54 with ZERO bound/disabled lines (no mechanism proof; possible confound = window-flag rejection at ctx_dft creation). Fix+re-run lane dispatched (kvspike-1211). Prior code/script state unchanged | cea3f89a3; forensics #30 comment 2026-12-10 |
-| 04 | PENDING (orchestrator, after 03) | |
+| 03 | CLOSED NEGATIVE-WITH-EVIDENCE - kvspike-1211b 18/18: T2 2.24->1.62, T3 1.96->1.54 ON; activation bound lines proven (slot 79/95), T1 no-op 3/3, G3 purity; NOT-COMPARABLE flag was a band artifact (T3 off deterministic vs T2-derived band). #30 verdict comment 7601563204. R9700 confirm lane running (borg) | 0a47e7318 build; results kvspike-1211b |
+| 04 | IN PROGRESS - closeout pending R9700 confirm + merge | |
 
 SealKV fold branch plan/sealkv @ 0482a0c4e (5 commits, pushed; handover report
 /Users/caimlas/sealkv-fold-report.md; results on #27 comment 2026-12-10 + band-critical
