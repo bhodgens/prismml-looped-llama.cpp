@@ -2402,6 +2402,10 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
+    if (volta_mma_available(cc) && ncols < 32) {
+        // Volta instantiates mma-f16 tiles of 32 columns or wider only; a dispatch here is a routing bug:
+        GGML_ABORT("no Volta fattn mma-f16 device code for ncols1*ncols2 < 32");
+    }
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
