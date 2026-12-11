@@ -473,12 +473,36 @@ static void test_shutdown_order() {
 static void test_pf_trigger_wiring() {
     printf("T15: gh #40 KIND_PREFETCH trigger wiring (graph build, CPU-only)\n");
 
-    // placement rule: at layer il, the fetch of il + lead, armed or active only
+    // placement rule: at layer il, the fetch of the next kvq layer at or past
+    // il + lead, armed or active only (lead is a minimum distance)
     CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1), "lead 2: armed target of il+2 places at il");
     CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2), "active target also places");
     CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0), "off target: no trigger (fetch_state >= 1)");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "wrong target layer: no trigger");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 6, 2, 1), "lead 1 rule: target must be il + lead");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "target closer than lead: no trigger");
+
+    // target lookup: dense (every layer kvq) degenerates to il + lead
+    const std::vector<int32_t> dense = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    CHECK(llama_kvq_store::kvq_test_pf_target(dense, 3, 2) == 5, "dense: target is il + lead");
+    CHECK(llama_kvq_store::kvq_test_pf_target(dense, 0, 2) == 2, "dense: target is il + lead at the start");
+    CHECK(llama_kvq_store::kvq_test_pf_target(dense, 7, 2) == -1, "no kvq layer past il + lead: no target");
+
+    // target lookup: qwen35 ship pattern, kvq layers every 4th il ({3,7,11,...})
+    const std::vector<int32_t> hybrid = { 3, 7, 11, 15 };
+    CHECK(llama_kvq_store::kvq_test_pf_target(hybrid, 3, 2) == 7, "hybrid: il 3 skips linear 5, targets 7");
+    CHECK(llama_kvq_store::kvq_test_pf_target(hybrid, 5, 2) == 7, "hybrid: il 5 targets the next kvq layer 7");
+    CHECK(llama_kvq_store::kvq_test_pf_target(hybrid, 7, 2) == 11, "hybrid: il 7 targets 11");
+    CHECK(llama_kvq_store::kvq_test_pf_target(hybrid, 12, 2) == 15, "hybrid: il 12 targets 15");
+    // the full place chain on the ship pattern: target armed -> trigger placed
+    {
+        bool any = false;
+        for (int32_t il = 3; il <= 13; il += 4) {
+            const int32_t t = llama_kvq_store::kvq_test_pf_target(hybrid, il, 2);
+            if (t >= 0 && llama_kvq_store::kvq_test_pf_place(il, t, 2, 1)) {
+                any = true;
+            }
+        }
+        CHECK(any, "qwen35 pattern: at least one armed kvq->kvq trigger places (pf_placed > 0)");
+    }
 
     // the readback bound assert of copy() KIND_PREFETCH
     CHECK(llama_kvq_store::kvq_test_pf_bounds(64, 4, 1, 1024, 8), "64 ids x G4 x L1 within 1024 x 8");

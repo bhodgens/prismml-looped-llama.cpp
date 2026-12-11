@@ -504,6 +504,13 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         buft = b;
         layer_of_il[l.il] = i;
     }
+    // ascending registered-layer list, built once: the pf anchor picks the next
+    // kvq layer at or past il + lead (hybrid models skip linear layers)
+    il_sorted.reserve(ids.size());
+    for (const auto & l : layers) {
+        il_sorted.push_back(l.il);
+    }
+    std::sort(il_sorted.begin(), il_sorted.end());
     G   = (int32_t) (layers[0].k_cache->ne[0]/D);
     dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
@@ -2014,13 +2021,14 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         ggml_format_name(out.trig, "kvq_trig%d-%d", (int) KIND_JOIN, il);
         ggml_backend_sched_set_tensor_backend(sched, out.trig, backend_main);
 
-        // gh #40 (C4): at layer il, trigger the fetch of layer il + lead once
-        // it is armed. The anchor needs the real fused score/topk ids plane:
-        // build the target layer's SCORE_TOPK node here (leaf 03's ctor; il's q
-        // stands in for the early query until the W2 GPU cell), then anchor on it.
-        // An anchor over garbage would abort the plan, so placement stays gated.
-        const int32_t il_t = il + params.lead;
-        const auto it_t = layer_of_il.find(il_t);
+        // gh #40 (C4): at layer il, trigger the fetch of the NEXT kvq layer at
+        // or past il + lead once it is armed. The anchor needs the real fused
+        // score/topk ids plane: build the target layer's SCORE_TOPK node here
+        // (leaf 03's ctor; il's q stands in for the early query until the W2
+        // GPU cell), then anchor on it. An anchor over garbage would abort the
+        // plan, so placement stays gated.
+        const int32_t il_t = kvq_test_pf_target(il_sorted, il, params.lead);
+        const auto it_t = il_t >= 0 ? layer_of_il.find(il_t) : layer_of_il.end();
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
             layer & lt = layers[it_t->second];
             layer_tensors & tt = lt.t;
