@@ -728,6 +728,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   resolves at the live root. The c5b-evidence.md sec.1 line "kvq-audit paths no longer exist" is stale for
   the top-level files (that file carries its own UPDATE 2026-12-10; the live root is canonical for them).
   Still open from #39: docs 7.5 lead line "0 expected conflicts" (CA-35 found 3) - not touched by this row.
+- CA-51 (gh #77 fair-K2V1 128K reconciliation, orchestrator 2026-12-11, evidence: c5b-ruling-pack.md
+  UPDATE 2026-12-11 + master CA-46 + c5b-fair128k.md; docs only, no commit): CANONICAL FAIR 128K ROW =
+  borg R9700 fair128 cell, KLD 0.008762 / top-1 0.9686 / 4110 flips / max margin 11.6001. Reason: same
+  hardware as the f16 reference (no cross-host ulp term), deterministic across repeats - the two borg
+  harnesses (fair-cmp, selfcmp) agree to 4 dp (CA-46) and the ruling pack carries the identical cell.
+  CROSS-CHECKS, not superseded and not canonical: Mac F1 fair base 0.007776 / 0.9717 / 3704 (top-1 and
+  flips stable; KLD column is run-order sensitive - 0.007776 vs 0.005929 on identical --compare runs,
+  c5b-fair128k.md MEASUREMENT NOTE) and Mac F2 SHAPED 0.006862 / 0.9762 / 3124 (BMS-K + sink128 + win256,
+  2.383 b/v = a different codec lever, the shaping fold, NOT the fair tier - do not cite it as fair).
+  Both Mac rows score against a shared cross-machine f16ref, so they are refinements, not the ruling input
+  (c5b-ruling-pack item 3: do not mix machines in one table). Fair-tier host spread: top-1 0.9686 -> 0.9717
+  (0.31 pts); the 0.76-pt spread in gh #77 appears only when the shaped lever is mixed in. Ranking is
+  host-invariant: every fair row breaches top-1 0.98 AND KLD 0.005 (the canonical row is the worst of the
+  three, so the ruling is not row-shopped); 128K K2-only 0.9786 also misses the 0.98 bar. C5b THRESHOLDS
+  UNCHANGED (KLD_MAX 0.005, TOP1_MIN 0.98, MARGIN_MAX 12.0 - owner ruling, not re-opened by this row).
+  Ruling-pack option-2 wording "superseded" for the Mac rows resolves here as cross-check.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
