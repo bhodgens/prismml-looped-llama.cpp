@@ -34,8 +34,8 @@
 
 set -uo pipefail
 
-KLD_MAX_DEFAULT=0.005      # C5b PROVISIONAL (plans/kvq/master.md Contract Amendments)
-TOP1_MIN_DEFAULT=0.99
+KLD_MAX_DEFAULT=0.005      # C5b (plans/kvq/master.md Contract Amendments)
+TOP1_MIN_DEFAULT=0.98      # C5b amended by owner ruling 2026-12-09, option A (was 0.99)
 MARGIN_MAX_DEFAULT=12.0
 
 # ACTIVATION PROOF grep patterns (gate-suite-design.md s1.4), updated for the
