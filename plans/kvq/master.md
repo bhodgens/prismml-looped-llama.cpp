@@ -7,7 +7,7 @@
 - Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
 - Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
   The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
-- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
+- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
   inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
   (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
 
@@ -714,6 +714,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   (3) #55 fit port LANDED ampere @ this push (binary-halving + cliff tests; LSA/presets skipped
   per absent-subsystem rule). (4) #59 SamLookup + #71/#72 fix lanes still running; #71 lane mid-
   edit on kvq-attn-launch.cuh + store (do not touch kvq sources until it reports).
+- CA-50 (orchestrator, gh #39 citation rot 2026-12-10, plans/kvq/master.md @ 769305bcc, evidence: ls of
+  both bundle roots + grep of master.md; docs only, no commit): FROZEN DOCUMENTS REPAIRED. The 2026-12-08
+  home cleanup moved the vendor snapshots, so the three stale citations now name paths that exist on disk:
+  kvq-survey/*, loopedqwen-link-assessment.md and posmask-survey/kvq-algorithm.md ->
+  <repo>/home-archive/2026-12-08-home-cleanup/ (the Meta vendor-snapshot line fixed the same way).
+  ../kvq-findings.md verified present as plans/kvq-findings.md. ROOT RULE for the evidence bundle (issue
+  #39 item 1, one root per class, no mixing): LIVE root = /Users/caimlas/kvq-audit/ for top-level
+  deliverables (24 files, newest 2026-12-10); ARCHIVE root =
+  <repo>/home-archive/2026-12-08-home-cleanup/kvq-audit/ for pre-move originals (00T-preaudit.md,
+  kernel/store digests, design memos) plus band/ and baseline/. Both roots exist on disk; the kvq-audit
+  paths did NOT cease to exist - CA-11's 00T-preaudit.md resolves at the ARCHIVE root, everything newer
+  resolves at the live root. The c5b-evidence.md sec.1 line "kvq-audit paths no longer exist" is stale for
+  the top-level files (that file carries its own UPDATE 2026-12-10; the live root is canonical for them).
+  Still open from #39: docs 7.5 lead line "0 expected conflicts" (CA-35 found 3) - not touched by this row.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
@@ -1051,11 +1065,19 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
-- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
-- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/* (vendor
+  source snapshot, read-only; leaves cite by path, never edit)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md
+  items 1, 4, 5, 9 (capability inventory, claims, integration audit,
   fidelity methodology) - context
-- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md
+  (196-line vendor algorithm doc) - context
 - bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
+- Evidence bundle roots (CA-50, one root per class): top-level audit deliverables LIVE at
+  /Users/caimlas/kvq-audit/ (c5b-evidence.md, wave07-gate-sweep.md, merge-rehearsal.md, ruling packs, lane
+  reports); pre-2026-12-08 originals (00T-preaudit.md, digests, design memos) plus band/ and baseline/ stay
+  at /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-audit/. Both roots
+  exist on disk; cite the live root for new deliverables and never claim the bundle is gone.
 Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
 
 ## Open Questions
