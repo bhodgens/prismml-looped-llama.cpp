@@ -350,6 +350,7 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-smallfit.cpp    LABEL behavior)
+llama_build_and_test(test-smallfit-ctx.cpp LABEL behavior)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 llama_build_and_test(test-ngram-cache-short.cpp LABEL behavior)

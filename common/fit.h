@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <functional>
 #include <vector>
 
 enum common_params_fit_status {
@@ -36,6 +37,18 @@ common_params_fit_status common_fit_params(
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/ceaf6f0b3610240837098e7e575bec6deb680f07
+// Adapted-from-project: llamAmpere (MIT)
+// binary-halving search for the largest aligned context in [lo_ctx, hi_ctx] where fits(ctx) holds.
+// Avoids linear-interpolation cliffs that drop straight to n_ctx_min when memory is non-linear in context size.
+// Returns lo_ctx if even lo_ctx does not fit. When hi_known_fail is true, skips re-probing hi_ctx itself.
+uint32_t common_fit_ctx_binary_search(
+        uint32_t lo_ctx,
+        uint32_t hi_ctx,
+        uint32_t align,
+        const std::function<bool(uint32_t)> & fits,
+        bool hi_known_fail = true);
 
 // print estimated memory to stdout
 void common_fit_print(

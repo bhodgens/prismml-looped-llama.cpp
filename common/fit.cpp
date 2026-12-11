@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cassert>
+#include <cstdlib>
+#include <functional>
 #include <stdexcept>
 #include <cinttypes>
 #include <set>
@@ -26,6 +28,54 @@ enum common_layer_fraction_t {
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// Adapted-from: https://github.com/JakeATX/llamAmpere/commit/ceaf6f0b3610240837098e7e575bec6deb680f07
+// Adapted-from-project: llamAmpere (MIT)
+uint32_t common_fit_ctx_binary_search(
+        uint32_t lo_ctx,
+        uint32_t hi_ctx,
+        uint32_t align,
+        const std::function<bool(uint32_t)> & fits,
+        bool hi_known_fail) {
+    if (align == 0) {
+        align = 1;
+    }
+    if (lo_ctx >= hi_ctx) {
+        return lo_ctx;
+    }
+    if (!fits(lo_ctx)) {
+        return lo_ctx;
+    }
+    uint32_t best = lo_ctx;
+    const uint64_t lo_u_min = (uint64_t(lo_ctx) + align - 1) / align;
+    uint64_t hi_u = uint64_t(hi_ctx) / align;
+    if (hi_known_fail && hi_u * align == uint64_t(hi_ctx)) {
+        if (hi_u == 0) {
+            return best;
+        }
+        --hi_u;
+    }
+    if (lo_u_min > hi_u) {
+        return best;
+    }
+    uint64_t lo_u = lo_u_min;
+    if (lo_u * align > uint64_t(lo_ctx)) {
+        if (!fits(uint32_t(lo_u * align))) {
+            return best;
+        }
+        best = uint32_t(lo_u * align);
+    }
+    while (lo_u < hi_u) {
+        const uint64_t mid = lo_u + (hi_u - lo_u + 1) / 2;
+        if (fits(uint32_t(mid * align))) {
+            lo_u = mid;
+            best = uint32_t(mid * align);
+        } else {
+            hi_u = mid - 1;
+        }
+    }
+    return best;
+}
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const char * path_model,
@@ -422,17 +472,52 @@ static void common_params_fit_impl(
                         }
                     }
                     if (sum_used_target > sum_projected_used_min_ctx) {
-                        // linear interpolation between minimum and maximum context size:
-                        cparams->n_ctx += (n_ctx_max - n_ctx_min_total) * (sum_used_target - sum_projected_used_min_ctx)
-                            / (sum_projected_used - sum_projected_used_min_ctx);
                         // round down context for CUDA backend, keep it divisible by the number of streams:
                         const uint32_t align = 256 * n_streams;
-                        cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % align, n_ctx_min_total);
+                        // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/ceaf6f0b3610240837098e7e575bec6deb680f07
+                        // Adapted-from-project: llamAmpere (MIT)
+                        // fork (FIT-STEP-MIN): opt-in binary-halving search instead of linear interpolation.
+                        // Memory is non-linear in context (FA workspace caps, draft KV); interpolation can
+                        // overshoot straight to n_ctx_min while intermediate contexts would fit cleanly.
+                        if (std::getenv("LLAMA_FIT_CTX_BINSEARCH") != nullptr) {
+                            auto fits_ctx = [&](uint32_t cand) -> bool {
+                                if (cand == n_ctx_min_total) {
+                                    return sum_used_target >= sum_projected_used_min_ctx;
+                                }
+                                cparams->n_ctx = cand;
+                                dmds_t dmds_chk = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+                                add_extra_memory(dmds_chk);
+                                int64_t used = 0;
+                                if (nd == 0) {
+                                    if (dmds_chk.back().mb.total() > INT64_MAX) {
+                                        throw common_params_fit_exception("device memory accounting exceeds the supported size");
+                                    }
+                                    used = int64_t(dmds_chk.back().mb.total());
+                                } else {
+                                    for (size_t id = 0; id < nd; id++) {
+                                        if (dmds_chk[id].mb.total() > INT64_MAX || used > INT64_MAX - int64_t(dmds_chk[id].mb.total())) {
+                                            throw common_params_fit_exception("device memory accounting exceeds the supported total size");
+                                        }
+                                        used += int64_t(dmds_chk[id].mb.total());
+                                    }
+                                }
+                                return sum_used_target >= used;
+                            };
+                            cparams->n_ctx = common_fit_ctx_binary_search(
+                                n_ctx_min_total, n_ctx_max, align, fits_ctx, /*hi_known_fail=*/true);
+                            LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " via binary search\n",
+                                __func__, n_ctx_max, cparams->n_ctx);
+                        } else {
+                            // linear interpolation between minimum and maximum context size:
+                            cparams->n_ctx += (n_ctx_max - n_ctx_min_total) * (sum_used_target - sum_projected_used_min_ctx)
+                                / (sum_projected_used - sum_projected_used_min_ctx);
+                            cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % align, n_ctx_min_total);
 
-                        const int64_t bytes_per_ctx = (sum_projected_used - sum_projected_used_min_ctx) / (n_ctx_max - n_ctx_min_total);
-                        const int64_t memory_reduction = (n_ctx_max - cparams->n_ctx) * bytes_per_ctx;
-                        LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " -> need %" PRId64 " MiB less memory in total\n",
-                            __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
+                            const int64_t bytes_per_ctx = (sum_projected_used - sum_projected_used_min_ctx) / (n_ctx_max - n_ctx_min_total);
+                            const int64_t memory_reduction = (n_ctx_max - cparams->n_ctx) * bytes_per_ctx;
+                            LOG_TRC("%s: context size reduced from %" PRIu32 " to %" PRIu32 " -> need %" PRId64 " MiB less memory in total\n",
+                                __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
+                        }
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                             return;
