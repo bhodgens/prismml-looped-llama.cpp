@@ -980,10 +980,11 @@ int main(int argc, char ** argv) {
     sim_cfg * sim = nullptr;
     if (!strcmp(argv[1], "--compare")) {
         if (argc < 4) {
-            fprintf(stderr, "usage: --compare <a> <b> [--max-kld V] [--min-top1 V]\n");
+            fprintf(stderr, "usage: --compare <a> <b> [--max-kld V] [--min-top1 V] (defaults: C5b 0.005 / 0.98)\n");
             return 2;
         }
-        double max_kld = 1.0, min_top1 = 0.0;
+        // C5b defaults: a bare --compare must never print a vacuous PASS (gh #75)
+        double max_kld = 0.005, min_top1 = 0.98;
         for (int i = 4; i < argc; i++) {
             if (!strcmp(argv[i], "--max-kld") && i + 1 < argc) {
                 max_kld = atof(argv[++i]);
