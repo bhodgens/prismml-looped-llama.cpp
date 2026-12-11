@@ -828,6 +828,22 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   verbosity >= 4, -np 1, and the slot log's n_tokens decides the boundary crossing
   (not file size). Pinned by two test-arg-parser asserts.
 
+- CA-58 (integration step 1 CLOSED + step-9 harness + prefetch fix, 2026-12-11,
+  commits 903a12b20 + artifact /Users/caimlas/kvq-audit/default-off-identity.md):
+  (1) DEFAULT-OFF IDENTITY: PASS - 9/9 run pairs byte-identical (ref binary built at
+  pre-tree efdcad36c in a throwaway clone vs tip ac3e99591, CPU-only, Qwen2.5-0.5B
+  Q8_0 at /Volumes/tmp, 3 prompts x default-verbosity and -lv 4). Only diffs are
+  console chrome (build hash banner, spinner frames, timing footer) normalized per the
+  repo's own run_validation protocol; model text identical everywhere, zero new log
+  lines. (2) PREFETCH ANCHOR FIXED (audit blocker 5): the trigger now targets the
+  first registered kvq layer at or past il+lead instead of the always-linear il+2;
+  dense models degenerate to the old arithmetic; store suite 244/244 CPU, kvq ctest
+  7/7; production proof cell (stat_pf_placed > 0) is the GPU lane's follow-up.
+  (3) STEP-9 HARNESS: scripts/kvq-lcb-step9.sh (CA-17 filler preamble, executed-test
+  grading, activation-proof VOID gates, --self-test green, no GPU). Remaining before
+  merge of the plan: step 9 GPU run itself (needs a 100K+-class host + jobd lease,
+  ETA ~20-40 min/arm at the measured publish-fit rate).
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
