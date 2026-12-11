@@ -116,12 +116,12 @@ public:
         return ub_lo/n_chunk_rows*n_chunk_rows;
     }
 
-    // decode one q8_0 row, the block formula the kernels use
+    // decode one q8_0 row, the block formula the kernels use (block = {f16 d; int8 qs[32]})
     static void kvq_test_dequant_row(const uint8_t * r, int32_t D, float * out) {
         for (int32_t b = 0; b < D/32; b++) {
-            const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)(r + (size_t) b*34 + 32));
+            const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)(r + (size_t) b*34));
             for (int i = 0; i < 32; i++) {
-                out[b*32 + i] = d*(float) ((const int8_t *)(r + (size_t) b*34))[i];
+                out[b*32 + i] = d*(float) ((const int8_t *)(r + (size_t) b*34 + 2))[i];
             }
         }
     }
