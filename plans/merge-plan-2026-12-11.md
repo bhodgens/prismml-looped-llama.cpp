@@ -6,7 +6,7 @@ Main = looped-qwen35. Rehearsal facts verified 2026-12-11 (git merge-tree).
 |---|---|---|---|
 | plan/loopmax | parked | OWNER RULING: do NOT merge (#30 7611845835, two-backend negative). Stays research branch. | N/A by design |
 | plan/sealkv (#27 shaping + #39 docs + #61 drivers + #68 phase 1/2 code) | active: #68 phase-2 child committing to it NOW | wait for phase-2 cells + GO/NO-GO; then single merge into plan/kvq (zero-conflict at 7457efc09; re-run merge-tree at tip). K-side shaping fold is IN per Option-B ruling (#61 7611846401). | queued |
-| plan/kvq | active sibling lane (CA-49 tip; gh26 W2 pending their ruling-validating cell) | Option-B validating cell (K-only 128K rerun, #9 ask 7612972080) must land >=0.98 -> then plan/kvq -> looped-qwen35 merge via CA-35 rehearsed 3-conflict resolution + full gates (ctest kvq+posmask+looped, identity replay, default-off proof) | gated on owner-asked cell |
+| plan/kvq | active sibling lane (CA-49 tip; gh26 W2 pending their ruling-validating cell) | Option-B validating cell (K-only 128K rerun, #9 ask 7612972080) must land >=0.98 -> then plan/kvq -> looped-qwen35 merge. Re-rehearsed 2026-12-11 @cb71ed652: merge-tree vs main = 3 conflict files, SAME count as CA-35 rehearsal (resolutions ready in /Users/caimlas/kvq-audit/merge-rehearsal.md + kvq-reh-resolve.py); includes src/models/qwen35-looped.cpp | gated on owner-asked cell |
 | deck repos (loopedqwen-deck/-x) | refresh child running | separate repos; 'merge' = their commits + no remote configured (local only unless owner asks push) | running |
 | #74 | phase 0 measuring | phase 1-4 are future leaves; nothing to merge yet | running |
 
