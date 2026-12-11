@@ -693,8 +693,7 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   Until fixed: --kvq packed AMD route = output-corrupting past publish boundary; dense-fallback
   == stock q8 is the working configuration (validated bit-exact). Deck slide 6 hardware block
   updated. gh26-style server smoke + V100 kernel lanes still in flight (socrates).
-  NOTE deck slide-6 last edit render-verify pending (approval-gate timeout) - run kv6-verify.js
-  before showing the deck.
+  NOTE deck slide-6 render-verify: DONE 2026-12-11 (kv6-verify.js: 0 clip, 0 errors post final-edit).
 - CA-48 (V100 sm_70 post-#65 verify, lane deleg_7cf41e9d, report /Users/caimlas/kvq-audit/
   v100-post65-report.md): MERGE-SAFE-sm70. Full test-kvq-attn suite arch70 green on the V100
   (15 cases nmse max 7.28e-07 vs 2e-5, repeats + shuffled-page identities 0-diff, streams bitwise);
@@ -706,6 +705,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   ~/git/kvq-eval/v100-tip/build-v100/bin for a follow-up cell. sm_70 never hit the #65 abort
   (96KB opt-in fits); D=256/N=48 unlaunchable on sm_70 too (never claimed). Residual non-blocking:
   lse/topk declined at the sm_70 gate (02b contract).
+- CA-49 (lane batch 2026-12-11): (1) DECK slide 4 W1 rows landed clean (lane verified DOM+render):
+  tg128 15.21+-0.05 r5 @load3.1 build b12424, pp2048 346.76, pp512/4096 marked directional, rows
+  labeled stock/no-MTP vs the 80.2 MTP legacy rows (no conflation). (2) SERVER SMOKE first-ever:
+  RC0 start/health/gen/SIGTERM BUT server default n_parallel=4 -> eligibility REFUSES --kvq
+  'staying dense' silently = gh #73 (--kvq on server today needs -np 1; clamp+warn vs doc at
+  merge-checklist). Posmask-off arms pending in lane detail. #65 server-path validation partial.
+  (3) #55 fit port LANDED ampere @ this push (binary-halving + cliff tests; LSA/presets skipped
+  per absent-subsystem rule). (4) #59 SamLookup + #71/#72 fix lanes still running; #71 lane mid-
+  edit on kvq-attn-launch.cuh + store (do not touch kvq sources until it reports).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
