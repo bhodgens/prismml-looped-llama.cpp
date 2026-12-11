@@ -36,6 +36,17 @@ its correct sense: all ACCEPTED work is in main; everything else has a ruling on
 If owner OVERRIDES (ship the K-tier anyway on capacity grounds): sequence 1-2 above
 stands, with the 0.31x decode number disclosed in docs + #61 amended again.
 
+## #68 PHASE 2 RESULT 2026-12-11: GO (3/4 cells pass, pre-registered bar, code 6451e3474 on plan/sealkv, #68 comment 7616503886)
+R1/R2/R3 meet <=2.5 avg b/v at top-1 >=0.9762 with flips under control; R3 DOMINATES
+plain K2V1 at IDENTICAL total bits (top-1 0.9786 vs 0.9779, -22 flips). R4 (K1 anchor)
+fails honestly (0.9634). Capacity vs Option-B: residual scheme 5.4-6.4 b/v summed at
+T=3 vs Option-B ~30+; storage win requires phase-3 aliasing layout; 128K replay
+mandatory before any ship claim (F1 class died at depth).
+Effect on owner decision: #9 ACK (stop kvq packed route) and #68 phase-3 (residual
+scheme = the capacity program that actually passed quality gates) are now COHERENT,
+not contradictory: stop the 0.31x decode route, redirect the capacity effort to
+residual coding. Report: /Users/caimlas/kvq-audit/loopres-phase2.md.
+
 ## Sequence to "all merged"
 1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq).
 2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7).
