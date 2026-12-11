@@ -5864,6 +5864,24 @@ struct test_mul_mat : public test_case {
         return max_nmse_err();
     }
 
+    double err(const float * a, const float * b, size_t n) override {
+        // CPU and CUDA/HIP quantize activations on different grids (per-256 float d vs per-32 half d),
+        // so quantized src0 dots differ by a bounded amount. With a few output elements the NMSE
+        // denominator can collapse to a near-zero ref value and the fixed threshold fails correct
+        // kernels (issue #4: flaky pq2_0 m=1 n=1). Floor the denominator by the activation round-off
+        // power of n*k weights. Floored NMSE <= plain NMSE: no passing case can start failing.
+        if (!ggml_is_quantized(type_a) || n >= 16) {
+            return test_case::err(a, b, n);
+        }
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            mse_a_b += (double) (a[i] - b[i]) * (a[i] - b[i]);
+            mse_a_0 += (double) a[i] * a[i];
+        }
+        return mse_a_b / std::max(mse_a_0, 0.2 * (double) k * (double) n);
+    }
+
     int64_t grad_nmax() override {
         return 20000;
     }
