@@ -2,17 +2,20 @@
 # sharedprefix-phase0.sh - issue #74 phase 0: measure the cost of the status quo
 # for repeated shared prefixes on qwen35_looped at the ship config (socrates V100).
 #
-# Arms (one server boot per context shape; 16K per slot needs n_ctx_slot>=16K):
+# Arms (one server boot per context shape; ship flags: -ngl 999 -fa off draft-mtp,
+# T=2 via LLAMA_LOOPED_PASSES, -lv 4 so SRV_TRC/SLT_TRC (INFO-level) evidence shows):
 #   p1        --parallel 1 -c 32768 : C1 cold x8, C2 reuse (in-slot LCP + prompt-cache
 #             restore + diff-prefix slot logic), C4 session-file save/erase/restore +
 #             byte-identity, C5 VRAM evidence
-#   p2        --parallel 2 -c 32768 : C3 parallel mixed same-prefix vs all-different
-#             at the real 16K scale (n_ctx_slot 16384 - 16K prefix fits)
-#   p8        --parallel 8 -c 32768 : C3 at max-fit prefix (n_ctx_slot 4096)
+#   p2        --parallel 2 -c 32768 : C3 same-prefix-pair vs all-different-pair walls
+#             at the real 16K scale (n_ctx_slot 16384)
 #   p8x16k    --parallel 8 -c 131072: boot attempt only - documents that 8x16K slots
 #             do not fit on V100 with tenants (gh26 D3 ceiling), failure is data
+#   p8        --parallel 8 -c 32768 : C3 mixed vs all-different at max-fit prefix
+#             (n_ctx_slot 4096 -> ~3.8K-token prefixes)
 #
-# Evidence greps run at -lv 4: SRV_TRC/SLT_TRC are INFO-level (verbosity 4) in this fork.
+# Canonical chat harness (WS51): /v1/chat/completions, temp 0, seed 42. Raw
+# /completion eos-stops after 1 token on this base model (v1 run evidence).
 # Never kills a foreign llama-server; waits the board. Kills only its own pid.
 #
 # Outputs: $SP_OUT/{STATUS,results.tsv,prefix*.txt,server.<arm>.log,driver.<arm>.out,
@@ -23,7 +26,7 @@ set -uo pipefail
 
 BUILD=${SP_BUILD:-$HOME/git/loopmax-eval/build-kvspike}
 MODEL=${SP_MODEL:-$HOME/models/looped-omega0-vendorhead.gguf}
-OUT=${SP_OUT:-$HOME/llm-benchmarks/results/sharedprefix-1211}
+OUT=${SP_OUT:-$HOME/llm-benchmarks/results/sharedprefix-1211b}
 PORT=${SP_PORT_BASE:-45631}
 CTX=${SP_CTX:-32768}
 
@@ -88,7 +91,7 @@ boot_server() {
     note "boot arm=$arm parallel=$par ctx=$ctx"
     env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 nohup "$SERVER_BIN" \
         --model "$MODEL" -ngl 999 -fa off -c "$ctx" --parallel "$par" \
-        --spec-type draft-mtp -lv 4 -b 2048 -ub 2048 \
+        --spec-type draft-mtp --jinja --slots -lv 4 -b 2048 -ub 2048 \
         --host 127.0.0.1 --port "$PORT" --slot-save-path "$SAVE_DIR" \
         >> "$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
@@ -149,6 +152,7 @@ ARM    = os.environ["SP_ARM"]
 BASE   = f"http://127.0.0.1:{PORT}"
 LOG    = f"{OUT}/server.{ARM}.log"
 TSV    = f"{OUT}/results.tsv"
+NGEN   = 32
 
 def log(msg):
     print(f"{time.strftime('%H:%M:%S')} {ARM}: {msg}", flush=True)
@@ -235,11 +239,7 @@ def row(cell, metric, value, note=""):
 def sha(txt):
     return hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:16]
 
-PP_RE = re.compile(r"prompt eval time *= *([0-9.]+) ms */ *([0-9]+) tokens"
-                   r" *\([0-9.]+ ms per token, *([0-9.]+) tokens per second\)")
-
 def n_parallel():
-    # parse boot line: "initializing, n_slots = %d"
     try:
         with open(LOG) as f:
             for line in f:
@@ -251,34 +251,33 @@ def n_parallel():
     return 1
 
 def erase_all():
-    # cheap path: erase every slot id (idempotent), no /slots prompt dumps
     for sid in range(n_parallel()):
         try:
             post(f"/slots/{sid}?action=erase", {}, timeout=120)
         except Exception:
             pass
 
-def completions(prompt, cache, tag, ngen=32):
+def chat(prompt, cache, tag, ngen=NGEN):
     off = logsize()
-    payload = {"prompt": prompt, "temperature": 0, "seed": 42,
-               "max_tokens": ngen, "n_predict": ngen, "cache": cache, "stream": False}
-    d, wall = post("/completion", payload)
+    payload = {"messages": [{"role": "user", "content": prompt}],
+               "temperature": 0, "seed": 42, "max_tokens": ngen,
+               "cache": cache, "stream": False}
+    d, wall = post("/v1/chat/completions", payload)
     delta = newlog(off)
-    text = d.get("content", "")
-    m = None
-    for line in delta.splitlines():
-        mm = PP_RE.search(line)
-        if mm:
-            m = mm.group(1), mm.group(2), mm.group(3)
-    pp_ms, pp_n, pp_tps = m if m else ("-", "-", "-")
-    cached = d.get("tokens_cached", -1)
-    evaluated = d.get("tokens_evaluated", -1)
+    ch = d["choices"][0]["message"]
+    # reasoning models land text in reasoning_content first; hash both
+    text = (ch.get("content") or "") + "\n" + (ch.get("reasoning_content") or "")
+    t = d.get("timings", {})
+    u = d.get("usage", {})
+    cached_tok = u.get("prompt_tokens_details", {}).get("cached_tokens", -1)
     row(tag, "result", f"wall_s={wall:.1f}",
-        f"pp_ms={pp_ms} pp_tokens={pp_n} pp_tps={pp_tps} tokens_cached={cached} "
-        f"tokens_evaluated={evaluated} id_slot={d.get('id_slot','?')} out_sha={sha(text)}")
+        f"prompt_n={t.get('prompt_n','?')} prompt_ms={t.get('prompt_ms','?')} "
+        f"prompt_tps={t.get('prompt_per_second','?')} cache_n={t.get('cache_n','?')} "
+        f"cached_tokens={cached_tok} predicted_n={t.get('predicted_n','?')} "
+        f"tg_tps={t.get('predicted_per_second','?')} id_slot={d.get('id_slot','?')} out_sha={sha(text)}")
     for mk in ("selected slot", "found better prompt", "failed to load prompt",
-               "clearing prompt", "reusing chunk", "selected slot by LRU",
-               "prompt processing, n_tokens", "after context reuse"):
+               "clearing prompt", "reusing chunk", "after context reuse",
+               "copying shared prompt", "copying state to child"):
         for line in delta.splitlines():
             if mk in line:
                 row(tag, "logmarker", "HIT", line.strip()[:220])
@@ -299,27 +298,39 @@ def c1_cold():
     for i in range(8):
         erase_all()
         time.sleep(1)
-        completions(P1 + SUF, False, f"{ARM}.C1.cold{i}")
+        chat(P1 + SUF, False, f"{ARM}.C1.cold{i}")
 
 def c2_same_twice():
     erase_all()
-    completions(P1 + SUF, True, f"{ARM}.C2.r1-first-cold")
-    completions(P1 + SUF, True, f"{ARM}.C2.r2-same-again")
+    time.sleep(1)
+    chat(P1 + SUF, True, f"{ARM}.C2.r1-first-cold")
+    chat(P1 + SUF, True, f"{ARM}.C2.r2-same-again")
+    chat(P1 + SUF, True, f"{ARM}.C2.r3-same-third")
 
 def c2_diff_prefix():
-    completions(P2 + SUF, True, f"{ARM}.C2.r3-diff-prefix")
-    completions(P3 + SUF, True, f"{ARM}.C2.r4-more-distinct")
+    chat(P2 + SUF, True, f"{ARM}.C2.r4-diff-prefix")
 
 def c4_session_file():
     prompt = P1 + SUF
     erase_all()
-    ref_text, _, _ = completions(prompt, False, f"{ARM}.C4.inplace-ref")
+    time.sleep(1)
+    ref_text, _, _ = chat(prompt, True, f"{ARM}.C4.inplace-ref")
     slots = get("/slots")
-    filled = [s for s in slots if s.get("prompt")]
+    if not isinstance(slots, list):
+        row(f"{ARM}.C4", "status", "SLOTS-NOT-LIST", json.dumps(slots)[:200])
+        return
+    row(f"{ARM}.C4", "slots_probe", f"n={len(slots)}",
+        json.dumps([{k: s.get(k) for k in ("id", "n_prompt_tokens", "n_prompt_tokens_processed",
+                                           "n_prompt_tokens_cache", "is_processing")} for s in slots])[:240])
+    filled = [s for s in slots if (s.get("n_prompt_tokens") or 0) > 0 and not s.get("is_processing")]
     if not filled:
         row(f"{ARM}.C4", "status", "NO-FILLED-SLOT", "restore cell skipped")
         return
     sid = filled[0]["id"]
+    row(f"{ARM}.C4", "slot_before_save",
+        f"n_prompt={filled[0].get('n_prompt_tokens', -1)}",
+        f"n_processed={filled[0].get('n_prompt_tokens_processed', -1)} "
+        f"n_cache={filled[0].get('n_prompt_tokens_cache', -1)}")
     try:
         d, t_save = post(f"/slots/{sid}?action=save", {"filename": f"gh74p0-{ARM}.bin"})
         row(f"{ARM}.C4", "save", f"{t_save:.2f}s", json.dumps(d)[:200])
@@ -330,18 +341,22 @@ def c4_session_file():
     row(f"{ARM}.C4", "save_bytes", os.path.getsize(fp) if os.path.exists(fp) else -1, "")
     erase_all()
     time.sleep(1)
+    off = logsize()
     try:
         d, t_restore = post(f"/slots/{sid}?action=restore", {"filename": f"gh74p0-{ARM}.bin"})
         row(f"{ARM}.C4", "restore", f"{t_restore:.2f}s", json.dumps(d)[:200])
     except urllib.error.HTTPError as e:
         row(f"{ARM}.C4", "restore", f"HTTP-{e.code}", e.read().decode()[:200])
         return
+    row(f"{ARM}.C4", "restore_log", newlog(off).strip()[:220].replace("\n", " | "), "")
     slots2 = get("/slots")
     for s in slots2:
         if s.get("id") == sid:
-            row(f"{ARM}.C4", "slot_after_restore", f"n_prompt={len(s.get('prompt',''))}",
-                f"generated={len(s.get('generated',''))}")
-    text, _, wall = completions(prompt, True, f"{ARM}.C4.post-restore-call")
+            row(f"{ARM}.C4", "slot_after_restore",
+                f"n_prompt={s.get('n_prompt_tokens', -1)}",
+                f"n_processed={s.get('n_prompt_tokens_processed', -1)} "
+                f"has_prompt={bool(s.get('prompt'))}")
+    text, _, wall = chat(prompt, True, f"{ARM}.C4.post-restore-call")
     same = sha(text) == sha(ref_text)
     row(f"{ARM}.C4", "byte_identity", "PASS" if same else "FAIL",
         f"ref={sha(ref_text)} restored={sha(text)} call_wall={wall:.1f}s")
@@ -351,7 +366,7 @@ def c4_session_file():
 
 def c3_parallel():
     if ARM == "p2":
-        # P=2: same-prefix x2 vs two-distinct-prefix x2 (wall-time pair at 16K scale)
+        # P=2 at real 16K scale: same-prefix pair vs two-distinct-prefix pair
         sets = [("p2-all-same", [P1, P1]),
                 ("p2-all-diff", [P1, P2])]
     elif ARM == "p8":
@@ -364,25 +379,27 @@ def c3_parallel():
         time.sleep(2)
         procs, t0 = [], time.time()
         for i, p in enumerate(prompts):
-            payload = json.dumps({"prompt": p + SUF, "temperature": 0, "seed": 42,
+            payload = json.dumps({"messages": [{"role": "user", "content": p + SUF}],
+                                  "temperature": 0, "seed": 42,
                                   "max_tokens": 16, "cache": True, "stream": False})
             procs.append(subprocess.Popen(
                 ["curl", "-s", "--max-time", "2400", "-H", "Content-Type: application/json",
-                 "-d", payload, f"{BASE}/completion", "-o", f"{OUT}/c3.{ARM}.{name}.{i}.json"],
+                 "-d", payload, f"{BASE}/v1/chat/completions",
+                 "-o", f"{OUT}/c3.{ARM}.{name}.{i}.json"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         for pr in procs:
             pr.wait()
         wall = time.time() - t0
-        ok, shas = 0, []
+        ok, pns = 0, []
         for i in range(len(prompts)):
             try:
                 d = json.load(open(f"{OUT}/c3.{ARM}.{name}.{i}.json"))
-                if "content" in d:
+                if "choices" in d:
                     ok += 1
-                    shas.append(sha(d["content"]))
+                    pns.append(d.get("timings", {}).get("prompt_n", "?"))
             except Exception:
                 pass
-        row(f"{ARM}.C3.{name}", "wall_s", f"{wall:.1f}", f"ok={ok}/{len(prompts)} outs={','.join(shas)}")
+        row(f"{ARM}.C3.{name}", "wall_s", f"{wall:.1f}", f"ok={ok}/{len(prompts)} prompt_n={','.join(map(str, pns))}")
 
 RUNNERS = {
     "C1": c1_cold, "C2same": c2_same_twice, "C2diff": c2_diff_prefix,
@@ -402,22 +419,19 @@ log("driver done")
 PYEOF
 
 # ---------- arms ----------
-echo "RUNNING arm-p1" > "$OUT/STATUS"
-run_arm p1 1 "$CTX" 16000 "C1,C2same,C2diff,C4"
+# SP_ARMS restricts the run (e.g. "p1" for a C4 retry); cells CSV comes per-arm below.
+ARMS=${SP_ARMS:-p1,p2,p8x16k,p8}
+arm_run() { [ -z "${SP_ARMS:-}" ] || [[ ",$ARMS," == *",$1,"* ]]; }
 
-echo "RUNNING arm-p2" > "$OUT/STATUS"
-run_arm p2 2 "$CTX" 16000 "C3"
-
-echo "RUNNING arm-p8x16k-bootattempt" > "$OUT/STATUS"
-run_arm p8x16k 8 131072 16000 "NONE"      # expected OOM/fit-fail = capacity evidence
-
-echo "RUNNING arm-p8" > "$OUT/STATUS"
-run_arm p8 8 "$CTX" 3800 "C3"
+if arm_run p1; then echo "RUNNING arm-p1" > "$OUT/STATUS"; run_arm p1 1 "$CTX" 16000 "${SP_P1_CELLS:-C1,C2same,C2diff,C4}"; fi
+if arm_run p2; then echo "RUNNING arm-p2" > "$OUT/STATUS"; run_arm p2 2 "$CTX" 16000 "C3"; fi
+if arm_run p8x16k; then echo "RUNNING arm-p8x16k-bootattempt" > "$OUT/STATUS"; run_arm p8x16k 8 131072 16000 "NONE"; fi
+if arm_run p8; then echo "RUNNING arm-p8" > "$OUT/STATUS"; run_arm p8 8 "$CTX" 3800 "C3"; fi
 
 # ---------- C5: post-hoc VRAM/checkpoint extraction ----------
 {
     echo "== C5 vram/checkpoint evidence"
-    for arm in p8x16k p1 p2 p8; do
+    for arm in p1 p2 p8x16k p8; do
         echo "-- arm=$arm"
         grep -m2 -A3 "memory breakdown" "$OUT/server.$arm.log" 2>/dev/null | head -8
         grep -m1 "initializing, n_slots" "$OUT/server.$arm.log" 2>/dev/null
@@ -426,7 +440,13 @@ run_arm p8 8 "$CTX" 3800 "C3"
     done
 } >> "$OUT/results.tsv" 2>&1
 
-if grep -qE "\.C1\.cold7" "$OUT/results.tsv"; then
+RCBAD=0
+for r in "$OUT"/driver.*.rc; do
+    [[ -f "$r" ]] || continue
+    v=$(cat "$r")
+    [[ "$v" == "skip" || "$v" == "0" ]] || RCBAD=1
+done
+if [[ $RCBAD -eq 0 ]] && grep -qE "\.C1\.cold7|\.C4\.|\.C3\." "$OUT/results.tsv"; then
     echo "DONE" > "$OUT/STATUS"
 else
     echo "FAILED:core-cells-missing" > "$OUT/STATUS"
