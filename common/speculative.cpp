@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "speculative-hybrid-ngram.h"
+#include "speculative-sam.h"
 #include "sampling.h"
 
 #include <chrono>
@@ -4014,6 +4015,11 @@ struct common_speculative {
     std::vector<common_spec_hybrid_ngram_state> hybrid_ngram_state; // [n_seq]
     common_speculative_impl *                   hybrid_ngram_impl = nullptr;
 
+    // SAM exact draft relay (--spec-sam, LLAMA_SPEC_SAM), see speculative-sam.h
+    common_spec_sam_params                      sam;
+    std::vector<common_spec_sam_state>          sam_state; // [n_seq]
+    common_speculative_impl *                   sam_impl = nullptr;
+
     // MMVQ 8-row sweet spot relay span cap (drafts; +anchor = <=8 rows on RS targets); -1 = off.
     // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/d0f8f3f3
     int32_t                                     mmvq_ngram_cap = -1;
@@ -4175,6 +4181,37 @@ int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * sp
         }
     }
     return 0;
+}
+
+// SAM exact draft relay: same lead set as the hybrid relay (built-in MTP).
+// Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0)
+static int32_t g_common_spec_sam_setting = -1; // -1 = auto (env), 0 = off, 1 = on
+
+void common_speculative_set_sam_setting(int32_t value) {
+    g_common_spec_sam_setting = value;
+}
+
+int32_t common_speculative_get_sam_setting() {
+    return g_common_spec_sam_setting;
+}
+
+static bool common_speculative_sam_ok(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+}
+
+bool common_speculative_sam_enabled(const common_params_speculative * spec) {
+    if (spec == nullptr || spec->has_synth()) {
+        return false;
+    }
+    if (!common_spec_sam_params::resolve_enabled(common_speculative_get_sam_setting())) {
+        return false;
+    }
+    for (auto t : spec->types) {
+        if (common_speculative_sam_ok(t)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool common_spec_mmvq_sweet_spot_enabled() {
@@ -4668,6 +4705,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .hybrid_ngram = */ {},
         /* .hybrid_ngram_state = */ {},
         /* .hybrid_ngram_impl  = */ nullptr,
+        /* .sam = */ {},
+        /* .sam_state = */ {},
+        /* .sam_impl  = */ nullptr,
     });
 
     // hybrid 4-gram prompt-lookup relay: engages ahead of the first compatible neural drafter
@@ -4696,6 +4736,32 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                     hcfg.rs_wide ? "on" : "off", n_seq);
         } else {
             SPC_INF("%s", "hybrid 4-gram relay (--spec-hybrid-ngram): not engaged (no compatible neural drafter)\n");
+        }
+    }
+
+    // SAM exact draft relay: suffix-automaton lookup ahead of the hybrid relay / built-in MTP.
+    // Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0) csrc/metal/sam_lookup.hpp + Wave 24C spans
+    if (!params.has_synth() && common_speculative_sam_enabled(&params)) {
+        for (auto & impl : result->impls) {
+            if (common_speculative_sam_ok(impl->type)) {
+                result->sam_impl = impl.get();
+                break;
+            }
+        }
+        if (result->sam_impl != nullptr) {
+            const auto scfg = common_spec_sam_params::from_env(common_speculative_get_sam_setting());
+            result->sam = scfg;
+            result->sam_state.assign(n_seq, common_spec_sam_state());
+            for (auto & ss : result->sam_state) {
+                ss.reset();
+            }
+            SPC_INF("sam relay (--spec-sam): ENGAGED (drafter %s, min_match=%d, graft=%d..%d (k_max %d), bypass>=%d, "
+                    "k_start=%d, k_step=%d, k_max=%d, cool=%d, slots=%u)\n",
+                    common_speculative_type_to_str(result->sam_impl->type).c_str(),
+                    scfg.min_match, scfg.graft_min, scfg.bypass_min - 1, scfg.graft_k_max, scfg.bypass_min,
+                    scfg.k_start, scfg.k_step, scfg.k_max, scfg.cool_base, n_seq);
+        } else {
+            SPC_INF("%s", "sam relay (--spec-sam): not engaged (no compatible neural drafter)\n");
         }
     }
 
@@ -4764,6 +4830,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     if (seq_id >= 0 && seq_id < (llama_seq_id) spec->hybrid_ngram_state.size()) {
         spec->hybrid_ngram_state[seq_id].reset();
     }
+    if (seq_id >= 0 && seq_id < (llama_seq_id) spec->sam_state.size()) {
+        spec->sam_state[seq_id].reset();
+    }
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
@@ -4811,6 +4880,62 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             return;
+        }
+    }
+
+    // SAM exact draft relay: per-slot suffix automaton over prompt+history; collision-free
+    // longest-suffix matches (>=3) with Wave 24C graft (4..11) / bypass (>=12) spans and AIMD
+    // sizing from #44. Runs ahead of the hybrid 4-gram relay; on hit, point-mass verify and
+    // skip the neural drafter, same correctness argument as #44 (hits are exact continuations).
+    // Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0)
+    if (spec->sam_impl != nullptr && spec->sam.enabled) {
+        bool any_hit = false;
+
+        for (size_t i = 0; i < dparams.size() && i < spec->sam_state.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            auto & ss = spec->sam_state[i];
+            ss.active_n = 0;
+            if (dp.prompt == nullptr) {
+                continue;
+            }
+            // span cap = SAM k_max, clamped by the drafter's per-round n_max so the verify
+            // batch never exceeds what the neural-draft path already supports.
+            // in-place rollback cap reused from the #44 relay wiring.
+            int32_t cap = spec->sam.k_max;
+            if (dp.n_max > 0) {
+                cap = std::min(cap, dp.n_max);
+            }
+            int32_t rs_cap = dp.n_hybrid_ngram_rs_cap;
+            if (spec->mmvq_ngram_cap > 0 && (rs_cap < 0 || rs_cap > spec->mmvq_ngram_cap)) {
+                rs_cap = spec->mmvq_ngram_cap;
+            }
+            llama_tokens span = ss.propose(spec->sam, dp.prompt->data(), (int32_t) dp.prompt->size(),
+                    dp.id_last, cap, rs_cap);
+            if (!span.empty()) {
+                *dp.result = std::move(span);
+                if (dp.result_q) {
+                    dp.result_q->clear(); // point-mass verify: exact target distribution at any temperature
+                }
+                dp.drafting = false;
+                spec->impl_last[i] = spec->sam_impl;
+                ss.on_draft((int32_t) dp.result->size());
+                any_hit = true;
+            }
+        }
+
+        if (any_hit) {
+            int n_drafting = 0;
+            for (auto & dp : dparams) {
+                if (dp.drafting) {
+                    n_drafting++;
+                }
+            }
+            if (n_drafting == 0) {
+                return;
+            }
         }
     }
 
@@ -4950,6 +5075,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             spec->hybrid_ngram_state[seq_id].on_accept(spec->hybrid_ngram, n_accepted);
         }
 
+        // sam relay: same scoring as the hybrid relay (see speculative-sam.h)
+        const bool sam_round = seq_id >= 0 && seq_id < (llama_seq_id) spec->sam_state.size() &&
+                spec->sam_state[seq_id].active_n > 0;
+        if (sam_round) {
+            spec->sam_state[seq_id].on_accept(spec->sam, n_accepted);
+        }
+
         if (impl->n_acc_tokens_per_pos.size() < n_accepted) {
             impl->n_acc_tokens_per_pos.resize(n_accepted, 0);
         }
@@ -5025,6 +5157,20 @@ void common_speculative_print_stats(const common_speculative * spec) {
                     i, hs.n_lookups, hs.n_hits, hs.n_rounds, hs.n_gen, hs.n_acc,
                     hs.n_gen > 0 ? 100.0 * (double) hs.n_acc / (double) hs.n_gen : 0.0,
                     hs.n_full, hs.n_poor, hs.n_cooled, hs.max_k);
+        }
+    }
+
+    // Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0)
+    for (size_t i = 0; i < spec->sam_state.size(); ++i) {
+        const auto & ss = spec->sam_state[i];
+        if (ss.n_lookups > 0 || ss.n_rounds > 0) {
+            SPC_INF("statistics sam-relay: seq = %zu, #lookups = %" PRIu64 ", #hits = %" PRIu64
+                    " (graft = %" PRIu64 ", bypass = %" PRIu64 "), #rounds = %" PRIu64
+                    ", #gen tokens = %" PRIu64 ", #acc tokens = %" PRIu64 " (%.1f%%), #full spans = %" PRIu64
+                    ", #poor spans = %" PRIu64 ", #cooled = %" PRIu64 ", max K = %d\n",
+                    i, ss.n_lookups, ss.n_hits, ss.n_graft, ss.n_bypass, ss.n_rounds, ss.n_gen, ss.n_acc,
+                    ss.n_gen > 0 ? 100.0 * (double) ss.n_acc / (double) ss.n_gen : 0.0,
+                    ss.n_full, ss.n_poor, ss.n_cooled, ss.max_k);
         }
     }
 

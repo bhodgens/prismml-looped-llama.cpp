@@ -4450,6 +4450,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.hybrid_ngram = value ? 1 : 0;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HYBRID_NGRAM"));
+    // SAM exact draft relay: suffix-automaton lookup ahead of the hybrid relay / built-in MTP.
+    // Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0)
+    add_opt(common_arg(
+        {"--spec-sam"},
+        {"--no-spec-sam"},
+        "suffix-automaton exact draft relay ahead of hybrid 4-gram/MTP drafts: per-slot isolated "
+        "SAM with collision-free longest-suffix matching (>=3), graft (4..11) / bypass (>=12) spans, "
+        "AIMD sizing, cooldown, and exact target verification "
+        "(LLAMA_SPEC_SAM=0/1; default: off)",
+        [](common_params & /*params*/, bool value) {
+            common_speculative_set_sam_setting(value ? 1 : 0);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SAM"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

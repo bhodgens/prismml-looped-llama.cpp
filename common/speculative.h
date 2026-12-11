@@ -31,6 +31,15 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // Adapted-from: https://github.com/JakeATX/llamAmpere/commit/4d3a0f30
 int32_t common_speculative_hybrid_ngram_max(const common_params_speculative * spec);
 
+// SAM exact draft relay (--spec-sam / LLAMA_SPEC_SAM, see speculative-sam.h): default off.
+// The CLI setting is owned here (-1 = auto/env, 0 = off, 1 = on) since common_params_speculative
+// is not extended on this lane. Adapted-from: https://github.com/chenwainuo/qwen4_fast (Apache-2.0)
+void    common_speculative_set_sam_setting(int32_t value);
+int32_t common_speculative_get_sam_setting();
+
+// true if the SAM relay is enabled (opt-in flag/env) with a compatible neural drafter
+bool common_speculative_sam_enabled(const common_params_speculative * spec);
+
 // drafter types that tighten the relay cold match to 16 at >= 32K depth
 bool common_speculative_hybrid_ngram_deep_cold_16(common_speculative_type type);
 

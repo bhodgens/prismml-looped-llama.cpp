@@ -356,6 +356,7 @@ llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 llama_build_and_test(test-ngram-cache-short.cpp LABEL behavior)
 llama_build_and_test(test-spec-hybrid-ngram.cpp LABEL behavior)
 llama_build_and_test(test-spec-mmvq-sweet.cpp LABEL behavior)
+llama_build_and_test(test-spec-sam.cpp LABEL behavior)
 # Shared-library allocation interposition is validated on Linux.
 if (NOT BUILD_SHARED_LIBS OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     llama_build_and_test(test-ngram-cache-draft.cpp LABEL behavior)
