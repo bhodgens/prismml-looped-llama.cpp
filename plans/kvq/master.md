@@ -315,7 +315,7 @@ kvq precedent at :466-470.
 ## Completion Tracking Table
 | doc | status | commit |
 |---|---|---|
-| 00T | REVIEWED - harness v3; sim fixes 08d153d54 + 34fe6faf6 + 9ea8423c4 (rewrite reaches attention, verified); C5b confirmation sim re-running on SOCRALES (borg parked) - lane deleg_9859bea7 | 256696a3a + 9ea8423c4 |
+| 00T | REVIEWED - harness v3 (08d153d54 + 34fe6faf6 + 9ea8423c4); C5b FINAL - owner ruling option A 2026-12-09, band sims published (CA-30/CA-42/CA-46); harness codes K only (CA-39) | 256696a3a + 9ea8423c4 |
 | 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
 | 02a | REVIEWED + COMMITTED (665c2fef3 + validator fix f751ea2e7 + CA-26); F4 EXECUTED on sm_86 (RTX 3060): 15 cases nmse<=7.3e-7, bitwise determinism, LSE/TOPK/streams green; V100 decline proven by execution | 665c2fef3 |
 | 02b | REVIEWED + COMMITTED (f74e4ffd8); F5 V100 runtime green: 17 cases NMSE<=7.3e-7, 30/30 bitwise + page identity; 2 determinism bugs found+fixed; coarse dominates (V100 = VRAM-tier perf leg) | f74e4ffd8 |
@@ -374,17 +374,17 @@ leaves; never dispatch two leaves that own the same file; remote leaves carry th
 Test leaves: 00T (band harness + stubs; RED-BY-API acceptable, record mode per assertion).
 | # | Feature (from plan) | Source | Unit tests | E2E tests | Status |
 |---|---|---|---|---|---|
-| F1 | C1 op + C1b params + enum append-last | 01 | test-kvq-codec case1-3 (API present, set/get, build validation) | - | PENDING |
-| F2 | C2 pack/tab roundtrip exact | 01 | test-kvq-codec case4-7 (bits 0..8, nwk/nwv edges, NO_VGAIN) | - | PENDING |
-| F3 | C3 CPU codec vs fit math | 00T/01 | test-kvq-codec case8-10 (gram/eigh/alloc_bits on synthetic) | - | PENDING |
-| F4 | CUDA sm_80+ fused attention == CPU ref | 02a | test-kvq-attn (D 128/256, L 1..8, resident+tail mix) | - | PENDING |
-| F5 | CUDA sm_70 SIMT == CPU ref | 02b | test-kvq-attn sm70 cells | - | PENDING |
-| F6 | C4 flags/eligibility/kill switch | 03 | test-llama-kvq-eligibility table (12 rows incl. env, T>=2 refusal) | kvq-parity.sh | PENDING |
-| F7 | Host tier: write-through, LRU, prefetch | 04 | test-kvq-store (eviction order, sink pinning, dedup) | parity.sh repeated requests | PENDING |
-| F8 | Looped T>=2 policy (gate or redesign) | 05 | test-looped-config kvq rows | 05 matrix | PENDING |
-| F9 | HIP parity | 06 | test-kvq-attn hip cells | 07 perf cells | PENDING |
-| F10 | Quality band + default-off identity | 00T/07 | test-kvq-quality-band | kvq-perf.sh + WS47 combo | PENDING |
-Statuses: PENDING | DELTA (mismatch, resolution in progress) | VALIDATED
+| F1 | C1 op + C1b params + enum append-last | 01 | test-kvq-codec case1-3 (API present, set/get, build validation) | - | VALIDATED |
+| F2 | C2 pack/tab roundtrip exact | 01 | test-kvq-codec case4-7 (bits 0..8, nwk/nwv edges, NO_VGAIN) | - | VALIDATED |
+| F3 | C3 CPU codec vs fit math | 00T/01 | test-kvq-codec case8-10 (gram/eigh/alloc_bits on synthetic) | - | VALIDATED |
+| F4 | CUDA sm_80+ fused attention == CPU ref | 02a | test-kvq-attn (D 128/256, L 1..8, resident+tail mix) | - | PARTIAL - no run at this tip (CUDA host needed) |
+| F5 | CUDA sm_70 SIMT == CPU ref | 02b | test-kvq-attn sm70 cells | - | PARTIAL - no run at this tip (CA-48 run predates it) |
+| F6 | C4 flags/eligibility/kill switch | 03 | test-llama-kvq-eligibility table (12 rows incl. env, T>=2 refusal) | kvq-parity.sh | VALIDATED |
+| F7 | Host tier: write-through, LRU, prefetch | 04 | test-kvq-store (eviction order, sink pinning, dedup) | parity.sh repeated requests | PARTIAL - 236/236 CPU, GPU units skipped, prefetch unreachable (CA-52) |
+| F8 | Looped T>=2 policy (gate or redesign) | 05 | test-looped-config kvq rows | 05 matrix | PARTIAL - kvq-on arm is the CA-7 refusal |
+| F9 | HIP parity | 06 | test-kvq-attn hip cells | 07 perf cells | PARTIAL - no run at this tip |
+| F10 | Quality band + default-off identity | 00T/07 | test-kvq-quality-band | kvq-perf.sh + WS47 combo | MISSING - test source absent |
+Statuses: PENDING | DELTA (mismatch, resolution in progress) | VALIDATED | PARTIAL | MISSING (audit 2026-12-11, CA-52)
 Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
@@ -744,6 +744,21 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   three, so the ruling is not row-shopped); 128K K2-only 0.9786 also misses the 0.98 bar. C5b THRESHOLDS
   UNCHANGED (KLD_MAX 0.005, TOP1_MIN 0.98, MARGIN_MAX 12.0 - owner ruling, not re-opened by this row).
   Ruling-pack option-2 wording "superseded" for the Mac rows resolves here as cross-check.
+- CA-52 (completion audit 2026-12-11, .hermes/worktrees/kvq-fix/.scratch/kvq-completion-audit.md,
+  read-only lane, HEAD c6b075025): VERDICT NO-GO for declaring the plan complete. Leaves: 4 COMPLETE
+  (01/02a/02b/03), 1 COMPLETE-as-ruled (05), 4 PARTIAL (00T row was stale, 04 prefetch inert, 06
+  code-complete with F9 unrun here, 07 ship runs open). Test gates: 4 VALIDATED (F1/F2/F3/F6), 5
+  PARTIAL (no run at this tip), 1 MISSING (F10 test-kvq-quality-band has no source). Integration
+  steps: 4 done (2/7/8/10), 3 partial, 3 unrun (1 default-off identity, 3 host re-runs, 9 LCB n=20
+  with kvq). All seven contracts have code; zero contract gaps. Blockers: (1) packed route corrupts
+  output (gh #71/#72 unfixed, dense-fallback is the only working config), (2) perf 0.31x vs the
+  1.15x bar (CA-45), (3) C5b fails at 128K on every protocol, (4) step 1 unrun, (5) prefetch never
+  fires for this model (lead-2 target is always a linear layer, store.cpp:2023), (6) F10 absent and
+  no host run at this tip, (7) step 9 never ran, (8) gate bookkeeping untrustworthy (matrix stale,
+  parity script on the 0.99 bar, compare tool prints vacuous PASS, docs 7.5 stale, pool data race
+  gh #76). Matrix rows and docs 7.5 corrected in this commit; items 6/8's remaining parts are code
+  or artifact work and stay open.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated

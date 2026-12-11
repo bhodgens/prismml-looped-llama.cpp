@@ -585,9 +585,12 @@ ruling above (HOLD), not missing code.
 
 ### 7.5 kvq upstream/rebase surface (R4; facts: /Users/caimlas/kvq-audit/rebase-surface.md, 2026-12-05, CA-15)
 
-- kvq -> looped-qwen35: 0 expected conflicts. The kvq base (efdcad36c) is 4 commits
-  behind the looped tip and none of the 4 touch kvq-owned files. This is the throwaway
-  merge target per R4.
+- kvq -> looped-qwen35: 3 conflicts, 1 hunk each (docs/looped-deployment.md,
+  plans/kvq/master.md, src/models/qwen35-looped.cpp), measured 2026-12-11 on
+  looped-qwen35 5519195a6 vs plan/kvq 769305bcc. The looped tip is now 69 commits past
+  the merge base and none of them add kvq symbols. Resolution: take the plan side for
+  master.md and qwen35-looped.cpp, keep the newer posmask gate block here and append
+  the kvq section. Supersedes the earlier "0 expected conflicts" line.
 - kvq -> upstream/prism directly: that is a FULL FORK MERGE, not a kvq rebase (the fork
   is 70 commits ahead of upstream's merge-base, ~25 shared files diverged; the posmask
   fattn.cu hook against upstream's 17-commits-per-60-days edit history is the expensive
