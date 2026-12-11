@@ -72,8 +72,10 @@ bool posmask_ubatch_text_only(const llama_ubatch & ubatch) {
 
 // kvq (plans/kvq C4): normative eligibility predicate. env kill-switch uses the
 // same static-once getenv-presence pattern as posmask above.
+// gh #78: takes llama_hparams (not llama_model) so the graph builders can re-run
+// the same predicate with their live cparams at build time.
 bool llama_graph_kvq_eligible(const llama_cparams & cparams,
-                              const llama_model & model,
+                              const llama_hparams & hparams,
                               ggml_backend_dev_t dev) {
     // default-OFF doctrine: no flag, no kvq anywhere
     if (!cparams.kvq.enabled) {
@@ -103,12 +105,14 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
         return false;
     }
 
-    // CA-7 surprise 1: T>=2 replay is refused until leaf 05's redesign
+    // CA-7 surprise 1 / gh #78: T>=2 replay is refused until leaf 05's redesign.
+    // callers must feed live cparams: the looped graph ctor overwrites
+    // loop_passes after store registration (see llm_graph_context::kvq_active).
     if (cparams.loop_passes != 1) {
         return false;
     }
 
-    const uint32_t hd = model.hparams.n_embd_head_k();
+    const uint32_t hd = hparams.n_embd_head_k();
     if (hd != 128 && hd != 256) {
         return false;
     }
@@ -123,6 +127,18 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
     }
 
     return true;
+}
+
+// gh #78: the build_attn_mha gate of the packed branch, exported for the F6 table
+// test. build_attn_mha must call this with its LIVE cparams - the store is
+// registered at context init (loop_passes == 1) and the looped graph ctor
+// mutates cparams.loop_passes afterwards, so an init-time eligibility result is
+// stale by build time. A registered store alone never enables the packed path.
+bool llama_graph_kvq_build_gate(const llama_cparams & cparams,
+                                const llama_hparams & hparams,
+                                ggml_backend_dev_t dev,
+                                bool store_registered) {
+    return store_registered && llama_graph_kvq_eligible(cparams, hparams, dev);
 }
 
 void llm_graph_input_posmask::set_input(const llama_ubatch * ubatch) {
@@ -3331,7 +3347,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // fallback) for the invariance cells.
     const bool kvq_ring_override = kvq_store != nullptr && kvq_store->ring_tier() &&
             getenv("LLAMA_KVQ_DENSE_FALLBACK") == nullptr;
-    if (kvq_active() != nullptr && use_flash_attn && (kvq_ring_override || !use_posmask) && !v_trans &&
+    // gh #78: single authoritative gate. The store was registered at context init
+    // with loop_passes == 1; the looped graph ctor mutates cparams.loop_passes
+    // after that, and the gh66 ring override bypasses the other per-build checks.
+    // Re-run the eligibility predicate with the live cparams so T>=2 (or any
+    // other init-time-legal/build-time-illegal state) can never emit packed nodes.
+    const bool kvq_build_eligible = llama_graph_kvq_build_gate(cparams, hparams,
+            kvq_store != nullptr ? kvq_store->device() : nullptr, kvq_store != nullptr);
+    if (!kvq_build_eligible && kvq_store != nullptr && !kvq_store_refused) {
+        kvq_store_refused = true;
+        LLAMA_LOG_INFO("%s: kvq: packed path refused at build (eligibility re-check, loop passes = %d), graph runs dense\n",
+                __func__, (int) cparams.loop_passes);
+    }
+    if (kvq_active() != nullptr && kvq_build_eligible && use_flash_attn && (kvq_ring_override || !use_posmask) && !v_trans &&
             kq_b == nullptr && v_mla == nullptr && sinks == nullptr &&
             k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
             n_stream == 1 && !hparams.attn_soft_cap && !cparams.training) {

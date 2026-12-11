@@ -1046,6 +1046,11 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// kvq (gh #73): clamp n_parallel to 1 when --kvq is on (single-stream contract
+// OQ4); LLAMA_KVQ_FORCE_NP keeps N and the packed path stays dense. exported for
+// the arg-parser test.
+void common_params_kvq_n_parallel_fixup(common_params & params);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
