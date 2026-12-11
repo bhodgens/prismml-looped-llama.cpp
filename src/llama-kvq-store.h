@@ -549,9 +549,18 @@ public:
     // gh #40: the KIND_PREFETCH trigger placement. static inline: the graph path and
     // the CPU unit cell compile the SAME code (no drift), like kvq_test_place_rows.
 
-    // the fetch of target layer il_t is triggered at layer il_t - lead, once armed
+    // gh #40: the fetch of the next kvq layer at or past il + lead places at il,
+    // once armed. lead is a minimum distance: on hybrid models the next kvq
+    // layer can sit farther ahead than il + lead.
     static bool kvq_test_pf_place(int32_t il, int32_t il_t, int32_t lead, int32_t state) {
-        return state >= 1 && il_t == il + lead;
+        return state >= 1 && il_t >= il + lead;
+    }
+
+    // the prefetch target for layer il: the first kvq layer at or past il + lead.
+    // Dense models register every layer, so this is exactly il + lead.
+    static int32_t kvq_test_pf_target(const std::vector<int32_t> & il_sorted, int32_t il, int32_t lead) {
+        const auto it = std::lower_bound(il_sorted.begin(), il_sorted.end(), il + lead);
+        return it == il_sorted.end() ? -1 : *it;
     }
 
     // the readback bound of the callback's topk assert (store.cpp, KIND_PREFETCH)
@@ -748,6 +757,7 @@ private:
 
     std::vector<layer>                   layers;
     std::unordered_map<int32_t, size_t> layer_of_il;
+    std::vector<int32_t>                il_sorted; // registered kvq layers, ascending (pf target lookup)
 
     std::unordered_map<const ggml_tensor *, std::pair<size_t, int>> trig_of; // trigger -> layer index, kind
 

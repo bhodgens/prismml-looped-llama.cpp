@@ -7,7 +7,7 @@
 - Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
 - Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
   The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
-- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
+- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
   inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
   (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
 
@@ -315,7 +315,7 @@ kvq precedent at :466-470.
 ## Completion Tracking Table
 | doc | status | commit |
 |---|---|---|
-| 00T | REVIEWED - harness v3; sim fixes 08d153d54 + 34fe6faf6 + 9ea8423c4 (rewrite reaches attention, verified); C5b confirmation sim re-running on SOCRALES (borg parked) - lane deleg_9859bea7 | 256696a3a + 9ea8423c4 |
+| 00T | REVIEWED - harness v3 (08d153d54 + 34fe6faf6 + 9ea8423c4); C5b FINAL - owner ruling option A 2026-12-09, band sims published (CA-30/CA-42/CA-46); harness codes K only (CA-39) | 256696a3a + 9ea8423c4 |
 | 01 | REVIEWED + COMMITTED (e54241bb8 + CA-4 append c2c5fc5d5); gate tests 10/10 green; C1b frozen in leaf report | e54241bb8 |
 | 02a | REVIEWED + COMMITTED (665c2fef3 + validator fix f751ea2e7 + CA-26); F4 EXECUTED on sm_86 (RTX 3060): 15 cases nmse<=7.3e-7, bitwise determinism, LSE/TOPK/streams green; V100 decline proven by execution | 665c2fef3 |
 | 02b | REVIEWED + COMMITTED (f74e4ffd8); F5 V100 runtime green: 17 cases NMSE<=7.3e-7, 30/30 bitwise + page identity; 2 determinism bugs found+fixed; coarse dominates (V100 = VRAM-tier perf leg) | f74e4ffd8 |
@@ -374,17 +374,17 @@ leaves; never dispatch two leaves that own the same file; remote leaves carry th
 Test leaves: 00T (band harness + stubs; RED-BY-API acceptable, record mode per assertion).
 | # | Feature (from plan) | Source | Unit tests | E2E tests | Status |
 |---|---|---|---|---|---|
-| F1 | C1 op + C1b params + enum append-last | 01 | test-kvq-codec case1-3 (API present, set/get, build validation) | - | PENDING |
-| F2 | C2 pack/tab roundtrip exact | 01 | test-kvq-codec case4-7 (bits 0..8, nwk/nwv edges, NO_VGAIN) | - | PENDING |
-| F3 | C3 CPU codec vs fit math | 00T/01 | test-kvq-codec case8-10 (gram/eigh/alloc_bits on synthetic) | - | PENDING |
-| F4 | CUDA sm_80+ fused attention == CPU ref | 02a | test-kvq-attn (D 128/256, L 1..8, resident+tail mix) | - | PENDING |
-| F5 | CUDA sm_70 SIMT == CPU ref | 02b | test-kvq-attn sm70 cells | - | PENDING |
-| F6 | C4 flags/eligibility/kill switch | 03 | test-llama-kvq-eligibility table (12 rows incl. env, T>=2 refusal) | kvq-parity.sh | PENDING |
-| F7 | Host tier: write-through, LRU, prefetch | 04 | test-kvq-store (eviction order, sink pinning, dedup) | parity.sh repeated requests | PENDING |
-| F8 | Looped T>=2 policy (gate or redesign) | 05 | test-looped-config kvq rows | 05 matrix | PENDING |
-| F9 | HIP parity | 06 | test-kvq-attn hip cells | 07 perf cells | PENDING |
-| F10 | Quality band + default-off identity | 00T/07 | test-kvq-quality-band | kvq-perf.sh + WS47 combo | PENDING |
-Statuses: PENDING | DELTA (mismatch, resolution in progress) | VALIDATED
+| F1 | C1 op + C1b params + enum append-last | 01 | test-kvq-codec case1-3 (API present, set/get, build validation) | - | VALIDATED |
+| F2 | C2 pack/tab roundtrip exact | 01 | test-kvq-codec case4-7 (bits 0..8, nwk/nwv edges, NO_VGAIN) | - | VALIDATED |
+| F3 | C3 CPU codec vs fit math | 00T/01 | test-kvq-codec case8-10 (gram/eigh/alloc_bits on synthetic) | - | VALIDATED |
+| F4 | CUDA sm_80+ fused attention == CPU ref | 02a | test-kvq-attn (D 128/256, L 1..8, resident+tail mix) | - | PARTIAL - no run at this tip (CUDA host needed) |
+| F5 | CUDA sm_70 SIMT == CPU ref | 02b | test-kvq-attn sm70 cells | - | PARTIAL - no run at this tip (CA-48 run predates it) |
+| F6 | C4 flags/eligibility/kill switch | 03 | test-llama-kvq-eligibility table (12 rows incl. env, T>=2 refusal) | kvq-parity.sh | VALIDATED |
+| F7 | Host tier: write-through, LRU, prefetch | 04 | test-kvq-store (eviction order, sink pinning, dedup) | parity.sh repeated requests | PARTIAL - 236/236 CPU, GPU units skipped, prefetch unreachable (CA-52) |
+| F8 | Looped T>=2 policy (gate or redesign) | 05 | test-looped-config kvq rows | 05 matrix | PARTIAL - kvq-on arm is the CA-7 refusal |
+| F9 | HIP parity | 06 | test-kvq-attn hip cells | 07 perf cells | PARTIAL - no run at this tip |
+| F10 | Quality band + default-off identity | 00T/07 | test-kvq-quality-band | kvq-perf.sh + WS47 combo | MISSING - test source absent |
+Statuses: PENDING | DELTA (mismatch, resolution in progress) | VALIDATED | PARTIAL | MISSING (audit 2026-12-11, CA-52)
 Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Contract Amendments
@@ -731,7 +731,67 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   resolves at the live root. The c5b-evidence.md sec.1 line "kvq-audit paths no longer exist" is stale for
   the top-level files (that file carries its own UPDATE 2026-12-10; the live root is canonical for them).
   Still open from #39: docs 7.5 lead line "0 expected conflicts" (CA-35 found 3) - not touched by this row.
-- CA-59 (gh #71 FIXED + jobd adoption; renumbered from plan-side CA-50 on merge to avoid the ID collision with CA-50 below) 2026-12-11): (1) gh #71 root cause = kvq_test_dequant_row
+- CA-51 (gh #77 fair-K2V1 128K reconciliation, orchestrator 2026-12-11, evidence: c5b-ruling-pack.md
+  UPDATE 2026-12-11 + master CA-46 + c5b-fair128k.md; docs only, no commit): CANONICAL FAIR 128K ROW =
+  borg R9700 fair128 cell, KLD 0.008762 / top-1 0.9686 / 4110 flips / max margin 11.6001. Reason: same
+  hardware as the f16 reference (no cross-host ulp term), deterministic across repeats - the two borg
+  harnesses (fair-cmp, selfcmp) agree to 4 dp (CA-46) and the ruling pack carries the identical cell.
+  CROSS-CHECKS, not superseded and not canonical: Mac F1 fair base 0.007776 / 0.9717 / 3704 (top-1 and
+  flips stable; KLD column is run-order sensitive - 0.007776 vs 0.005929 on identical --compare runs,
+  c5b-fair128k.md MEASUREMENT NOTE) and Mac F2 SHAPED 0.006862 / 0.9762 / 3124 (BMS-K + sink128 + win256,
+  2.383 b/v = a different codec lever, the shaping fold, NOT the fair tier - do not cite it as fair).
+  Both Mac rows score against a shared cross-machine f16ref, so they are refinements, not the ruling input
+  (c5b-ruling-pack item 3: do not mix machines in one table). Fair-tier host spread: top-1 0.9686 -> 0.9717
+  (0.31 pts); the 0.76-pt spread in gh #77 appears only when the shaped lever is mixed in. Ranking is
+  host-invariant: every fair row breaches top-1 0.98 AND KLD 0.005 (the canonical row is the worst of the
+  three, so the ruling is not row-shopped); 128K K2-only 0.9786 also misses the 0.98 bar. C5b THRESHOLDS
+  UNCHANGED (KLD_MAX 0.005, TOP1_MIN 0.98, MARGIN_MAX 12.0 - owner ruling, not re-opened by this row).
+  Ruling-pack option-2 wording "superseded" for the Mac rows resolves here as cross-check.
+- CA-52 (completion audit 2026-12-11, .hermes/worktrees/kvq-fix/.scratch/kvq-completion-audit.md,
+  read-only lane, HEAD c6b075025): VERDICT NO-GO for declaring the plan complete. Leaves: 4 COMPLETE
+  (01/02a/02b/03), 1 COMPLETE-as-ruled (05), 4 PARTIAL (00T row was stale, 04 prefetch inert, 06
+  code-complete with F9 unrun here, 07 ship runs open). Test gates: 4 VALIDATED (F1/F2/F3/F6), 5
+  PARTIAL (no run at this tip), 1 MISSING (F10 test-kvq-quality-band has no source). Integration
+  steps: 4 done (2/7/8/10), 3 partial, 3 unrun (1 default-off identity, 3 host re-runs, 9 LCB n=20
+  with kvq). All seven contracts have code; zero contract gaps. Blockers: (1) packed route corrupts
+  output (gh #71/#72 unfixed, dense-fallback is the only working config), (2) perf 0.31x vs the
+  1.15x bar (CA-45), (3) C5b fails at 128K on every protocol, (4) step 1 unrun, (5) prefetch never
+  fires for this model (lead-2 target is always a linear layer, store.cpp:2023), (6) F10 absent and
+  no host run at this tip, (7) step 9 never ran, (8) gate bookkeeping untrustworthy (matrix stale,
+  parity script on the 0.99 bar, compare tool prints vacuous PASS, docs 7.5 stale, pool data race
+  gh #76). Matrix rows and docs 7.5 corrected in this commit; items 6/8's remaining parts are code
+  or artifact work and stay open.
+
+- CA-53 (functional test 2026-12-11, socrates RTX 3060 sm_86, CUDA 12.0, branch fix/kvq-issues
+  @ 93cbdc77e, model looped-omega0-vendorhead.gguf, -c 8192 -n 64 --temp 0, CUDA_VISIBLE_DEVICES=1,
+  artifacts socrates ~/git/kvq-fix-eval/cells/ + .scratch/functional-test-3060.md): PACKED ROUTE
+  WORKS END TO END ON NVIDIA sm_86 at short context. T=1 --kvq: store enabled tier=host, 861 MiB
+  pinned, 65 packed nodes built, coherent generation, no single-token burst. Kill switch proven:
+  LLAMA_KVQ_DENSE_FALLBACK=1 gives 0 packed nodes and files bit-identical to a q8_0+FA control run
+  without --kvq. Caveat: prompts short, the 8192-row publish boundary was NEVER crossed, so this
+  says nothing about gh #71 - the decisive cell is a sm_86 generation that crosses publish.
+  NEW SHIP BLOCKER gh #78: T>=2 refusal is LOG-ONLY - with LLAMA_LOOPED_PASSES=2 the build logs
+  "kvq refused, loop passes = 2" three times and still builds 65 packed nodes (output md5 7fc44cc7
+  != dense control 004eb63e). Cause: llama_graph_kvq_eligible (llama-graph.cpp:107) runs once at
+  store init when loop_passes is still 1 (llama-context.cpp:343), and qwen35-looped.cpp:468 then
+  sets passes via const_cast while :470/:751 only log. Audit blocker 1 is now scoped: corruption is
+  HIP-only or publish-boundary-specific, unproven either way; the T>=2 gate bug is new and separate.
+- CA-54 (gh #71 ARCH-NEUTRAL verdict, 2026-12-11, socrates:1 RTX 3060 sm_86, T=1 forced,
+  14063-token prompt, -c 16384, /tmp/kvq-t{2,3}.log, report .scratch/gh71-sm86-boundary.md,
+  comment posted on #71): the packed route crosses the publish boundary ("published 1
+  chunk(s), n_coarse = 8192") and degenerates to 'We' + a 62-token '3' burst at 0.7 t/s,
+  while the dense q8_0 control at the identical prompt stays coherent at 29.1 t/s. Same
+  signature as the R9700 cells on a different vendor + kernel path: the defect is in
+  store publish/read ordering or kernel consumption, NOT backend-specific. Earlier
+  short-prompt sm_86 cells were vacuous for #71 (boundary never crossed; a 5023-token
+  prompt attempt proved token count, not file size, decides). T=3 degeneration cells on
+  this card are #78 evidence (log-only refusal), not #71 evidence; #78 fixed d44cdc9fa
+  (kvq.enabled cleared at the pass-count site, eligibility 13/13). Perf corollary: #66's
+  0.31x includes wall-time garbage work post-publish; re-measure with clean-output
+  protocol after the fix. F10 gate landed 177213ad7 (test-kvq-quality-band pins C5b
+  defaults + proves pass/fail; ctest -R kvq = 7/7).
+
+- CA-55 (RENAMED from plan/kvq CA-50 on merge - ID collision with the citation-rot row above; gh #71 FIXED + jobd adoption, 2026-12-11): (1) gh #71 root cause = kvq_test_dequant_row
   (store.h:120) read block_q8_0 as {qs[32]; f16 d} vs real {f16 d; qs[32]} (ggml-common.h:308):
   publish fit dequantized SHIFTED bytes -> NaN mu/step -> #62 guard flat-2-bit -> constant code
   words -> '3'-burst past publish. All 4 CA-44 suspects exonerated by instrumentation (device
@@ -750,6 +810,40 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-56 (post-fix verification on sm_86, 2026-12-11, build b12443-9b2fccedc after merging
+  plan/kvq's fd93867fd into fix/kvq-issues, /tmp/kvq-F2.log on socrates, report updated
+  .scratch/gh71-sm86-boundary.md): the identical boundary cell (14063-token prompt, T=1,
+  -c 16384, --kvq) now publishes 8192 rows and the reasoning channel stays COHERENT - no
+  '3'-burst, output readable through the publish crossing. Generation t/s unchanged at 0.7
+  (that is #66's re-scan cost, separate). #71 fix CONFIRMED on NVIDIA after reproduce-on-
+  same-card pre-fix; CA-54's arch-neutral open question is closed. CA numbering note: the
+  merge of plan/kvq's own CA-50 (#71 fix row) was renumbered CA-55 to avoid the ID collision
+  with this branch's CA-50 (citation rot). ctest -R kvq 7/7 on the merged tree at 9b2fccedc.
+
+- CA-57 (visibility rule, 2026-12-11, commit 883469502): --kvq now raises the log
+  verbosity floor to 4 at parse time unless the caller passed -lv higher. The gh #71
+  sm_86 boundary cell first ran blind (37 log lines at default verbosity; every store/
+  publish/refusal line invisible) and the "coherent short-prompt" verdicts were judged
+  from output text alone. Repro protocol for ANY kvq cell is now enforced by the binary:
+  verbosity >= 4, -np 1, and the slot log's n_tokens decides the boundary crossing
+  (not file size). Pinned by two test-arg-parser asserts.
+
+- CA-58 (integration step 1 CLOSED + step-9 harness + prefetch fix, 2026-12-11,
+  commits 903a12b20 + artifact /Users/caimlas/kvq-audit/default-off-identity.md):
+  (1) DEFAULT-OFF IDENTITY: PASS - 9/9 run pairs byte-identical (ref binary built at
+  pre-tree efdcad36c in a throwaway clone vs tip ac3e99591, CPU-only, Qwen2.5-0.5B
+  Q8_0 at /Volumes/tmp, 3 prompts x default-verbosity and -lv 4). Only diffs are
+  console chrome (build hash banner, spinner frames, timing footer) normalized per the
+  repo's own run_validation protocol; model text identical everywhere, zero new log
+  lines. (2) PREFETCH ANCHOR FIXED (audit blocker 5): the trigger now targets the
+  first registered kvq layer at or past il+lead instead of the always-linear il+2;
+  dense models degenerate to the old arithmetic; store suite 244/244 CPU, kvq ctest
+  7/7; production proof cell (stat_pf_placed > 0) is the GPU lane's follow-up.
+  (3) STEP-9 HARNESS: scripts/kvq-lcb-step9.sh (CA-17 filler preamble, executed-test
+  grading, activation-proof VOID gates, --self-test green, no GPU). Remaining before
+  merge of the plan: step 9 GPU run itself (needs a 100K+-class host + jobd lease,
+  ETA ~20-40 min/arm at the measured publish-fit rate).
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
@@ -1087,11 +1181,19 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
-- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
-- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/* (vendor
+  source snapshot, read-only; leaves cite by path, never edit)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md
+  items 1, 4, 5, 9 (capability inventory, claims, integration audit,
   fidelity methodology) - context
-- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md
+  (196-line vendor algorithm doc) - context
 - bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
+- Evidence bundle roots (CA-50, one root per class): top-level audit deliverables LIVE at
+  /Users/caimlas/kvq-audit/ (c5b-evidence.md, wave07-gate-sweep.md, merge-rehearsal.md, ruling packs, lane
+  reports); pre-2026-12-08 originals (00T-preaudit.md, digests, design memos) plus band/ and baseline/ stay
+  at /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-audit/. Both roots
+  exist on disk; cite the live root for new deliverables and never claim the bundle is gone.
 Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
 
 ## Open Questions
