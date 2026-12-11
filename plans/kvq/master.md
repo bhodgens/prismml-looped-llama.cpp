@@ -759,6 +759,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   gh #76). Matrix rows and docs 7.5 corrected in this commit; items 6/8's remaining parts are code
   or artifact work and stay open.
 
+- CA-53 (functional test 2026-12-11, socrates RTX 3060 sm_86, CUDA 12.0, branch fix/kvq-issues
+  @ 93cbdc77e, model looped-omega0-vendorhead.gguf, -c 8192 -n 64 --temp 0, CUDA_VISIBLE_DEVICES=1,
+  artifacts socrates ~/git/kvq-fix-eval/cells/ + .scratch/functional-test-3060.md): PACKED ROUTE
+  WORKS END TO END ON NVIDIA sm_86 at short context. T=1 --kvq: store enabled tier=host, 861 MiB
+  pinned, 65 packed nodes built, coherent generation, no single-token burst. Kill switch proven:
+  LLAMA_KVQ_DENSE_FALLBACK=1 gives 0 packed nodes and files bit-identical to a q8_0+FA control run
+  without --kvq. Caveat: prompts short, the 8192-row publish boundary was NEVER crossed, so this
+  says nothing about gh #71 - the decisive cell is a sm_86 generation that crosses publish.
+  NEW SHIP BLOCKER gh #78: T>=2 refusal is LOG-ONLY - with LLAMA_LOOPED_PASSES=2 the build logs
+  "kvq refused, loop passes = 2" three times and still builds 65 packed nodes (output md5 7fc44cc7
+  != dense control 004eb63e). Cause: llama_graph_kvq_eligible (llama-graph.cpp:107) runs once at
+  store init when loop_passes is still 1 (llama-context.cpp:343), and qwen35-looped.cpp:468 then
+  sets passes via const_cast while :470/:751 only log. Audit blocker 1 is now scoped: corruption is
+  HIP-only or publish-boundary-specific, unproven either way; the T>=2 gate bug is new and separate.
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
