@@ -680,6 +680,25 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   disambiguation lane running on two natural-English 9K prompts (verdict: OOD artifact vs packed
   numerics defect - the packed path's first-ever real execution may hide CA-39-class bugs).
   llama-server --kvq smoke BLOCKED at approval gate (parent relaunch pending; mandatory pre-merge).
+- CA-51 (OWNER RULING FINAL 2026-12-11, answers to Q1-Q5):
+  Q1 BAND: owner ACCEPTS K2V1 as measured (pack branch (ii) re-amend + document): C5b bars re-set
+  to K2V1-as-measured per-depth values - TOP1_MIN 0.9779@32K / 0.9686@128K, KLD_MAX 0.0062@32K /
+  0.0088@128K (K2-only rows remain informational: 0.0042/0.9840 and 0.0057/0.9786). Documented
+  rationale: near-tie flip anatomy (margin gate never binds, 11.6001 = floor's own class), vendor
+  real-prompt precedent 0.978, adversarial-uniform token bias, default-off identity. NOTE: bars
+  now track measurements - a FUTURE regression below these values still fails the gate.
+  Q2 SHIP SCOPE: TIER-1 SHIPS (compressed codes + q8 hot tail, measured q8-parity 20.5 vs 20.4
+  t/s at 127.5K); TIER-2 refused-by-band on AMD pending #67 (RDNA WMMA) or #82/#83 adaptive-bits
+  + post-#71-fix re-measure. 'Capacity, not speed' positioning on AMD is the honest claim.
+  Q3 3090: owner will install - when jobd sees it, run the #9 bar cells (sm_86 02a MMA path,
+  1.15x claim measured not projected) AND capture deck figures (slide 4/1 rows + screenshots).
+  Q4 CONFIRMED clamp+warn (#73 implementation already in flight matches).
+  Q5 CONFIRMED: entropy/selection-confidence logging spike goes into the perf re-measure lane
+  (throwaway instrumentation; feeds #83 controller decision).
+  Consequences: merge UN-GATED by band (quality accepted as measured); merge checklist = #71
+  fix already landed fd93867fd + #73/#78 gate fixes (lane in flight) + #73-impl (clamp+warn) +
+  server smoke done + then scripted merge. #9 stays OPEN until 3090 bar cells measure 1.15x
+  (else capacity-only claim documented). Deck: add ruling row after shaped-128K + 3090 figures.
 - CA-47 (gh #71 VERDICT ESCALATE, lane deleg_ed62e46d, memo gh71-verdict.md):
   PACKED ROUTE IS DEFECTIVE, not OOD: '3'-burst on BOTH natural 9K prompts (A: starts exactly at
   the 8192 publish-cross, char ~102; B/C: token 1 - prefill already past 8192) + 1 INTERMITTENT
