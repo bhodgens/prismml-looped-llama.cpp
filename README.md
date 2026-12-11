@@ -1,5 +1,14 @@
 # prismml-looped-llama.cpp
 
+> [!IMPORTANT]
+> **Project charter (owner, 2026-12-11) - the rule every decision, benchmark, and issue is judged by:**
+> make Bonsai 2.5 **as fast as possible, with as much KV capacity as possible, without
+> unacceptable loss of quality.** Every proposed change is evaluated against all three axes
+> (decode+prefill speed, KV/concurrency capacity, measured quality delta) - a win on one axis
+> that silently regresses another does not ship. Regressions in speed, acceptance/tau, KV bytes,
+> or capacity are filed as GitHub issues with before/after numbers and revisit triggers, exactly
+> like bugs. No result lives only in transcripts or chat.
+
 > [!NOTE]
 > **This repository** is bhodgens' private working fork of the PrismML llama.cpp fork.
 > Its active branch, `looped-qwen35`, ports **LoopedQwen** - test-time layer looping for
