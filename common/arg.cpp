@@ -908,6 +908,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
+    // kvq needs one sequence (OQ4). The server resolves -np -1 to 4 later, so
+    // resolve the auto default here, or the eligibility gate drops kvq silently.
+    if (params.kvq.enabled) {
+        if (params.n_parallel < 0) {
+            params.n_parallel = 1;
+            LOG_WRN("kvq: n_parallel is 1, the kvq cache is single-sequence\n");
+        } else if (params.n_parallel != 1) {
+            throw std::invalid_argument("error: --kvq needs -np 1 (the kvq cache is single-sequence)\n");
+        }
+    }
+
     const bool skip_model_download =
         // server will call common_params_handle_models() later, so we skip it here
         ctx_arg.ex == LLAMA_EXAMPLE_SERVER ||

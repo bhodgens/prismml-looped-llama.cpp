@@ -284,6 +284,25 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
 
+    // gh#73: the server auto -np default must not trip the kvq single-seq gate
+    {
+        common_params kvq_auto;
+        argv = {"binary_name", "--kvq"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_auto, LLAMA_EXAMPLE_SERVER));
+        assert(kvq_auto.n_parallel == 1);
+
+        common_params kvq_one;
+        argv = {"binary_name", "--kvq", "-np", "1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_one, LLAMA_EXAMPLE_SERVER));
+        assert(kvq_one.n_parallel == 1);
+
+        common_params kvq_four;
+        argv = {"binary_name", "--kvq", "-np", "4"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_four, LLAMA_EXAMPLE_SERVER));
+
+        printf("test-arg-parser: kvq single-seq check OK\n\n");
+    }
+
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
