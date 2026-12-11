@@ -1841,6 +1841,18 @@ void llm_graph_result::add_fused_node(llm_graph_fused_node result) {
     fused_nodes.push_back(result);
 }
 
+// issue #63: explicit FA + mismatch keeps the node (user asked for -fa) but must not stay
+// silent; the auto path is unchanged (disable + warn). non-FA explicit keeps prior silent disable.
+llm_fused_op_recheck llama_fused_op_recheck_decision(llm_fused_op op, bool auto_mode, bool mismatch) {
+    if (!mismatch) {
+        return auto_mode ? LLM_FUSED_OP_RECHECK_ENABLE : LLM_FUSED_OP_RECHECK_NONE;
+    }
+    if (auto_mode) {
+        return LLM_FUSED_OP_RECHECK_DISABLE_WITH_WARN;
+    }
+    return op == LLM_FUSED_OP_FLASH_ATTN ? LLM_FUSED_OP_RECHECK_KEEP_WARN : LLM_FUSED_OP_RECHECK_DISABLE_SILENT;
+}
+
 ggml_tensor * llm_graph_result::get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot) const {
     const auto it = hdmd_inputs.find({ cur, rot });
     return it == hdmd_inputs.end() ? nullptr : it->second;

@@ -7,6 +7,15 @@
 // taken from the same condition (kq_b != nullptr; decision point at
 // src/llama-graph.cpp build_attn_mha).
 //
+// issue #63 extends coverage to the SCHEDULING-time path: with auto_fa=false
+// (explicit -fa on) the resolve_fused_ops device-mismatch recheck was skipped,
+// so a device-mismatched FLASH_ATTN_EXT node survived with no log. Cases 6-10
+// pin the pure decision table (llama_fused_op_recheck_decision); case 11 is an
+// activation probe: a real tiny-model context under flash_attn_type=ENABLED
+// must run the FA recheck scan (the 'scan clean' log, absent pre-fix) and must
+// actually execute FLASH_ATTN_EXT nodes at decode (via cb_eval), proving the
+// auto_fa=false path both scans and activates instead of silently degrading.
+//
 // Observable on Mac CPU: build_attn_mha's branch is a graph-build decision
 // (cparams + kq_b), backend-independent, so a no-model harness exercises the
 // exact production line. Like test-llama-posmask-eligibility.cpp, this links
@@ -19,6 +28,13 @@
 //   2  FA requested + no kq_b    -> FLASH_ATTN_EXT node built, no new warn
 //   3  FA off + kq_b             -> dense, no warn (nothing was requested)
 //   4  another declining node    -> no second warn (warn-once)
+//   5  C3b posmask node decline  -> 'posmask declined' warn once
+//   6  decision: auto + mismatch    -> disable + warn (pre-#63 behavior kept)
+//   7  decision: auto + clean       -> enable + log
+//   8  decision: explicit FA + mismatch -> keep + warn (#63 fix, no silent survive)
+//   9  decision: explicit FA + clean    -> scan, no log action
+//  10  decision: explicit non-FA + mismatch -> silent disable (pre-#63 kept)
+//  11 E2E: tiny model, -fa on -> FA recheck scan logged, FA nodes activated
 
 #include "../src/llama-graph.h"
 #include "../src/llama-cparams.h"
@@ -29,8 +45,14 @@
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include "../src/llama-arch.h"
+#include "../src/llama-model-saver.h"
+
+#include "llama-cpp.h"
+
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -51,11 +73,23 @@ static void expect(bool got, bool want, const char * name) {
 
 // capture llama's internal log lines (the warn goes through llama_log_internal)
 static std::vector<std::string> g_logs;
+static std::vector<std::string> g_logs_all; // incl. INFO, for the #63 resolve-scan probe
 
 static void capture_log(ggml_log_level level, const char * text, void *) {
+    g_logs_all.emplace_back(text);
     if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
         g_logs.emplace_back(text);
     }
+}
+
+static int count_logs_all(const char * needle) {
+    int n = 0;
+    for (const auto & l : g_logs_all) {
+        if (l.find(needle) != std::string::npos) {
+            ++n;
+        }
+    }
+    return n;
 }
 
 static int count_warns(const char * needle) {
@@ -257,6 +291,111 @@ int main(void) {
         expect(fa->src[3] == mask, true, "C3b decline restores the dense mask on the node");
         expect(fa->src[6] == nullptr, true, "C3b decline clears the kpos link");
         expect(count_warns("posmask declined") == before + 1, true, "C3b decline emits its warn once");
+    }
+
+    // cases 6-10 (issue #63): pin the resolve_fused_ops decision table for the
+    // auto_fa=false recheck hole without needing a GPU/mismatch environment
+    expect(llama_fused_op_recheck_decision(LLM_FUSED_OP_FLASH_ATTN, true,  true)
+            == LLM_FUSED_OP_RECHECK_DISABLE_WITH_WARN, true,
+            "auto + mismatch still disables with warn");
+    expect(llama_fused_op_recheck_decision(LLM_FUSED_OP_FLASH_ATTN, true,  false)
+            == LLM_FUSED_OP_RECHECK_ENABLE, true,
+            "auto + clean still enables with log");
+    expect(llama_fused_op_recheck_decision(LLM_FUSED_OP_FLASH_ATTN, false, true)
+            == LLM_FUSED_OP_RECHECK_KEEP_WARN, true,
+            "explicit FA + mismatch keeps the node but warns (no silent survive)");
+    expect(llama_fused_op_recheck_decision(LLM_FUSED_OP_FLASH_ATTN, false, false)
+            == LLM_FUSED_OP_RECHECK_NONE, true,
+            "explicit FA + clean takes no disable action");
+    expect(llama_fused_op_recheck_decision(LLM_FUSED_OP_TOP_K_MASK, false, true)
+            == LLM_FUSED_OP_RECHECK_DISABLE_SILENT, true,
+            "explicit non-FA + mismatch keeps the pre-#63 silent disable");
+
+    // case 11 (issue #63): E2E activation probe. tiny synthetic llama model, a
+    // context with flash_attn_type=ENABLED (auto_fa=false, the skipped-recheck
+    // config), decode, and assert: the resolve FA scan ran (logs 'scan clean'
+    // or the #63 mismatch warn - pre-fix, this path logged neither), FA was
+    // not auto-disabled, and FLASH_ATTN_EXT nodes actually executed (cb_eval
+    // fires on them at eval time). CPU-only: this tree supports FA on CPU.
+    {
+        auto fa_activation_probe = [] {
+            struct probe_state { int n_fa = 0; };
+            probe_state st;
+
+            gguf_context_ptr gguf(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+
+            const uint32_t n_vocab = 128, n_embd = 256, n_head = 2, n_ff = 384, n_layer = 2, n_ctx = 128;
+            const uint32_t n_embd_head = n_embd / n_head;
+
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab);
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx);
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 n_layer);
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         n_ff);
+            ms.add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,       false);
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        n_head);
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     n_head);
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({ n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4 }));
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            size_t seed = 63;
+            auto set_tensor_data = [](struct ggml_tensor * tensor, void * userdata) {
+                std::hash<std::string> h;
+                std::mt19937 gen(h(tensor->name) + *(const size_t *) userdata);
+                std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+                std::vector<float> tmp(ggml_nelements(tensor));
+                for (auto & v : tmp) v = dis(gen);
+                ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+            };
+
+            llama_model_params mparams = llama_model_default_params();
+            llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &seed, mparams));
+            if (!model) {
+                return std::pair<int, int>(-1, -1);
+            }
+
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = n_ctx;
+            cparams.n_batch         = 32;
+            cparams.n_ubatch        = 32;
+            cparams.n_threads       = 2;
+            cparams.n_threads_batch = 2;
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cparams.cb_eval         = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+                if (!ask && t->op == GGML_OP_FLASH_ATTN_EXT) {
+                    ((probe_state *) user_data)->n_fa++;
+                }
+                return true;
+            };
+            cparams.cb_eval_user_data = &st;
+
+            const int before = count_logs_all("resolve_fused_ops: Flash Attention");
+
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            if (!ctx) {
+                return std::pair<int, int>(-1, -1);
+            }
+
+            std::vector<llama_token> tokens(n_ctx/4);
+            std::mt19937 gen(7);
+            for (auto & tk : tokens) tk = gen() % n_vocab;
+
+            llama_batch batch = llama_batch_get_one(tokens.data(), (int) tokens.size());
+            const int32_t rc = llama_decode(ctx.get(), batch);
+
+            const int n_scan = count_logs_all("resolve_fused_ops: Flash Attention") - before;
+            return std::pair<int, int>(rc == 0 ? n_scan : -1, rc == 0 ? st.n_fa : -1);
+        };
+
+        const auto [n_scan, n_fa] = fa_activation_probe();
+
+        expect(n_scan >= 1, true, "auto_fa=false context runs the resolve FA scan (pre-#63: skipped silently)");
+        expect(count_logs_all("Flash Attention not supported, set to disabled") == 0, true,
+                "explicit -fa is not auto-disabled by the scan on this host");
+        expect(n_fa > 0, true, "FLASH_ATTN_EXT nodes actually execute at decode (activation count)");
     }
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
