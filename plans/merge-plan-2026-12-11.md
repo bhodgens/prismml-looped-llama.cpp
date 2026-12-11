@@ -10,6 +10,14 @@ Main = looped-qwen35. Rehearsal facts verified 2026-12-11 (git merge-tree).
 | deck repos (loopedqwen-deck/-x) | refresh child running | separate repos; 'merge' = their commits + no remote configured (local only unless owner asks push) | running |
 | #74 | phase 0 measuring | phase 1-4 are future leaves; nothing to merge yet | running |
 
+## Merge-candidate validation (2026-12-11, parent)
+plan/kvq@cb71ed652 + plan/sealkv@7457efc09 merged CLEAN (zero conflicts) in throwaway
+worktree mergecheck; full Mac build green; ctest kvq 5/5 + posmask 3/3 + looped/spec
+3/3 = 11/11 pass on the combined tree. Candidate mergeable NOW - held only because (a)
+#68 phase-2 child is still committing to plan/sealkv (merge the FINAL tip once it
+reports) and (b) sealkv->plan/kvq lands a sibling-owned branch (owner default: hand
+them the branch; execute directly only on explicit go).
+
 ## Sequence to "all merged"
 1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq).
 2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7).
