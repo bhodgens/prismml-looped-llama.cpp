@@ -2575,6 +2575,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+        if (const char * dot = getenv("LLAMA_DOT_DUMP")) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s_n%06d.dot", dot, (int) ubatch.n_tokens);
+            ggml_graph_dump_dot(res->get_gf(), NULL, path);
+
+            snprintf(path, sizeof(path), "%s_n%06d.tsv", dot, (int) ubatch.n_tokens);
+            FILE * fp = fopen(path, "w");
+            if (fp) {
+                ggml_cgraph * g = res->get_gf();
+                for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                    const ggml_tensor * t = ggml_graph_node(g, i);
+                    fprintf(fp, "%d\t%s\t%s\t%lld\t%lld\t%lld\t%lld\n", i, ggml_op_name(t->op),
+                            strlen(t->name) ? t->name : "-",
+                            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
+                }
+                fclose(fp);
+            }
+        }
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
