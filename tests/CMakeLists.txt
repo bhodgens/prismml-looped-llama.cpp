@@ -485,6 +485,10 @@ llama_build_and_test(test-kvq-attn-n16.cpp ../src/llama-kvq-codec.cpp
 target_include_directories(test-kvq-attn-n16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set_source_files_properties(test-kvq-attn-n16.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
 
+# F10: the C5b band gate (gh #75) - pins tool defaults, proves pass+fail
+llama_build_and_test(test-kvq-quality-band.cpp
+    LABEL kvq LINK ggml)
+
 llama_build_and_test(test-kvq-codec.cpp ../src/llama-kvq-codec.cpp
     LABEL kvq LINK ggml)
 target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
