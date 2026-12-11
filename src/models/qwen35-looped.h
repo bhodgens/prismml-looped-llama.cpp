@@ -191,6 +191,8 @@ protected:
         ggml_tensor * build_cross_pass_mixer(ggml_tensor * cur, ggml_tensor * m_prev, int core_i, int p_idx, int rem_idx);
         ggml_tensor * build_loopcd_hidden(ggml_tensor * m_prev, ggml_tensor * m_ref, float omega);
         ggml_tensor * build_rms_match(ggml_tensor * x, ggml_tensor * ref);
+        ggml_tensor * build_core_pass(ggml_tensor * cur, int pass,
+                llm_graph_input_rs * inp, llm_graph_input_attn_kv * inp_attn);
         // issue #23: overlay weight-norm at LOOPED_OVERLAY_NORM_EPS (1e-5), not
         // the stock hparams rms eps; reference plugin.zig:668-669,699
         ggml_tensor * build_norm_overlay(ggml_tensor * cur, ggml_tensor * mw, int site);
