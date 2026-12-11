@@ -47,9 +47,16 @@ scheme = the capacity program that actually passed quality gates) are now COHERE
 not contradictory: stop the 0.31x decode route, redirect the capacity effort to
 residual coding. Report: /Users/caimlas/kvq-audit/loopres-phase2.md.
 
-## Sequence to "all merged"
-1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq).
-2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7).
+## Terminal ledger (2026-12-11 late)
+- #9: owner ACK posted (7637980753) - stop-with-evidence affirmed, #89 closed, #91/#92/#93 split out. plan/kvq + plan/sealkv: NEVER merge to main while stopped; validated merge candidate preserved (11/11 gates) for reopen triggers.
+- #90: CLOSED (not planned) - gate disproved as fix target; experiment branch fix/shared-prefix-reprime @ f36d1be2b holds the verify harness for #74 phase 3. No merge.
+- #74: phase 0 done (comment 7614633499); redirect recorded (7638944623) - phase 3 = recurrent-state retention design; no merges pending.
+- #85/#80 remaining cells: resume package pinned (#85 7638133442, #80 7638968638) - blocked on socrates host load + jobd broker SQLITE_BUSY; deck bars stay dashed-PENDING per rule.
+- #68: phase-3 128K replay cells running on Mac lane (only live worker); verdict routes either PHASE4-GO (design leaf) or STOP.
+
+## Sequence to "all merged" (SUPERSEDED by Terminal ledger above; kept for history)
+1. #68 phase 2 verdict -> merge plan/sealkv into plan/kvq (kvq-orch or us-with-owner-GO; they own plan/kvq). NOTE 2026-12-11: #9 ACK stops the kvq ship path; sealkv merges to main only via a #9 reopen or #68 phase-4 landing.
+2. Option-B validating cell >=0.98 -> plan/kvq -> looped-qwen35 (rehearsed conflicts, re-run merge-tree, gates green, closeout worktree removal per hierarchical-plan-execution step 7). NOTE: quality cell now informs comparison only; ACK means no merge on its result.
 3. If cell <0.98 -> escalate owner (no merge, no re-amend).
 4. loopmax stays parked; loopdeck worktree + fix37/stagedflip/attrib/fix29 belong to closed/sibling trees - sweep with owner OK.
 5. Deck repos commit once verified; push only on owner ask.
