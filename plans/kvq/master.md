@@ -680,6 +680,32 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   disambiguation lane running on two natural-English 9K prompts (verdict: OOD artifact vs packed
   numerics defect - the packed path's first-ever real execution may hide CA-39-class bugs).
   llama-server --kvq smoke BLOCKED at approval gate (parent relaunch pending; mandatory pre-merge).
+- CA-47 (gh #71 VERDICT ESCALATE, lane deleg_ed62e46d, memo gh71-verdict.md):
+  PACKED ROUTE IS DEFECTIVE, not OOD: '3'-burst on BOTH natural 9K prompts (A: starts exactly at
+  the 8192 publish-cross, char ~102; B/C: token 1 - prefill already past 8192) + 1 INTERMITTENT
+  SIGSEGV (#72) - deterministic 4/4 corrupted outputs, dense-fallback arms clean, chunks_fit=1
+  proves publish fired. Codec EXONERATED (CA-42 sim harness rewrote rows directly and got coherent
+  distributions) - defect is store->device publish/plumbing or kernel-consumption side. Fix lane
+  dispatched (deleg_eafbcbd7, suspects: publish/read ordering vs finish_publish+tb_wm; op_params/
+  tail-offset contract vs real ship graph; rkv/ridx init; MASK-SLOT suspect 4 = CA-2 conflict -
+  ring override now passes WITH posmask tensors, packed kernel reads own mask slot - a strong
+  '3'-token cause). Kill-switch immutability gate: dense arm must stay md5 42e7f92c after fix.
+  Until fixed: --kvq packed AMD route = output-corrupting past publish boundary; dense-fallback
+  == stock q8 is the working configuration (validated bit-exact). Deck slide 6 hardware block
+  updated. gh26-style server smoke + V100 kernel lanes still in flight (socrates).
+  NOTE deck slide-6 last edit render-verify pending (approval-gate timeout) - run kv6-verify.js
+  before showing the deck.
+- CA-48 (V100 sm_70 post-#65 verify, lane deleg_7cf41e9d, report /Users/caimlas/kvq-audit/
+  v100-post65-report.md): MERGE-SAFE-sm70. Full test-kvq-attn suite arch70 green on the V100
+  (15 cases nmse max 7.28e-07 vs 2e-5, repeats + shuffled-page identities 0-diff, streams bitwise);
+  BIT-IDENTITY PRE/POST-FIX PROVEN: suite logs md5-equal (9c5b26c1...) between 2defba412 and
+  61ce8245d, incl. the D=256/N=16 probe (byte-identical; the TILE selector is GGML_USE_HIP-guarded
+  - CUDA keeps TILE=64 always, so the 32/16 fallback proof venue is HIP, already banked). Cells
+  2/3 (packed e2e + V100 decode t/s closing the CA-44 gap) VRAM-blocked: foreign ws87 server held
+  25.2GB all window (never killed per board rules); arch70 binaries staged at socrates
+  ~/git/kvq-eval/v100-tip/build-v100/bin for a follow-up cell. sm_70 never hit the #65 abort
+  (96KB opt-in fits); D=256/N=48 unlaunchable on sm_70 too (never claimed). Residual non-blocking:
+  lse/topk declined at the sm_70 gate (02b contract).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
