@@ -300,6 +300,18 @@ static void test(void) {
         argv = {"binary_name", "--kvq", "-np", "4"};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_four, LLAMA_EXAMPLE_SERVER));
 
+        // gh #71 lesson: --kvq must raise the verbosity floor so the INFO-level
+        // lifecycle lines (store enable, publish, refusal) are visible
+        common_params kvq_verb;
+        argv = {"binary_name", "--kvq"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_verb, LLAMA_EXAMPLE_SERVER));
+        assert(kvq_verb.verbosity >= 4);
+
+        common_params kvq_verb_hi;
+        argv = {"binary_name", "--kvq", "-lv", "5"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_verb_hi, LLAMA_EXAMPLE_SERVER));
+        assert(kvq_verb_hi.verbosity == 5);
+
         printf("test-arg-parser: kvq single-seq check OK\n\n");
     }
 
