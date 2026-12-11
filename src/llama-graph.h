@@ -64,6 +64,18 @@ enum llm_fused_op {
     LLM_FUSED_OP_TOP_K_MASK,
 };
 
+// outcome of the resolve_fused_ops device-mismatch recheck (issue #63)
+enum llm_fused_op_recheck {
+    LLM_FUSED_OP_RECHECK_NONE,           // no action (explicit request, no mismatch)
+    LLM_FUSED_OP_RECHECK_ENABLE,         // auto mode, no mismatch: keep + log enabled
+    LLM_FUSED_OP_RECHECK_DISABLE_WITH_WARN, // auto mode, mismatch: disable + log (pre-#63 path)
+    LLM_FUSED_OP_RECHECK_DISABLE_SILENT, // explicit request, mismatch, non-FA op
+    LLM_FUSED_OP_RECHECK_KEEP_WARN,      // explicit FA request, mismatch: keep the op, warn once
+};
+
+// pure decision table so the auto_fa=false recheck hole is unit-testable
+llm_fused_op_recheck llama_fused_op_recheck_decision(llm_fused_op op, bool auto_mode, bool mismatch);
+
 enum llm_ffn_op_type : int {
     LLM_FFN_NONE = 0,           // sentinel: unset; archs must assign before use
     LLM_FFN_SILU,

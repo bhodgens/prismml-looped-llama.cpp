@@ -658,7 +658,7 @@ llama_context::~llama_context() {
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, bool auto_mode) {
         if (!enabled) {
             return;
         }
@@ -697,24 +697,51 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             }
         }
 
-        if (device_mismatch) {
-            enabled = false;
-            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
-        } else {
-            enabled = true;
-            LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
+        const auto decision = llama_fused_op_recheck_decision(probe.op, auto_mode, device_mismatch);
+
+        switch (decision) {
+            case LLM_FUSED_OP_RECHECK_ENABLE:
+                enabled = true;
+                LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
+                break;
+            case LLM_FUSED_OP_RECHECK_NONE:
+                // explicit request, scanned, no mismatch: make the recheck visible without the
+                // 'enabled' line, which historically only came from the auto path (issue #63)
+                LLAMA_LOG_INFO("%s: %s scan clean\n", func, probe.name);
+                break;
+            case LLM_FUSED_OP_RECHECK_DISABLE_WITH_WARN:
+                enabled = false;
+                LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+                break;
+            case LLM_FUSED_OP_RECHECK_KEEP_WARN:
+                // issue #63: the auto-mode recheck was skipped when auto_fa=false, so an
+                // explicitly-requested FA node on a mismatched device degraded with no log
+                {
+                    static bool warned_sched_fa = false;
+                    if (!warned_sched_fa) {
+                        warned_sched_fa = true;
+                        LLAMA_LOG_WARN("%s: flash-attn requested but device-mismatched nodes survive (%s) "
+                                "- FA activation may differ from the graph build, see issue #63\n", func, probe.name);
+                    }
+                }
+                break;
+            case LLM_FUSED_OP_RECHECK_DISABLE_SILENT:
+                enabled = false;
+                break;
         }
     };
 
-    if (cparams.auto_fa) {
-        resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
+    // issue #63: scan FA placement even when auto_fa=false (explicit -fa), else a
+    // device-mismatched FLASH_ATTN_EXT node survives the skip with no log
+    if (cparams.auto_fa || cparams.flash_attn) {
+        resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn, cparams.auto_fa);
         cparams.auto_fa = false;
     }
 
     if (cparams.auto_fgdn) {
         LLAMA_LOG_INFO("%s: resolving fused Gated Delta Net support:\n", func);
-        resolve(llm_fused_op_gdn_ar_probe, cparams.fused_gdn_ar);
-        resolve(llm_fused_op_gdn_ch_probe, cparams.fused_gdn_ch);
+        resolve(llm_fused_op_gdn_ar_probe, cparams.fused_gdn_ar, true);
+        resolve(llm_fused_op_gdn_ch_probe, cparams.fused_gdn_ch, true);
         if (const char * e = getenv("LLAMA_FUSED_GDN_CH"); e && atoi(e) == 0) {
             cparams.fused_gdn_ch = false;  // A/B: use the graph-level chunked delta net for prompt batches
             LLAMA_LOG_INFO("%s: fused GDN (chunked) disabled by LLAMA_FUSED_GDN_CH=0\n", func);
@@ -724,21 +751,21 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
     if (cparams.auto_flid) {
         LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
-        resolve(llm_fused_op_lid_probe, cparams.fused_lid);
+        resolve(llm_fused_op_lid_probe, cparams.fused_lid, true);
         cparams.auto_flid = false;
     }
 
     if (cparams.auto_fhc) {
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
-        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
-        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb);
-        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
+        resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre, true);
+        resolve(llm_fused_op_dsv4_hc_comb_probe, cparams.fused_dsv4_hc_comb, true);
+        resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post, true);
         cparams.auto_fhc = false;
     }
 
     if (cparams.auto_ftkm) {
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
-        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
+        resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask, true);
         cparams.auto_ftkm = false;
     }
 }
