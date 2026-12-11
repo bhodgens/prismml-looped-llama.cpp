@@ -710,7 +710,10 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   labeled stock/no-MTP vs the 80.2 MTP legacy rows (no conflation). (2) SERVER SMOKE first-ever:
   RC0 start/health/gen/SIGTERM BUT server default n_parallel=4 -> eligibility REFUSES --kvq
   'staying dense' silently = gh #73 (--kvq on server today needs -np 1; clamp+warn vs doc at
-  merge-checklist). Posmask-off arms pending in lane detail. #65 server-path validation partial.
+  merge-checklist). Posmask-off arm DONE parent-side: server --kvq -np 1 starts + serves CLEAN
+  under BOTH posmask modes (#65 server-path VALIDATED; first zero-token POST = stop-eos on raw
+  prompt for a chat model, not a defect - trivial prompt generated 34 t/s both arms, 'Paris.').
+  Borg cleaned, board OUT logged, VRAM baseline 60MB.
   (3) #55 fit port LANDED ampere @ this push (binary-halving + cliff tests; LSA/presets skipped
   per absent-subsystem rule). (4) #59 SamLookup + #71/#72 fix lanes still running; #71 lane mid-
   edit on kvq-attn-launch.cuh + store (do not touch kvq sources until it reports).
@@ -788,6 +791,25 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   protocol after the fix. F10 gate landed 177213ad7 (test-kvq-quality-band pins C5b
   defaults + proves pass/fail; ctest -R kvq = 7/7).
 
+- CA-55 (RENAMED from plan/kvq CA-50 on merge - ID collision with the citation-rot row above; gh #71 FIXED + jobd adoption, 2026-12-11): (1) gh #71 root cause = kvq_test_dequant_row
+  (store.h:120) read block_q8_0 as {qs[32]; f16 d} vs real {f16 d; qs[32]} (ggml-common.h:308):
+  publish fit dequantized SHIFTED bytes -> NaN mu/step -> #62 guard flat-2-bit -> constant code
+  words -> '3'-burst past publish. All 4 CA-44 suspects exonerated by instrumentation (device
+  readback 0-mismatch, tb_wm fine, ridx skip correct, mask operand CORRECT -> CA-2 ruling needs
+  NO amendment). Escape path: fixtures baked the same wrong layout (self-consistent) + packed ran
+  first time post-7b923f3d7. Fix commit fd93867fd (mine re-verified: 237/237 store, kvq 5/5, race
+  8/8, ASCII; lane: A/B/C x4 burst-free deterministic, dense==stock one normalizer, HIP ship-geom
+  case nmse 1.65e-07). gh#72 closed duplicate (14 clean runs). CRITICAL RAMIFICATION: ALL pre-fix
+  packed/tier-2 numbers measured DEGENERATE codes: the 0.31x@127K perf AND... band numbers NOT
+  affected (CA-42 sim harness rewrites rows via production codec, not this test dequant) - but
+  W2 perf matrix MUST re-measure post-fix; queued via jobd. (2) jobd (MCP) = GPU arbiter per
+  owner: hosts socrates/borg/gala live; job 8 admitted after sibling lease freed (lease blocking
+  worked as designed; note scheduler needs requirements.host_pin + CUDA_VISIBLE_DEVICES pin - job
+  5 landed V100 with sm_86 binary, silent fast-exit; lesson: ALWAYS verify device_ids + logs after
+  admit); job 17 = corrected 3060 proxy (prompted llama-cli, q8 vs kvq arms, residency lines) -
+  IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
+  NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
+  REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated

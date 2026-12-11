@@ -416,6 +416,30 @@ static void test_residency_state_machine() {
                     rows2.data(), nullptr), "second encode pass");
         CHECK(rows == rows2, "packed codes are run-reproducible (CA-5 contract)");
     }
+
+    // gh #71: kvq_test_dequant_row must decode the REAL q8_0 block layout
+    // ({f16 d; int8 qs[32]}), the same one the kernels and the cache writer use.
+    // The publish fit reads cache rows through it - a shifted read produced NaN
+    // tables and the '3'-burst without tripping any self-consistent fixture.
+    {
+        const int32_t D = 64;
+        std::vector<float> x(D);
+        uint32_t rng = 777u;
+        for (float & v : x) {
+            rng = rng*1664525u + 1013904223u;
+            v = ((float) (rng >> 8)/8388608.0f - 1.0f)*3.0f;
+        }
+        std::vector<uint8_t> q8((size_t) (D/32)*34);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(x.data(), q8.data(), D);
+        std::vector<float> y(D);
+        llama_kvq_store::kvq_test_dequant_row(q8.data(), D, y.data());
+        double err = 0, mag = 0;
+        for (int i = 0; i < D; i++) {
+            err += (x[i] - y[i])*(x[i] - y[i]);
+            mag += x[i]*x[i];
+        }
+        CHECK(err <= 1e-3*mag, "q8_0 round-trip through kvq_test_dequant_row (gh #71 layout pin)");
+    }
 }
 
 static void test_shutdown_order() {
@@ -605,12 +629,12 @@ static void test_publish_bit_identity() {
                     rng = rng*1664525u + 1013904223u;
                     dst[b] = (uint8_t) (rng >> 16);
                 }
-                // f32 block scales: keep them finite and sane
+                // q8_0 blocks: {f16 d; int8 qs[32]} - finite, sane scales at block offset 0
                 for (int32_t blk = 0; blk < D/32; ++blk) {
                     rng = rng*1664525u + 1013904223u;
                     const float sc = ((float) (rng % 4096u))/2048.0f; // ~[0,2]
                     const ggml_fp16_t h = ggml_fp32_to_fp16(sc);
-                    memcpy(dst + (size_t) blk*34 + 32, &h, sizeof(h));
+                    memcpy(dst + (size_t) blk*34, &h, sizeof(h));
                 }
                 memcpy(pool.rows_ptr(1, 0) + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0), dst, ROW);
             }
@@ -709,14 +733,14 @@ static void test_publish_bench() {
         for (int32_t g = 0; g < G; ++g) {
             for (int is_v = 0; is_v < 2; ++is_v) {
                 uint8_t * dst = pool.rows_ptr(0, 0) + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0);
-                for (size_t b = 0; b < 32; ++b) {
+                for (size_t b = 0; b < ROW; ++b) {
                     rng = rng*1664525u + 1013904223u;
                     dst[b] = (uint8_t) (rng >> 16);
                 }
                 for (int32_t blk = 0; blk < D/32; ++blk) {
                     rng = rng*1664525u + 1013904223u;
                     const ggml_fp16_t h = ggml_fp32_to_fp16(((float) (rng % 2048u))/1024.0f + 0.25f);
-                    memcpy(dst + (size_t) blk*34 + 32, &h, sizeof(h));
+                    memcpy(dst + (size_t) blk*34, &h, sizeof(h));
                 }
             }
         }

@@ -435,6 +435,8 @@ static void test_equivalence(ggml_backend_t cpu, ggml_backend_t gpu) {
         { "L8 cap 1024",        4, 8, 640, 2,      300,   1024, 900, Q8,  Q8, true,  true,  false, false },
         { "L1 no_vgain",        4, 1, 512, 2,      100,   256, 100,  Q8,  Q8, true,  true,  false, true  },
         { "L4 no_vgain res",    2, 4, 512, 2,      100,   256, 256,  Q8,  Q8, true,  true,  false, true  },
+        // gh #71 probe: ship geometry (chunk 8192, empty residency, cap 4101)
+        { "ship C8192",         4, 1, 8192, 1,      40,    4101, 0,   Q8,  Q8, false, false, false, false },
     };
 
     // the D=256 set runs a representative subset on CPU (the reference forward decodes
@@ -445,7 +447,7 @@ static void test_equivalence(ggml_backend_t cpu, ggml_backend_t gpu) {
         // D=256: the CPU reference forward decodes every coarse row per head with an
         // O(D^2) inner loop; run a small set there, the full grid on a GPU device
         if (!full_set && std::strcmp(ec.name, "one tail row") && std::strcmp(ec.name, "L1 no mask") &&
-                std::strcmp(ec.name, "L1 no_vgain")) {
+                std::strcmp(ec.name, "L1 no_vgain") && std::strcmp(ec.name, "ship C8192")) {
             continue;
         }
         kvq_problem<D> P;
