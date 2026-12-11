@@ -755,6 +755,18 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-61 (GPU-queue state 2026-12-11, issue #94 filed, .scratch/jobd-stale-probe-issue.md):
+  jobd's socrates device probe is STALE - two dead llama-cli pids still listed as
+  foreign_occupied while nvidia-smi shows 0 MiB on both cards - so job 43 (prefetch
+  confirmation cell) is refused foreign_work indefinitely (1369+ decisions). Sibling
+  session's job 39 legitimately holds the borg:card0 queue; our borg CPU-build
+  duplicates (41/44) canceled/no_fit behind it; HIP builds are borg-only (no hipcc on
+  socrates - job 46 proved it, failed in 2 s). ALSO: intermittent SQLITE_BUSY storms on
+  submit/cancel. Step-9 prerequisites on borg: LCB release shards (test*.jsonl) not yet
+  on borg (only probe-lcb-prompts.json at ~/git/ws71-lcb/, 20 entries with
+  qid/answer/reasoning) + ws25-qids.json copy. Jobs land automatically when the probe
+  refreshes; nothing else blocking.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
