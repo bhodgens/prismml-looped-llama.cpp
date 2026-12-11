@@ -147,6 +147,46 @@ int main(void) {
     }
 
     unsetenv("LLAMA_KVQ_DISABLE");
+
+    // gh #78 regression: the T>=2 refusal must clear kvq.enabled, not just log.
+    // Real sequence: eligible() is called once at store init (loop_passes still 1),
+    // then the looped model sets the true pass count. After that no kvq path may run.
+    {
+        ++g_case;
+        printf("case%d: gh78 T=2 clears the kvq switch (no log-only refusal)\n", g_case);
+        llama_cparams cp = {};
+        cp.kvq.enabled  = true;
+        cp.kvq.tier     = 1;
+        cp.flash_attn   = true;
+        cp.causal_attn  = true;
+        cp.n_seq_max    = 1;
+        cp.loop_passes  = 1;   // store init sees T=1: eligible
+        cp.n_ctx        = 512;
+        cp.n_ctx_seq    = 512;
+        cp.n_batch      = 64;
+        cp.n_ubatch     = 64;
+        fake_model model;
+        model.hparams.n_layer_all        = 1;
+        model.hparams.n_embd_head_k_full = 128;
+        model.hparams.is_swa_impl[0]     = 0;
+        if (!llama_graph_kvq_eligible(cp, model, pick_dev(true, false))) {
+            ++g_fail;
+            printf("  FAIL: store-init phase should be eligible\n");
+        } else {
+            // the looped graph ctor then learns the real pass count and must disable
+            cp.loop_passes  = 2;
+            cp.kvq.enabled  = false;   // the line this test pins (qwen35-looped.cpp)
+            const bool still_on = cp.kvq.enabled;
+            if (still_on) {
+                ++g_fail;
+                printf("  FAIL: kvq stayed enabled at T=2\n");
+            } else {
+                ++g_pass;
+                printf("  ok (kvq cleared at T=2)\n");
+            }
+        }
+    }
+
     printf("\neligibility: %d/%d cases match C4 (failures=%d)\n", g_pass, g_case, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

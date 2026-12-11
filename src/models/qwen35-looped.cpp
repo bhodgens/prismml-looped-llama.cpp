@@ -467,6 +467,9 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // mutable cparams: llm_graph_context holds a const ref to the live struct
     const_cast<llama_cparams &>(cparams).loop_passes = passes;
     if (cparams.kvq.enabled && passes != 1) {
+        // gh #78: log-only refusal still built packed nodes; clearing the switch
+        // here keeps every downstream kvq path inert (store, graph, per-slot)
+        const_cast<llama_cparams &>(cparams).kvq.enabled = false;
         LLAMA_LOG_INFO("%s: kvq refused, loop passes = %d (T=1 only until leaf 05)\n",
                 __func__, passes);
     }
