@@ -810,6 +810,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-56 (post-fix verification on sm_86, 2026-12-11, build b12443-9b2fccedc after merging
+  plan/kvq's fd93867fd into fix/kvq-issues, /tmp/kvq-F2.log on socrates, report updated
+  .scratch/gh71-sm86-boundary.md): the identical boundary cell (14063-token prompt, T=1,
+  -c 16384, --kvq) now publishes 8192 rows and the reasoning channel stays COHERENT - no
+  '3'-burst, output readable through the publish crossing. Generation t/s unchanged at 0.7
+  (that is #66's re-scan cost, separate). #71 fix CONFIRMED on NVIDIA after reproduce-on-
+  same-card pre-fix; CA-54's arch-neutral open question is closed. CA numbering note: the
+  merge of plan/kvq's own CA-50 (#71 fix row) was renumbered CA-55 to avoid the ID collision
+  with this branch's CA-50 (citation rot). ctest -R kvq 7/7 on the merged tree at 9b2fccedc.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
