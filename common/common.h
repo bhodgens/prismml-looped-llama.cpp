@@ -1096,6 +1096,19 @@ enum common_context_seq_rm_type {
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
 
+// #90: can the recurrent plane rewind a sequence so it restarts at p0?
+// only the last n_rs_seq token states exist as rollback snapshots; the server cuts at
+// seq_rm [p0, end), so the rewind depth is tail - p0 + 1 (0 = no-op past the tail)
+inline bool common_recr_rollback_fits(llama_pos tail, llama_pos p0, uint32_t n_rs_seq) {
+    if (tail < 0 || p0 <= 0) {
+        return false;
+    }
+    if (p0 > tail) {
+        return true; // removal past the tail is a no-op on the recurrent plane
+    }
+    return tail - p0 + 1 <= (llama_pos) n_rs_seq;
+}
+
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;

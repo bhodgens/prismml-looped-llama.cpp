@@ -1119,6 +1119,9 @@ private:
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
+    // #90 experiment switch: drop the recurrent plane from the prefix-reuse gate (default off, unsafe)
+    bool hybrid_reuse_bypass = false;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1431,6 +1434,13 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
+
+        if (const char * env = getenv("LLAMA_HYBRID_REUSE_BYPASS")) {
+            hybrid_reuse_bypass = atoi(env) != 0;
+            if (hybrid_reuse_bypass) {
+                SRV_WRN("%s", "gh90 experiment: recurrent plane gate bypassed - unsafe\n");
+            }
+        }
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -4223,7 +4233,13 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // #90 experiment: trust the attention window and ignore the recurrent plane.
+                                // the gate below protects the memory_seq_rm [p0, end) rewind at the cut point -
+                                // see LLAMA_HYBRID_REUSE_BYPASS, intended for the repro cell only
+                                const bool same_seq_reuse =
+                                    hybrid_reuse_bypass && llama_model_is_hybrid(model_tgt);
+
+                                if (pos_min >= pos_min_thold && !same_seq_reuse) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
