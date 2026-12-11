@@ -820,6 +820,14 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   merge of plan/kvq's own CA-50 (#71 fix row) was renumbered CA-55 to avoid the ID collision
   with this branch's CA-50 (citation rot). ctest -R kvq 7/7 on the merged tree at 9b2fccedc.
 
+- CA-57 (visibility rule, 2026-12-11, commit 883469502): --kvq now raises the log
+  verbosity floor to 4 at parse time unless the caller passed -lv higher. The gh #71
+  sm_86 boundary cell first ran blind (37 log lines at default verbosity; every store/
+  publish/refusal line invisible) and the "coherent short-prompt" verdicts were judged
+  from output text alone. Repro protocol for ANY kvq cell is now enforced by the binary:
+  verbosity >= 4, -np 1, and the slot log's n_tokens decides the boundary crossing
+  (not file size). Pinned by two test-arg-parser asserts.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
