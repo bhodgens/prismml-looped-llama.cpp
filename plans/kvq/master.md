@@ -733,7 +733,13 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   under BOTH posmask modes (#65 server-path VALIDATED; first zero-token POST = stop-eos on raw
   prompt for a chat model, not a defect - trivial prompt generated 34 t/s both arms, 'Paris.').
   Borg cleaned, board OUT logged, VRAM baseline 60MB.
-  REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-56 (DECK + perf-final, 2026-12-11): slide 6 now carries the full story - band table, CA-51
+  ruling row (quality accepted as measured, per-depth bars), hardware status through #62/#64/#65/
+  #66/#71 fixes with post-fix PARITY numbers (R9700 tg128: q8 56.02+-0.11 | kvq tier-2
+  55.80+-0.12 (0.996x) | tier-1 55.68+-0.08), 3060 boundary cell post-fix coherent, #78/#73 gate
+  fixes noted. Render verified (kv6-verify.js 0 clip 0 err). REMAINING: shaped-128K fair row
+  (socrates STATUSFS), W2 depth-differentiated re-measure post-#99 fix, 3090 install + bar cells,
+  #96 sm_70 packed refusal, #99 cli 131072 abort, ampere branch merge.
 - CA-52 (#78/#73 fixes LANDED + POST-FIX PERF: the 1.15x bar is dead on AMD, commit 5b7616893):
   (1) gh #78 root cause deeper than 'log-only': eligibility ran ONCE at context INIT when
   loop_passes was still 1 (context.cpp:343 comment), the looped ctor MUTATES live cparams
@@ -761,6 +767,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
   where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
   3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
+- CA-54 (perf re-measure closed + scope notes, 2026-12-11): (1) llama-cli -c 131072 --kvq tier-2
+  ABORTS at generation start post-publish: embedded-server httplib chunked read hang -> core
+  (gh #99; gdb trace in issue; q8 arm at same ctx completes; -c 65536 untested-bisect;
+  workaround llama-bench or smaller ctx). (2) llama-bench has NO --kvq plumbing (own arg parser,
+  flag is common/arg.cpp-only) - added to #80 scope: bench flag plumbing is a small patch, needed
+  before any bar-claim re-measure through bench. Authoritative post-fix tier-2/tier-1 numbers
+  remain CA-52 llama-cli cells (0.30x / 1.00x). (3) #96 filed (sm_70 packed refusal on CUDA
+  split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
+  generated CLEAN text where 2/1 looped - bits ladder confirmed as the quality lever (#82).
 - CA-53 (MERGE COMPLETE 2026-12-11, looped-qwen35 @ 27135236e incl 34d1a6fd3/41dfcb7b9/27135236e
   resolution chain): plan/kvq b28c042d1 merged --no-ff. Post-merge findings fixed inline:
   (1) three-way -np behavior conflict discovered - fix/kvq-issues fb30405c9 (sibling, already in
@@ -792,19 +807,38 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
-- CA-62 (prefetch discriminator 2026-12-12, jobs 87+89 on socrates:1, merged-main
-  build, logs ~/git/kvq-fix-eval/cells66/prefetch/, comment posted on #40): the SIGABRT
-  at publish is IN THE NEW TRIGGER PATH. lead=99 arm (no reachable trigger target):
-  EXIT=0, coherent 31.6 t/s, pf_placed=0. lead=2 arm: exit 134 in the decode thread
-  right after "published 1 chunk(s)". Round-2 fix needed in build_decode_graph's
-  trigger construction (suspect: fetch graph references table/ridx not materialized at
-  publish boundary; CPU fixtures pre-materialized so 244/244 passed). #40 stays OPEN;
-  prefetch stays inert-by-crash until round 2. Lead=99 config also = a working
-  prefetch-free kvq cell for any future gating.
+- CA-63 (prefetch r2 verify chain 2026-12-12, jobs 97/98, commits 139ee90d9 +
+  1e6b695db, reports .scratch/prefetch-r3-result.md + comments on #40): the r2
+  JOIN-undo fix moved the crash: pf2 (139ee90d9 build) aborted at anchor placement
+  GGML_ASSERT(!l.pending) store.cpp:1684 - the publish boundary DISCARDS the
+  in-flight graph before its JOIN computes, so pending survived to the next
+  placement. Follow-up 1e6b695db: the anchor now completes an orphaned prefetch
+  host-side (drop() contract) before asserting. pf3 (1e6b695db build, job 98 on
+  V100): EXIT=0, no assert - crash fix VERIFIED. kvq_trig2 anchors = 0 across
+  publish: anchors only build at graph construction and decode graphs are reused,
+  so the trigger never arms past publish (matches CA-40's construction-time note).
+  Prefetch e2e fire needs a forced graph rebuild post-publish - one more cell.
+  NEW FINDING: the 0.7 t/s '3'-wall appeared on the V100 at the publish boundary
+  on the CURRENT build (fd93867fd included) - sm_70 never had a clean boundary
+  cell (CA-48 cells 2/3 still unrun), so the wall is either arch-neutral depth
+  physics or the Volta path needs its own fd93867fd-class look. Re-run the pf3
+  protocol on the 3060 (sm_86) on THIS build to split those.
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
+- CA-55 (POST-MERGE PERF TRUTH, 2026-12-11, jobd jobs 95/90 on merged tip f5c5459c, R9700 tg128 p0 r3):
+q8 56.02+-0.11 | kvq tier-2 55.80+-0.12 (0.996x) | kvq tier-1 55.68+-0.08 (0.994x) -> KERNEL PATH
+IS PARITY. The CA-52 0.30x at 127.5K is a DEPTH/PAGING cost (publish fit 116s + per-token
+host-ring traffic at 122880 coarse rows), not kernel or store overhead. llama-bench lacks -p
+prompt-fill (p 0), so depth-differentiated numbers need the cli path (gh #99 blocks -c 131072
+--kvq; llama-bench --kvq plumbing landed f5c5459c). IMPLICATIONS: (1) tier-1/tier-2 speed is
+fine at shallow-mid ctx on AMD; (2) the 127K slowdown is addressable software work (fit off
+critical path already; ring traffic analysis next); (3) 3060/V100 post-fix cells expected
+similar parity at shallow ctx - depth slopes are the open question. llama-bench --kvq plumbing
+landed f5c5459c (--kvq/--kvq-tier flags, kvq/kvq_tier table columns, int parse; bool stream
+parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for slide 4
+(bench = no server, cleaner).
   memory (NaN rows -> chunk 1 corruption, latent segfault). Fix 3d82437af: new-rows range clamped to
   [p0, min(n_kv, p0+L)); query-Gram accumulates exactly once on the owning observation. VALIDATED
   (orchestrator-reproduced, deterministic x3): 1024-tok roundtrip K 0.146 / V 0.225 frob rel (K ~2^-2.8,
