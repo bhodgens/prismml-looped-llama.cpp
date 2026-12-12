@@ -1204,3 +1204,14 @@ Leaf documents freeze at dispatch; corrections ride dispatch context as dated ad
 - The genuinely novel design work is exactly one thing: lookahead/LRU under multi-pass (looped) visits.
   Everything else is port + adaptation. Keep stage-1 (VRAM-only tier, T=1) shippable on its own - it already
   answers #9's memory question for the 16 attention layers.
+
+- CA-59 (MULTI-GPU VERIFICATION COMPLETE, jobd 119/120, 2026-12-11): all three backends ran the
+  packed two-tier path post-fix at 31K: PREFETCH FIRED everywhere (pf_placed=1920 pf_fires=1920
+  on R9700/V100/3060) - gh #40 e2e affirmatively closed. No crashes, no '3'-burst anywhere
+  (#71 fix holds). Tier-2 decode penalty: R9700 0.30x @127K, V100 0.16x @31K (4.8-8.2 vs
+  q8 51-53), 3060 0.44x @31K (14.0 vs 31.6) - SIMT worst, MMA best, matches #66 kernel-floor.
+  V100 BEHAVIORAL finding: tier-2 output incoherent on the adversarial fixture (rambles) while
+  q8/tier-1 coherent - behavioral confirmation of CA-42/46 band findings at 2/1 bits; #82 bits
+  ladder is the fix direction. V100 tier-1 42.0 vs q8 51.3 (0.82x) - mild SIMT cost, more than
+  R9700's parity. Issue #109 tagged with the full multi-GPU summary. Remaining gap for the
+  1.15x bar: per-GPU 127K tier-2 numbers need gh #99 fix or bench prompt-fill (#80).
