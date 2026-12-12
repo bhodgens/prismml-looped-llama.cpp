@@ -435,6 +435,62 @@ static void test(void) {
         }
     }
 
+    {
+        printf("test-arg-parser: kvq n_parallel fixup (gh #73)\n");
+
+        // --kvq with a server-style auto/multi n_parallel clamps to 1 (OQ4
+        // single-stream contract), unless LLAMA_KVQ_FORCE_NP opts out
+        {
+            common_params p;
+            p.kvq.enabled = true;
+            p.n_parallel  = 4;
+            unsetenv("LLAMA_KVQ_FORCE_NP");
+            common_params_kvq_n_parallel_fixup(p);
+            assert(p.n_parallel == 1);
+        }
+
+        {
+            common_params p;
+            p.kvq.enabled = true;
+            p.n_parallel  = -1; // server auto
+            unsetenv("LLAMA_KVQ_FORCE_NP");
+            common_params_kvq_n_parallel_fixup(p);
+            assert(p.n_parallel == 1);
+        }
+
+        {
+            common_params p;
+            p.kvq.enabled = true;
+            p.n_parallel  = 4;
+            setenv("LLAMA_KVQ_FORCE_NP", "1", 1);
+            common_params_kvq_n_parallel_fixup(p);
+            assert(p.n_parallel == 4); // opt-out keeps N, stays dense
+            unsetenv("LLAMA_KVQ_FORCE_NP");
+        }
+
+        {
+            common_params p;
+            p.kvq.enabled = false; // default OFF: never touched
+            p.n_parallel  = 4;
+            unsetenv("LLAMA_KVQ_FORCE_NP");
+            common_params_kvq_n_parallel_fixup(p);
+            assert(p.n_parallel == 4);
+        }
+
+        // through the parser: --kvq + -np 4, then the fixup (init hook) clamps
+        {
+            common_params p;
+            std::vector<std::string> argv = { "binary_name", "--kvq", "-np", "4" };
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.kvq.enabled);
+            assert(p.n_parallel == 4);
+            common_params_kvq_n_parallel_fixup(p);
+            assert(p.n_parallel == 1);
+        }
+
+        printf("test-arg-parser: kvq n_parallel fixup OK\n\n");
+    }
+
     printf("test-arg-parser: all tests OK\n\n");
 }
 

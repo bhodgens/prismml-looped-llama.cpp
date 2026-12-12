@@ -733,9 +733,34 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   under BOTH posmask modes (#65 server-path VALIDATED; first zero-token POST = stop-eos on raw
   prompt for a chat model, not a defect - trivial prompt generated 34 t/s both arms, 'Paris.').
   Borg cleaned, board OUT logged, VRAM baseline 60MB.
-  (3) #55 fit port LANDED ampere @ this push (binary-halving + cliff tests; LSA/presets skipped
-  per absent-subsystem rule). (4) #59 SamLookup + #71/#72 fix lanes still running; #71 lane mid-
-  edit on kvq-attn-launch.cuh + store (do not touch kvq sources until it reports).
+  REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-52 (#78/#73 fixes LANDED + POST-FIX PERF: the 1.15x bar is dead on AMD, commit 5b7616893):
+  (1) gh #78 root cause deeper than 'log-only': eligibility ran ONCE at context INIT when
+  loop_passes was still 1 (context.cpp:343 comment), the looped ctor MUTATES live cparams
+  (qwen35-looped.cpp:468 const_cast), and build_attn_mha trusted kvq_active() alone + gh66 ring
+  override bypassed posmask precedence -> 65 packed nodes at T=2 on CUDA. Fix: eligibility
+  retargeted to llama_hparams, exported llama_graph_kvq_build_gate = store_registered &&
+  eligible(LIVE cparams), packed branch ANDs it + once-per-graph refused INFO. Eligibility table
+  18 rows incl leak-scenario rows 13-18. (2) gh #73: common_params_kvq_n_parallel_fixup in
+  common_init_from_params (server/cli/run shared path) clamps n_parallel->1 + WARN;
+  LLAMA_KVQ_FORCE_NP opts out; arg-parser rows clamp/auto/force/off + e2e parse. My gates: build
+  0 err, eligibility 18/18, T=2 -> zero packed nodes, kvq 5/5, arg-parser green, ASCII clean.
+  Both closed on GitHub.
+  (3) POST-FIX PERF (perf lane deleg_8648b6a7 JOB A/B via jobd, R9700 127.5K medians x3, quiet):
+  q8 pp 612.9 / tg 20.5 | kvq tier-2 pp 316.2 / tg 6.2 = 0.30x CONFIRMS pre-fix 0.31x was REAL
+  (fix made output coherent; perf unchanged). tier-1 1.00x (20.5) but INERT at 127K (published=0
+  - residency needs the host tier at this depth). Bits sweep: 2/1=6.0, 2/4=3.5, 4/4=3.5 t/s (2x
+  bits ~ 0.56x speed), cap16384 = 0.90x. VRAM at 127K: q8 11486 MB vs kvq 2/1 10501 MB - SAVES
+  ONLY ~1 GB for a 3.3x decode tax. 3060 fixed-tree: kvq/q8 tg 0.44x, pp 0.26x. Triangulation:
+  SIMT-decode tax ~0.30-0.44x across two SIMT cards vs MMA proxy; V100 packed UNMEASURED (new
+  defect: sm_70 single-GPU build refuses 'packed two-tier needs all attention layers on one
+  device' despite 65/65 offloaded - buffer-type mismatch suspect, file under kvq-issues).
+  (4) CONSEQUENCE (owner ruling CA-51 Q2 execution): the #9 1.15x bar is UNREACHABLE on R9700
+  tier-2 even post-fix (0.30x, 3.3x decode tax for ~1 GB VRAM saved); the compression dial makes
+  it WORSE (more bits = slower + more VRAM). Per owner ruling: tier-2 stays band-refused on AMD;
+  tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
+  where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
+  3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
 - CA-50 (#71 FIXED + jobd adoption, 2026-12-11): (1) gh #71 root cause = kvq_test_dequant_row
   (store.h:120) read block_q8_0 as {qs[32]; f16 d} vs real {f16 d; qs[32]} (ggml-common.h:308):
   publish fit dequantized SHIFTED bytes -> NaN mu/step -> #62 guard flat-2-bit -> constant code

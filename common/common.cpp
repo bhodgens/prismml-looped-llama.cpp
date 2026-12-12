@@ -1460,8 +1460,33 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+void common_params_kvq_n_parallel_fixup(common_params & params) {
+    // gh #73: the kvq packed path has a single-stream contract (OQ4 refuses
+    // n_seq_max != 1 at llama init, WARN only). the server defaults n_parallel
+    // to auto->4, so an explicit --kvq would silently stay dense. clamp to 1
+    // before llama_init; called from common_init_from_params, the one hook
+    // shared by the server/cli/run paths.
+    if (!params.kvq.enabled || params.n_parallel == 1) {
+        return;
+    }
+
+    if (std::getenv("LLAMA_KVQ_FORCE_NP") != nullptr) {
+        COM_WRN("kvq: LLAMA_KVQ_FORCE_NP set, keeping n_parallel = %d - the kvq eligibility refuses multi-seq, inference stays dense\n",
+                params.n_parallel);
+        return;
+    }
+
+    COM_WRN("%s", "kvq: forcing -np 1 (single-stream contract OQ4); override with LLAMA_KVQ_FORCE_NP=1 to keep N and stay dense\n");
+    params.n_parallel = 1;
+}
+
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     auto & spec = params.speculative;
+
+    // kvq (gh #73): single-stream contract clamp, before llama_init (OQ4 refuses
+    // n_seq_max != 1 at eligibility; the server auto-default makes it silent).
+    common_params_kvq_n_parallel_fixup(params);
+
     if (!spec.draft.n_max_set && common_params_offload_cuda(params) &&
         std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec.types.end()) {
         spec.draft.n_max = COMMON_SPEC_MTP_N_MAX_CUDA;

@@ -499,14 +499,27 @@ bool llama_graph_posmask_eligible(const llama_cparams & cparams,
 class llama_kvq_store;
 
 // kvq (plans/kvq C4): eligibility predicate, exported for tests (F6 table).
+// normative form in plans/kvq/master.md.
 // engages only when ALL true: --kvq on, env unset (LLAMA_KVQ_DISABLE), FA on,
-// causal, n_seq_max == 1 (OQ4 hard-refuse), VRAM tier, head_dim in {128, 256},
-// loop passes == 1 (T>=2 refusal, CA-7). GPU nodes additionally need the C6
-// per-node probe (build path); CPU never serves kvq at runtime, so dev is a
-// non-CPU device when this returns true.
+// causal, n_seq_max == 1 (OQ4 hard-refuse), tier in {VRAM, HOST}, head_dim in
+// {128, 256}, loop passes == 1 (T>=2 refusal, CA-7/gh #78). GPU nodes
+// additionally need the C6 per-node probe (build path); CPU never serves kvq at
+// runtime, so dev is a non-CPU device when this returns true.
+// gh #78: takes llama_hparams so the graph builders re-run the SAME predicate
+// with live cparams at build time (single authoritative gate).
 bool llama_graph_kvq_eligible(const llama_cparams & cparams,
-                              const llama_model & model,
+                              const llama_hparams & hparams,
                               ggml_backend_dev_t dev);
+
+// gh #78: the authoritative build-time gate of the packed branch in
+// build_attn_mha: a registered store must still pass llama_graph_kvq_eligible
+// with the graph's LIVE cparams (the looped ctor mutates loop_passes after the
+// store registered at init). exported for the F6 table test; defined in
+// llama-graph.cpp.
+bool llama_graph_kvq_build_gate(const llama_cparams & cparams,
+                                const llama_hparams & hparams,
+                                ggml_backend_dev_t dev,
+                                bool store_registered);
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 public:
@@ -1335,6 +1348,7 @@ struct llm_graph_context {
     llama_kvq_store * const kvq_store; // kvq (CA-29): null unless the packed path engaged (const ptr, mutable target)
     mutable bool kvq_store_declined = false; // CA-29: once the probe declines, the graph stays dense
     mutable bool kvq_store_engaged = false;  // CA-29: first-accept log (once per graph)
+    mutable bool kvq_store_refused = false;  // gh #78: first build-time eligibility re-check refusal log
 
     const llama_prec_policy * prec_policy;
 

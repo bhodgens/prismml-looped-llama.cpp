@@ -855,7 +855,7 @@ void llama_context::kvq_store_init() {
     }
 
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k0->buffer));
-    if (!llama_graph_kvq_eligible(cparams, model, dev)) {
+    if (!llama_graph_kvq_eligible(cparams, model.hparams, dev)) {
         LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense\n", __func__);
         return;
     }
