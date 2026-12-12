@@ -761,6 +761,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
   where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
   3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
+- CA-54 (perf re-measure closed + scope notes, 2026-12-11): (1) llama-cli -c 131072 --kvq tier-2
+  ABORTS at generation start post-publish: embedded-server httplib chunked read hang -> core
+  (gh #99; gdb trace in issue; q8 arm at same ctx completes; -c 65536 untested-bisect;
+  workaround llama-bench or smaller ctx). (2) llama-bench has NO --kvq plumbing (own arg parser,
+  flag is common/arg.cpp-only) - added to #80 scope: bench flag plumbing is a small patch, needed
+  before any bar-claim re-measure through bench. Authoritative post-fix tier-2/tier-1 numbers
+  remain CA-52 llama-cli cells (0.30x / 1.00x). (3) #96 filed (sm_70 packed refusal on CUDA
+  split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
+  generated CLEAN text where 2/1 looped - bits ladder confirmed as the quality lever (#82).
 - CA-53 (MERGE COMPLETE 2026-12-11, looped-qwen35 @ 27135236e incl 34d1a6fd3/41dfcb7b9/27135236e
   resolution chain): plan/kvq b28c042d1 merged --no-ff. Post-merge findings fixed inline:
   (1) three-way -np behavior conflict discovered - fix/kvq-issues fb30405c9 (sibling, already in
