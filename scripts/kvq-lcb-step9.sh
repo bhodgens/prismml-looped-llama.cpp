@@ -538,7 +538,11 @@ echo "== step 9: graded cells ($PAIRING pairing) =="
 RESULTS_TSV="$OUT/results.tsv"
 : > "$RESULTS_TSV"
 run_cell() { # <arm> <qid>
-    local arm=$1 qid=$2 log="$OUT/logs/server.$qid.$arm.log" rj="$OUT/requests/$qid.$arm.json"
+    # split the declaration: expanding $arm inside the same `local` list hits
+    # set -u when arm was previously unset (all words expand before assignment)
+    local arm=$1
+    local qid=$2
+    local log="$OUT/logs/server.$qid.$arm.log" rj="$OUT/requests/$qid.$arm.json"
     mkdir -p "$OUT/logs" "$OUT/requests"
     if [[ -f "$rj" && "$arm" == "q8" && "$SKIP_SCREEN" == "1" ]]; then
         :  # reuse allowed only for explicit re-runs; default always re-runs
