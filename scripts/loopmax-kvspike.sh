@@ -18,6 +18,12 @@
 #   G3 OFF reps must contain zero bound lines
 #   G6 OFF-arm median tau within 2.28 +/- 0.15 or the run is NOT-COMPARABLE
 #
+# gh105 harness rules: failed chat calls are FAIL rows (G4-VOID-COUNT), counted
+# and never averaged; G2 parses content OR reasoning_content (gh104 map) and
+# voids on >20% empty-text rows so equality can never pass empty-vs-empty.
+# Batch barriers, if added, must wait tracked client pids - a bare `wait` also
+# waits for the backgrounded server and opens the barrier only when it dies.
+#
 # usage: loopmax-kvspike.sh <build-dir> <model.gguf> <tag> [--reps N] [--dry-run] [--check-impl]
 #   --dry-run    print the full plan, touch no GPU (board-safe)
 #   --check-impl assert the KVCOND gate exists in this build before burning a window
@@ -174,14 +180,19 @@ run_cell() { # $1=arm $2=rep $3=port
     done
     (( ready )) || { kill "$spid" 2>/dev/null; die "server $arm.$rep never got healthy"; }
 
-    local i=0
+    local i=0 fails=0 total=${#PROMPTS[@]}
     for p in "${PROMPTS[@]}"; do
         i=$((i+1))
-        curl -sf "http://127.0.0.1:$port/v1/chat/completions" \
+        # gh105: a failed call is a FAIL row - counted, never silently averaged;
+        # keep jsonl line alignment so G2 compares the same prompt indices
+        if ! curl -sf "http://127.0.0.1:$port/v1/chat/completions" \
             -H "Content-Type: application/json" \
-            -d "$(chat_payload "$p" "$i")" >> "$resp" || { kill "$spid" 2>/dev/null; die "chat call failed $arm.$rep p$i"; }
+            -d "$(chat_payload "$p" "$i")" >> "$resp"; then
+            fails=$((fails+1))
+        fi
         echo >> "$resp"
     done
+    (( fails == 0 )) || echo "G4-VOID-COUNT $arm.$rep: $fails/$total chat calls failed (FAIL rows, not averaged)" >> "$OUT/gates.txt"
 
     kill -TERM "$spid" 2>/dev/null; wait "$spid" 2>/dev/null || true
 
@@ -215,14 +226,25 @@ def texts(path):
     for line in open(path):
         line = line.strip()
         if line:
-            out.append(json.loads(line)["choices"][0]["message"]["content"])
+            ch = json.loads(line)["choices"][0]["message"]
+            # gh104 map: think -> reasoning_content, answer -> content; mid-think
+            # truncation leaves content empty, so equality on content alone is a
+            # vacuous empty-vs-empty pass. Parse content OR reasoning_content.
+            out.append((ch.get("content") or "") + "\n" + (ch.get("reasoning_content") or ""))
     return out
 try:
-    same = texts(ctl) == texts(off)
+    a, b = texts(ctl), texts(off)
+    same = a == b
+    # >20% empty-text rows void the cell; never pass on empty
+    n = max(len(a), 1)
+    empt = sum(1 for x in a if not x.strip())
 except Exception as e:
     print(f"G2-ERR {tag}: {e}")
 else:
-    print(f"G2 {'PASS' if same else 'VOID'} {tag}: T=1 KVCOND {'identical to' if same else 'DIFFERS from'} plain T=1")
+    if empt * 5 > n:
+        print(f"G2-VOID {tag}: {empt}/{len(a)} rows empty_text (vacuous equality guard, gh104)")
+    else:
+        print(f"G2 {'PASS' if same else 'VOID'} {tag}: T=1 KVCOND {'identical to' if same else 'DIFFERS from'} plain T=1")
 PYEOF
     fi
 }
@@ -280,6 +302,17 @@ for rep in $(seq 1 "$REPS"); do
 done
 
 # summary + verdict
+# gh105 post-cell sanity assert: every cell must have exactly ${#PROMPTS[@]}
+# response lines; short cells are PARTIAL, their tau is not silently trusted
+NP=${#PROMPTS[@]}
+PARTIAL=""
+for arm in "${ARMS[@]}"; do
+    for rep in $(seq 1 "$REPS"); do
+        n=$(wc -l < "$OUT/responses.$arm.$rep.jsonl" 2>/dev/null || echo 0)
+        (( n == NP )) || PARTIAL="$PARTIAL $arm.$rep(done=$n/$NP)"
+    done
+done
+[[ -n "$PARTIAL" ]] && echo "CELL-PARTIAL:$PARTIAL" >> "$OUT/gates.txt"
 {
     echo "== loopmax kvspike $TAG =="
     for arm in "${ARMS[@]}"; do
@@ -300,5 +333,7 @@ done
 } | tee "$OUT/summary.txt"
 
 if grep -q VOID "$OUT/gates.txt"; then echo "DONE-GATES-FAILED" > "$OUT/STATUS"; exit 1; fi
+# gh105: a short cell is PARTIAL, never DONE (done==N else mark cell PARTIAL)
+if grep -q CELL-PARTIAL "$OUT/gates.txt"; then echo "PARTIAL (see gates.txt CELL-PARTIAL)" > "$OUT/STATUS"; exit 1; fi
 echo "DONE" > "$OUT/STATUS"
 exit 0
