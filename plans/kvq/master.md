@@ -804,6 +804,18 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
+- CA-55 (POST-MERGE PERF TRUTH, 2026-12-11, jobd jobs 95/90 on merged tip f5c5459c, R9700 tg128 p0 r3):
+q8 56.02+-0.11 | kvq tier-2 55.80+-0.12 (0.996x) | kvq tier-1 55.68+-0.08 (0.994x) -> KERNEL PATH
+IS PARITY. The CA-52 0.30x at 127.5K is a DEPTH/PAGING cost (publish fit 116s + per-token
+host-ring traffic at 122880 coarse rows), not kernel or store overhead. llama-bench lacks -p
+prompt-fill (p 0), so depth-differentiated numbers need the cli path (gh #99 blocks -c 131072
+--kvq; llama-bench --kvq plumbing landed f5c5459c). IMPLICATIONS: (1) tier-1/tier-2 speed is
+fine at shallow-mid ctx on AMD; (2) the 127K slowdown is addressable software work (fit off
+critical path already; ring traffic analysis next); (3) 3060/V100 post-fix cells expected
+similar parity at shallow ctx - depth slopes are the open question. llama-bench --kvq plumbing
+landed f5c5459c (--kvq/--kvq-tier flags, kvq/kvq_tier table columns, int parse; bool stream
+parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for slide 4
+(bench = no server, cleaner).
   memory (NaN rows -> chunk 1 corruption, latent segfault). Fix 3d82437af: new-rows range clamped to
   [p0, min(n_kv, p0+L)); query-Gram accumulates exactly once on the owning observation. VALIDATED
   (orchestrator-reproduced, deterministic x3): 1024-tok roundtrip K 0.146 / V 0.225 frob rel (K ~2^-2.8,
