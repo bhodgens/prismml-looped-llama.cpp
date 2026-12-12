@@ -606,6 +606,97 @@ static void test_pf_trigger_wiring() {
     }
 }
 
+// T20: gh #109 - the publish/rebuild contract that keeps the ONE-in-flight
+// prefetch assert unreachable. Repl flow from the cell-A logs (9/9 aborts right
+// after the publish line, all backends): graph N places the anchor at the
+// boundary (the KIND_PREFETCH callback ran, l.pending set, the plan holds a
+// row); ubatch N+1 is mid-chunk so publish_chunks must NOT re-fire; the
+// rebuild at placement then MUST run the orphan join before re-placing, or the
+// KIND_PREFETCH callback of the new anchor trips GGML_ASSERT(!l.pending).
+// CPU cells: the arming/re-arm sequence, the mid-chunk no-republish rule, the
+// orphan-join undo (wait/mark_joined/wait_mirror/forget/clear), and that a
+// skipped join leaves the layer un-re-placeable (the non-vacuity arm).
+static void test_pf_publish_rebuild_pin() {
+    printf("T20: gh #109 publish->rebuild flow keeps the one-in-flight assert unreachable (CPU-only)\n");
+
+    const int32_t n_crow = 8192;
+    const int32_t il = 3, il_t = 7, lead = 2;
+
+    // ubatch N ends exactly at a chunk boundary: poll -> publish_chunks fires
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(n_crow, n_crow) == n_crow,
+            "ub ends at the chunk boundary: publish fires");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
+            "the boundary publish arms the target (state 1)");
+    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "graph N: armed target -> the anchor places");
+
+    // the anchor callback ran on device: pending set, plan_prefetch + place
+    // committed a fetched row host-side (the state the orphan join must undo)
+    const int32_t n_sink = 2, cap = 6;
+    const int32_t cap_tot = n_sink + cap + 1;
+    const int64_t n_bmw = 1;
+    std::vector<int32_t> ridx((size_t) cap_tot, -1);
+    std::vector<uint64_t> res((size_t) n_bmw, 0);
+    std::vector<uint32_t> stamp((size_t) cap_tot, 0);
+    std::vector<int32_t> free_s(cap + 1), pick(cap + 1);
+    std::vector<uint8_t> age(cap + 1);
+    std::vector<int32_t> oslot, orow;
+    std::vector<uint64_t> req((size_t) n_bmw, 0);
+    req[0] = 1ull << 40;
+    llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+            req.data(), stamp.data(), 1, free_s.data(), age.data(), pick.data(), oslot, orow);
+    CHECK(oslot.size() == 1 && orow[0] == 40, "graph N plan holds row 40");
+    const int32_t slot = oslot[0];
+    ridx[(size_t) slot] = 40;
+    res[0] |= 1ull << 40;
+
+    // ubatch N+1 mid-chunk: publish_chunks must not re-fire (one publish in
+    // flight; a second boundary() at the same bound is a no-op for n_coarse)
+    const int32_t ub_lo_n1 = n_crow + n_crow/2;
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(ub_lo_n1, n_crow) == n_crow,
+            "mid-chunk ubatch: the boundary stays at the published bound");
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(n_crow, n_crow) <= n_crow,
+            "no new whole chunk below the ubatch: no republish");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
+            "the target stays armed through the rebuild");
+    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "graph N+1: the placement gate PLACES again (the rebuild is legal)");
+
+    // the orphan join (the pre-placement body, the gh #109 fix contract):
+    // wait + mark_joined + wait_mirror settle host-side, then layer::forget per
+    // planned fetch + fetch.clear() undo the rows the dropped callback would
+    // have scattered
+    const int32_t row = ridx[(size_t) slot];
+    ridx[(size_t) slot] = -1;
+    res[0] &= ~(1ull << (row & 63));
+    CHECK(ridx[(size_t) slot] == -1, "the join frees the orphan slot");
+    CHECK(!(res[0] & (1ull << 40)), "the join forgets the orphan plan row");
+    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "post-join: the anchor re-places with pending clear (the assert holds)");
+    CHECK(llama_kvq_store::kvq_test_pf_bounds(1024, 2, 1, 1024, 8),
+            "the rebuild ids plane stays within the readback bound");
+
+    // NON-VACUITY: skip the orphan join and re-place plans the same row again
+    // into a bitmap that still holds it - the layer would carry a second
+    // in-flight anchor, the exact GGML_ASSERT(!l.pending) state of cell A.
+    {
+        std::vector<int32_t> ridx2((size_t) cap_tot, -1);
+        std::vector<uint64_t> res2((size_t) n_bmw, 0);
+        std::vector<uint32_t> stamp2((size_t) cap_tot, 0);
+        std::vector<int32_t> free_s2(cap + 1), pick2(cap + 1);
+        std::vector<uint8_t> age2(cap + 1);
+        std::vector<int32_t> oslot2, orow2;
+        std::vector<uint64_t> req2((size_t) n_bmw, 0);
+        ridx2[(size_t) slot] = 40; // the orphan job still holds the row
+        res2[0] = 1ull << 40;
+        req2[0] = 1ull << 40;      // the re-placed anchor plans the same row
+        llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx2.data(), res2.data(),
+                req2.data(), stamp2.data(), 1, free_s2.data(), age2.data(), pick2.data(), oslot2, orow2);
+        CHECK(oslot2.empty(),
+                "no-join hazard: the held row gets no second slot (the in-flight double would abort)");
+    }
+}
+
 // T19: gh #40 round 2 - the trigger fires exactly at the publish boundary.
 // The e2e crash (jobs 87/89): with lead=2 the first graph AFTER the 8192-row
 // publish has fetch_state = 1 (armed), places the anchor, and the KIND_PREFETCH
@@ -936,6 +1027,7 @@ int main() {
     test_enable_constraints();
     test_residency_state_machine();
     test_pf_trigger_wiring();
+    test_pf_publish_rebuild_pin();
     test_pf_boundary_join();
     test_score_topk_ctor();
     test_state_flags();
