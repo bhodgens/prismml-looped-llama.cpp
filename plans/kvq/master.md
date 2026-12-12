@@ -761,12 +761,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   SIMT-decode tax ~0.30-0.44x across two SIMT cards vs MMA proxy; V100 packed UNMEASURED (new
   defect: sm_70 single-GPU build refuses 'packed two-tier needs all attention layers on one
   device' despite 65/65 offloaded - buffer-type mismatch suspect, file under kvq-issues).
-  (4) CONSEQUENCE (owner ruling CA-51 Q2 execution): the #9 1.15x bar is UNREACHABLE on R9700
-  tier-2 even post-fix (0.30x, 3.3x decode tax for ~1 GB VRAM saved); the compression dial makes
-  it WORSE (more bits = slower + more VRAM). Per owner ruling: tier-2 stays band-refused on AMD;
-  tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
-  where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
-  3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
+  (4) CONSEQUENCE (owner ruling CA-51 Q2 execution, PRE-CA-58): the #9 1.15x bar was unreachable
+  on R9700 tier-2 in the pre-CA-58 state (0.30x, 3.3x decode tax for ~1 GB VRAM saved). CA-58
+  below supersedes: the abort was a separate bug (#109) and the perf picture needs re-measure.
+- CA-58 (#109 FIXED across all backends, 2026-12-11): root cause = graph rebuilds drop the old
+  KIND_PREFETCH copy callback before it runs -> l.pending survives on the target layer -> the
+  re-emitted anchor's callback asserts ONE-in-flight. Fix: build site joins (wait(lt)) an
+  outstanding prefetch before placing (store.cpp, commit 60759647a plan/kvq; carried to
+  looped-qwen35 post-merge). Re-verify cells submitted via jobd (116 borg R9700 127.5K x3 tier-2;
+  117 socrates V100 + 3060 31K x2 each) on the fixed tip a64fcf0a8. PASS criteria: rc=0 xN,
+  published line, residency dtor, no assert. If PASS: the post-fix perf numbers become clean and
+  the tier-2 W2 re-measure can finally run. Merge state: looped-qwen35 already carries the fix.
 - CA-54 (perf re-measure closed + scope notes, 2026-12-11): (1) llama-cli -c 131072 --kvq tier-2
   ABORTS at generation start post-publish: embedded-server httplib chunked read hang -> core
   (gh #99; gdb trace in issue; q8 arm at same ctx completes; -c 65536 untested-bisect;
