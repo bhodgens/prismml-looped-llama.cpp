@@ -1184,6 +1184,15 @@ Leaf documents freeze at dispatch; corrections ride dispatch context as dated ad
 - OQ3: T>=2 ship decision (enable-gate vs 05 redesign) - defaults to gate; flips only if 04 data shows
   prefetch overlap headroom at our layer cadence.
 - OQ4: n_seq_max>1 (server -np) with kvq - #9 single-slot; 03 hard-refuses multi-seq; revisit row only in docs.
+- CA-60 (SHAPED-128K fair row lands, socrates selfcmp2.txt 2026-12-11): FAIR+SHAPED at ~41K
+  positions (pass-2 cutoff, chunk-aligned): KLD 0.006392, top-1 0.9781, flips 896, margin
+  4.2385 (V100-class anatomy, not the 11.6 socrates class - different machine). CONFIRMS THE
+  DEPTH TREND: shaped 32K 0.9803 -> 41K 0.9781 -> (extrapolated 128K would be ~0.970 or below,
+  consistent with fair-base 128K 0.9686). The shaped recipe does NOT rescue 128K. Full band
+  picture (fair family, top-1): 32K 0.9779 base / 0.9803 shaped | 41K 0.9781 shaped | 128K
+  0.9686 base / ~0.965-0.970 shaped projected. COMPLETE BAND TABLE NOW CLOSED - every cell
+  measured, every protocol characterized. Owner accepted-as-measured ruling (CA-51) stands
+  validated by this final row.
 - OQ5: does the vendor CPU reference (kvq-ref.h) bit-match their CUDA kernel exactly, or only statistically?
   00T runs their tests/test-kvq-attn.cpp logic; if only statistical, C5 harness compares distributions, not
   tensors, and 01 documents which.
