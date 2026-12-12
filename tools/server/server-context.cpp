@@ -1123,6 +1123,10 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
+    // gh95b: qwen35_looped keeps the stock prompt batch splits (issue #95) while its
+    // checkpoints stay disabled (ws40)
+    bool arch_qwen35_looped = false;
+
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
@@ -1475,6 +1479,9 @@ private:
         // exact poison sequence is clean (ws40 expI/fixM) while every in-memory sanitize variant
         // stayed poisoned. Disable checkpoint-based memory preservation for the looped arch; prefix
         // reuse falls back to the normal prompt-cache path.
+        // gh95b: the checkpoint batch splits (user-start + 4/n_ubatch-offset breaks) also shape
+        // the prompt ubatches on stock; keep the same splits for the looped arch (checkpoint
+        // creation stays off) so the T=1 prefill GEMM widths match stock. Issue #95.
         {
             char loop_key_buf[128] = {0};
             if (llama_model_meta_val_str(model_tgt, "general.architecture", loop_key_buf, sizeof(loop_key_buf)) > 0
@@ -1483,6 +1490,7 @@ private:
                     SRV_WRN("%s", "context checkpoints disabled for qwen35_looped (cross-request state contamination, ws40)\n");
                 }
                 params_base.n_ctx_checkpoints = 0;
+                arch_qwen35_looped = true;
             }
         }
 
@@ -4364,6 +4372,11 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
+                    // gh95b: the looped arch keeps the checkpoint batch splits (the splits
+                    // shape the prompt ubatches identically to stock) without creating any
+                    // checkpoint - issue #95
+                    const bool do_split = do_checkpoint || (arch_qwen35_looped && slot.task->type == SERVER_TASK_TYPE_COMPLETION);
+
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -4375,7 +4388,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                            n_swa > 0) && !arch_qwen35_looped;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -4474,7 +4487,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_split && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4488,7 +4501,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_split) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4534,7 +4547,13 @@ private:
                         const bool every_nt_due = params_base.checkpoint_every_nt > 0 &&
                             n_tokens_start >= (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back().n_tokens) +
                                               params_base.checkpoint_every_nt;
-                        if (!is_user_start && !near_prompt_end && !every_nt_due) {
+                        if (arch_qwen35_looped) {
+                            // gh95b: stock splits at every checkpoint-eligible point; mirror
+                            // that for the looped arch so the ubatch shapes match (issue #95)
+                            if (!is_user_start && !near_prompt_end) {
+                                do_checkpoint = false;
+                            }
+                        } else if (!is_user_start && !near_prompt_end && !every_nt_due) {
                             do_checkpoint = false;
                         }
                     }
