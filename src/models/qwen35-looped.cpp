@@ -750,6 +750,14 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         // graph defers the crop to after result_norm so per-pass outputs keep full
         // token width (crop_after_nextn below).
 
+        // issue #95: at passes == 1 emit the stock crop shape (2 GET_ROWS before
+        // the residual add, qwen35.cpp:220-223) so the T=1 graph is node-for-node
+        // equal to stock; T >= 2 keeps the deferred crop.
+        if (passes == 1 && il == m_loop_n_phys - 1 && crop_before_nextn(inp_out_ids)) {
+            out   = ggml_get_rows(ctx0, out,   inp_out_ids);
+            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        }
+
         out = ggml_add(ctx0, out, inpSA);
         cb(out, "attn_residual", il);
 
@@ -899,7 +907,10 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // crop_before (no nextn reader or masked) and crop_after (unmasked nextn
     // reader, e.g. the MTP draft's target pass) - otherwise out_ids would be
     // an input with no consumer and no buffer (GGML_ASSERT(buffer) abort).
-    if (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids)) {
+    // issue #95: at passes == 1 crop_before was already applied in run_layer
+    // (stock crop shape), so skip it here; crop_after still applies.
+    const bool crop_done = passes == 1 && crop_before_nextn(inp_out_ids);
+    if (!crop_done && (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids))) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
