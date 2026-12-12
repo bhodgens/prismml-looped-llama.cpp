@@ -824,6 +824,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   physics or the Volta path needs its own fd93867fd-class look. Re-run the pf3
   protocol on the 3060 (sm_86) on THIS build to split those.
 
+- CA-64 (sm_70 vs sm_86 split proven, 2026-12-12, job 99 on socrates:1, issue #106
+  filed, .scratch/pf4-sm86-clean.md): identical build (424f2e83c incl. fd93867df +
+  1e6b695db), identical 14063-token publish-crossed prompt: sm_86 (3060) is CLEAN -
+  EXIT=0, coherent reasoning through publish - while sm_70 (V100, pf3/job 98) walls
+  at 0.7 t/s with the '3'-burst. The remaining publish-boundary wall is
+  SM_70-SPECIFIC (Volta path: suspect the sm_70 kernel variants' q8_0 dequant or
+  fp16 accumulate order in fattn-volta tiles), refining CA-54's arch-neutral wording
+  (that was true for the #71 dequant bug, which fd93867fd fixed; the residual wall
+  is not). 1e6b695db anchor-undo holds on both archs (no assert anywhere). Prefetch
+  trigger: 0 placements past publish on both (anchors only at graph construction,
+  per CA-63) - e2e fire still needs a forced rebuild cell. Ship consequence: kvq
+  tier-2 publish-crossed cells must be labeled per-arch; sm_86 is the reference
+  arch until the sm_70 investigation lands.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
