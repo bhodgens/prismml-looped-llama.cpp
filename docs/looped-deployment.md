@@ -575,6 +575,13 @@ KERNEL VERIFICATION (2026-12-08, CA-26/27/32; leaves 02a/02b/06 all REVIEWED + C
 | F5, V100 SIMT | socrates V100 | green, nmse <= 7.3e-07, bitwise (2 determinism bugs found + fixed, CA-27) |
 | F9, HIP SIMT | borg gfx1201 + gfx1151 | green BOTH targets, nmse <= 7.3e-07, 30/30 bitwise |
 
+W1 STOCK BASELINE (2026-12-10, R9700, build b12424, STOCK decode no-MTP, labeled rows):
+R9700 tg128 15.21 +-0.05 t/s (r5) @load 3.1; pp2048 346.76 +-1.11 t/s (r3).
+
+POST-FIX PARITY (2026-12-12): tg128 llama-bench q8 56.02 +-0.11 t/s | kvq tier-2
+55.80 t/s (0.996x) | kvq tier-1 55.68 t/s (r3, build b12553). kvq now within 0.4 pct
+of the q8 baseline at tg128.
+
 FLEET NOTE (CA-25): findings-s3's premise "no Ampere+ GPU in the fleet" was WRONG - socrates
 has a third GPU, RTX 3060 12GB (sm_86). It serves correctness cells only; the 11.9 GB VRAM
 cannot hold deep-context cells, so the perf bar stays on borg R9700 per #9.
