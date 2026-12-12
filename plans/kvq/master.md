@@ -774,8 +774,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   flag is common/arg.cpp-only) - added to #80 scope: bench flag plumbing is a small patch, needed
   before any bar-claim re-measure through bench. Authoritative post-fix tier-2/tier-1 numbers
   remain CA-52 llama-cli cells (0.30x / 1.00x). (3) #96 filed (sm_70 packed refusal on CUDA
-  split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
+  (3) #96 filed (sm_70 packed refusal on CUDA split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
   generated CLEAN text where 2/1 looped - bits ladder confirmed as the quality lever (#82).
+- CA-57 (tier-1 127.5K clean re-measure, /tmp/pm3.log on borg): tier-1 3 reps = 20.57 / 20.71 /
+  20.57 t/s (48.6/48.3/48.6 ms per tok) vs q8 baseline 20.5-20.6 -> TIER-1 PARITY CONFIRMED with
+  clean reps post-#71-fix. Tier-2 reps hit the gh #99 abort (timeout, no output) - tier-2 127K
+  perf measurement blocked on #99 (llama-cli embedded server abort at c131072 post-publish).
+  llama-bench alternative: --kvq plumbing landed f5c5459c but bench lacks -f prompt-file for
+  127K fill (llama-bench takes -p as token count with synthetic prompt only) - gh #99 fix or
+  bench -p prompt support needed for honest 127K tier-2 numbers.
 - CA-53 (MERGE COMPLETE 2026-12-11, looped-qwen35 @ 27135236e incl 34d1a6fd3/41dfcb7b9/27135236e
   resolution chain): plan/kvq b28c042d1 merged --no-ff. Post-merge findings fixed inline:
   (1) three-way -np behavior conflict discovered - fix/kvq-issues fb30405c9 (sibling, already in
@@ -807,36 +814,21 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
-- CA-63 (prefetch r2 verify chain 2026-12-12, jobs 97/98, commits 139ee90d9 +
-  1e6b695db, reports .scratch/prefetch-r3-result.md + comments on #40): the r2
-  JOIN-undo fix moved the crash: pf2 (139ee90d9 build) aborted at anchor placement
-  GGML_ASSERT(!l.pending) store.cpp:1684 - the publish boundary DISCARDS the
-  in-flight graph before its JOIN computes, so pending survived to the next
-  placement. Follow-up 1e6b695db: the anchor now completes an orphaned prefetch
-  host-side (drop() contract) before asserting. pf3 (1e6b695db build, job 98 on
-  V100): EXIT=0, no assert - crash fix VERIFIED. kvq_trig2 anchors = 0 across
-  publish: anchors only build at graph construction and decode graphs are reused,
-  so the trigger never arms past publish (matches CA-40's construction-time note).
-  Prefetch e2e fire needs a forced graph rebuild post-publish - one more cell.
-  NEW FINDING: the 0.7 t/s '3'-wall appeared on the V100 at the publish boundary
-  on the CURRENT build (fd93867fd included) - sm_70 never had a clean boundary
-  cell (CA-48 cells 2/3 still unrun), so the wall is either arch-neutral depth
-  physics or the Volta path needs its own fd93867fd-class look. Re-run the pf3
-  protocol on the 3060 (sm_86) on THIS build to split those.
-
-- CA-64 (sm_70 vs sm_86 split proven, 2026-12-12, job 99 on socrates:1, issue #106
-  filed, .scratch/pf4-sm86-clean.md): identical build (424f2e83c incl. fd93867df +
-  1e6b695db), identical 14063-token publish-crossed prompt: sm_86 (3060) is CLEAN -
-  EXIT=0, coherent reasoning through publish - while sm_70 (V100, pf3/job 98) walls
-  at 0.7 t/s with the '3'-burst. The remaining publish-boundary wall is
-  SM_70-SPECIFIC (Volta path: suspect the sm_70 kernel variants' q8_0 dequant or
-  fp16 accumulate order in fattn-volta tiles), refining CA-54's arch-neutral wording
-  (that was true for the #71 dequant bug, which fd93867fd fixed; the residual wall
-  is not). 1e6b695db anchor-undo holds on both archs (no assert anywhere). Prefetch
-  trigger: 0 placements past publish on both (anchors only at graph construction,
-  per CA-63) - e2e fire still needs a forced rebuild cell. Ship consequence: kvq
-  tier-2 publish-crossed cells must be labeled per-arch; sm_86 is the reference
-  arch until the sm_70 investigation lands.
+- CA-65 (RETRACTION of the CA-63/CA-64 sm_70 wall, 2026-12-12, issue #106 closed
+  not-planned with correction comment, static lane + parent forensics): THERE IS NO
+  SM_70 WALL. (1) pf3 (job 98, cited as the V100 wall) hardcoded
+  CUDA_VISIBLE_DEVICES=1 which beat jobd's socrates:0 admission - it is an RTX 3060
+  sm_86 run, coherent, 0.7 t/s = the arch-neutral tier-2 re-scan floor (CA-44), not
+  a wall. (2) The only true V100 run (v47-t2.log, /tmp, build 27135236e pre-1e6b695db)
+  aborted at GGML_ASSERT(!l.pending) BEFORE generating any token - the abort
+  1e6b695db fixes; no wall was ever measured on the V100. (3) Static analysis: sm_70
+  dequant is byte-identical to Ampere (kvq-coarse-sm70.cu:70-77), fd93867fd is
+  host-only, the packed node never enters fattn.cu, the HIP TILE selector is dead in
+  CUDA builds. Ship state: kvq tier-2 0.7 t/s at depth = the re-scan floor on every
+  arch (#66/#67 unchanged); V100 open item = one cell on the current build (should
+  now pass the assert and complete). JOB LESSON (also to #94): job commands that
+  hardcode CUDA_VISIBLE_DEVICES silently override jobd admission - the job record
+  then lies about the device; commands must derive the device from admission.
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
