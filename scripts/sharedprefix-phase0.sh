@@ -18,6 +18,13 @@
 # /completion eos-stops after 1 token on this base model (v1 run evidence).
 # Never kills a foreign llama-server; waits the board. Kills only its own pid.
 #
+# gh105 barrier rule: a bare `wait` also waits for the backgrounded SERVER, so a
+# batch barrier written that way only opens when the server dies, and the next
+# batch then curls a dead port (0.0s connection-refused rows). Always wait on
+# tracked client pids, never bare `wait`, while a server child is alive.
+# gh104/gh105 counting rule: failed or empty-text rows are FAIL rows - they are
+# never averaged into wall/latency stats, and >20% empty rows voids the cell.
+#
 # Outputs: $SP_OUT/{STATUS,results.tsv,prefix*.txt,server.<arm>.log,driver.<arm>.out,
 #          slots/,nvsmi.<arm>.csv,provenance.txt}
 # STATUS = RUNNING <phase> | DONE | FAILED:<reason>
@@ -358,9 +365,12 @@ def c4_session_file():
                 f"has_prompt={bool(s.get('prompt'))}")
     text, _, wall = chat(prompt, True, f"{ARM}.C4.post-restore-call")
     same = sha(text) == sha(ref_text)
-    row(f"{ARM}.C4", "byte_identity", "PASS" if same else "FAIL",
+    # gh104: equal-but-empty is a vacuous identity pass, not a PASS
+    empty_pair = not text.strip() and not ref_text.strip()
+    verdict_c4 = "VOID-EMPTY" if empty_pair else ("PASS" if same else "FAIL")
+    row(f"{ARM}.C4", "byte_identity", verdict_c4,
         f"ref={sha(ref_text)} restored={sha(text)} call_wall={wall:.1f}s")
-    if not same:
+    if verdict_c4 != "PASS":
         open(f"{OUT}/C4-ref.txt", "w").write(ref_text)
         open(f"{OUT}/C4-restored.txt", "w").write(text)
 
@@ -390,16 +400,29 @@ def c3_parallel():
         for pr in procs:
             pr.wait()
         wall = time.time() - t0
-        ok, pns = 0, []
+        ok, fails, pns, empties = 0, [], [], 0
         for i in range(len(prompts)):
             try:
                 d = json.load(open(f"{OUT}/c3.{ARM}.{name}.{i}.json"))
                 if "choices" in d:
                     ok += 1
                     pns.append(d.get("timings", {}).get("prompt_n", "?"))
+                    ch = d["choices"][0].get("message", {})
+                    # gh104 map: think -> reasoning_content, answer -> content
+                    if not ((ch.get("content") or "") + (ch.get("reasoning_content") or "")).strip():
+                        empties += 1
+                else:
+                    fails.append(i)
             except Exception:
-                pass
-        row(f"{ARM}.C3.{name}", "wall_s", f"{wall:.1f}", f"ok={ok}/{len(prompts)} prompt_n={','.join(map(str, pns))}")
+                fails.append(i)
+        n = len(prompts)
+        # gh105: fail rows are counted, never averaged; >20% empty or any fail voids the row
+        status = "OK"
+        if fails or empties * 5 > n:
+            status = "VOID"
+        row(f"{ARM}.C3.{name}", "wall_s", f"{wall:.1f}",
+            f"status={status} ok={ok}/{n} fail_idx={','.join(map(str, fails)) or '-'} "
+            f"empty_text={empties} prompt_n={','.join(map(str, pns))}")
 
 RUNNERS = {
     "C1": c1_cold, "C2same": c2_same_twice, "C2diff": c2_diff_prefix,
@@ -446,8 +469,14 @@ for r in "$OUT"/driver.*.rc; do
     v=$(cat "$r")
     [[ "$v" == "skip" || "$v" == "0" ]] || RCBAD=1
 done
+# gh105 post-cell sanity: VOID rows (failed/empty-text) must not hide behind a DONE
+VOIDROWS=$(grep -cE "status=VOID|VOID-EMPTY" "$OUT/results.tsv" 2>/dev/null); VOIDROWS=${VOIDROWS:-0}
 if [[ $RCBAD -eq 0 ]] && grep -qE "\.C1\.cold7|\.C4\.|\.C3\." "$OUT/results.tsv"; then
-    echo "DONE" > "$OUT/STATUS"
+    if (( VOIDROWS > 0 )); then
+        echo "PARTIAL:$VOIDROWS VOID rows (fail/empty counted, not averaged)" > "$OUT/STATUS"
+    else
+        echo "DONE" > "$OUT/STATUS"
+    fi
 else
     echo "FAILED:core-cells-missing" > "$OUT/STATUS"
 fi
