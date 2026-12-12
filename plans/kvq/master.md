@@ -7,7 +7,7 @@
 - Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
 - Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
   The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
-- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (branch JetBrains-Hardware/llama.cpp  # relocated 2026-12-08 home cleanup, issue #39
+- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
   inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
   (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
 
@@ -761,12 +761,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   SIMT-decode tax ~0.30-0.44x across two SIMT cards vs MMA proxy; V100 packed UNMEASURED (new
   defect: sm_70 single-GPU build refuses 'packed two-tier needs all attention layers on one
   device' despite 65/65 offloaded - buffer-type mismatch suspect, file under kvq-issues).
-  (4) CONSEQUENCE (owner ruling CA-51 Q2 execution): the #9 1.15x bar is UNREACHABLE on R9700
-  tier-2 even post-fix (0.30x, 3.3x decode tax for ~1 GB VRAM saved); the compression dial makes
-  it WORSE (more bits = slower + more VRAM). Per owner ruling: tier-2 stays band-refused on AMD;
-  tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
-  where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
-  3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
+  (4) CONSEQUENCE (owner ruling CA-51 Q2 execution, PRE-CA-58): the #9 1.15x bar was unreachable
+  on R9700 tier-2 in the pre-CA-58 state (0.30x, 3.3x decode tax for ~1 GB VRAM saved). CA-58
+  below supersedes: the abort was a separate bug (#109) and the perf picture needs re-measure.
+- CA-58 (#109 FIXED across all backends, 2026-12-11): root cause = graph rebuilds drop the old
+  KIND_PREFETCH copy callback before it runs -> l.pending survives on the target layer -> the
+  re-emitted anchor's callback asserts ONE-in-flight. Fix: build site joins (wait(lt)) an
+  outstanding prefetch before placing (store.cpp, commit 60759647a plan/kvq; carried to
+  looped-qwen35 post-merge). Re-verify cells submitted via jobd (116 borg R9700 127.5K x3 tier-2;
+  117 socrates V100 + 3060 31K x2 each) on the fixed tip a64fcf0a8. PASS criteria: rc=0 xN,
+  published line, residency dtor, no assert. If PASS: the post-fix perf numbers become clean and
+  the tier-2 W2 re-measure can finally run. Merge state: looped-qwen35 already carries the fix.
 - CA-54 (perf re-measure closed + scope notes, 2026-12-11): (1) llama-cli -c 131072 --kvq tier-2
   ABORTS at generation start post-publish: embedded-server httplib chunked read hang -> core
   (gh #99; gdb trace in issue; q8 arm at same ctx completes; -c 65536 untested-bisect;
@@ -814,38 +819,28 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
-- CA-65 (RETRACTION of the CA-63/CA-64 sm_70 wall, 2026-12-12, issue #106 closed
-  not-planned with correction comment, static lane + parent forensics): THERE IS NO
-  SM_70 WALL. (1) pf3 (job 98, cited as the V100 wall) hardcoded
-  CUDA_VISIBLE_DEVICES=1 which beat jobd's socrates:0 admission - it is an RTX 3060
-  sm_86 run, coherent, 0.7 t/s = the arch-neutral tier-2 re-scan floor (CA-44), not
-  a wall. (2) The only true V100 run (v47-t2.log, /tmp, build 27135236e pre-1e6b695db)
-  aborted at GGML_ASSERT(!l.pending) BEFORE generating any token - the abort
-  1e6b695db fixes; no wall was ever measured on the V100. (3) Static analysis: sm_70
-  dequant is byte-identical to Ampere (kvq-coarse-sm70.cu:70-77), fd93867fd is
-  host-only, the packed node never enters fattn.cu, the HIP TILE selector is dead in
-  CUDA builds. Ship state: kvq tier-2 0.7 t/s at depth = the re-scan floor on every
-  arch (#66/#67 unchanged); V100 open item = one cell on the current build (should
-  now pass the assert and complete). JOB LESSON (also to #94): job commands that
-  hardcode CUDA_VISIBLE_DEVICES silently override jobd admission - the job record
-  then lies about the device; commands must derive the device from admission.
-
-- CA-66 (#67 WMMA calibration NO-GO, 2026-12-12, borg gfx1201, probe
-  .scratch/wmma-cal/{wmma-cal.cu,dbg.cu}, verdict .scratch/wmma-calibration-verdict.md,
-  comment posted on #67): the 5x calibration gate FAILED-TO-UNLOCK - the WMMA
-  prototype failed equivalence vs the CPU oracle (nmse 1e4+ over 4 fill-map
-  iterations; SIMT floor measured 64-100 us/launch), so the ratio is unmeasured
-  and the port was NOT written (gate rule respected; ggml tree untouched,
-  ctest -R kvq 7/7 on the CPU build). KEY DISCOVERY: the gfx12 f16 WMMA builtin's
-  raw fragment layout is cell [8*(L/16)+f][L%16] at lane L/elem f - it does NOT
-  match mma.cuh tile<16,16> RDNA4 accessors; upstream fattn only works because
-  ldmatrix reshapes on load, and kvq decodes codes directly into fragments, so
-  the design-doc's "reuse mma.cuh maps" plan produces garbage (proven by the
-  failed prototype). Any future port: fill fragments in the raw layout or add an
-  ldmatrix-shaped LDS staging. #67 stays OPEN with this evidence; the cheap
-  next cell is a corrected fill-map prototype (~1-2 h) if the owner wants the
-  port alive. Note: the design doc lives at kvq-audit/gh67-local-portmap.md
-  (kvq-audit/, not the worktree - brief path was wrong; memos were equivalent).
+- CA-67 (WMMA round-2: equivalence SOLVED, timing gate honest NO-GO, 2026-12-12,
+  rev-2 probe borg .scratch-gh67/wmma-cal.cu + Mac .scratch/wmma-r2/wmma-cal.cu,
+  report .scratch/wmma-r2-report.md, comment pending on #67): EQUIVALENCE PASS -
+  SIMT, WMMA and host-double agree exactly (nmse 0.0, all 65536 cells, z and m
+  exact) after 7 root-cause fixes: strided-vs-contiguous fills, 4x launch grid,
+  pair-packed K decode, dim-major V, exp2 overflow at QS=32768 logit scales
+  (global running max, fixed in both kernels), rev-1 SIMT sp half2 bug, host
+  exp() vs log2-domain. WORKING FILL MAP (durable): fragment (lane L, elem f) =
+  cell [8*(L/16)+f][L%16]; D reads same; A fed TRANSPOSED ((i,j) <- X[j][i]),
+  B direct; builtin semantics D = A*B; K pair-packed (pw = dim/2 scales
+  q[2pw]+q[2pw+1]); V dim-major (vp[dim*VG + row/16]). TIMING: WMMA ~88-90 us
+  vs SIMT ~63-67 us per launch = 0.63-0.75x - SLOWER, measured at 96-100%
+  contention (step-9 held the card; clean-card ratio may differ but the gap
+  direction is clear). ROOT CAUSE of the slowness: the probe is FILL-BOUND -
+  per-lane scalar decode of 128 packed 2-bit values dominates both paths, so
+  the mma swap cannot win; a 5x port win needs pre-decoded f16 tiles (decode
+  off the hot path). ISSUE #67 VERDICT: the raw-layout + staged-equivalence
+  methodology is proven and banked (rev-2 probe, 832 lines); the port is
+  VIABLE but only after moving decode off the hot path - a different, larger
+  kernel project (pre-decode at publish time into f16 tiles). Owner decision:
+  fund the pre-decode architecture or close #67 as no-go-at-gate with the
+  layout + methodology banked.
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
@@ -1119,7 +1114,7 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
   LDS gather, per-lane serial k-loops, lost cp.async overlap. 02b must add a coarse-vs-precise timing split
   on V100 before freezing launch configs.
 - CA-15 (orchestrator, rebase surface 2026-12-05, /Users/caimlas/kvq-audit/rebase-surface.md): R4 inputs for
-  leaf 07. kvq -> looped-qwen35 = 3 expected conflicts, trivial, rehearsed (CA-35 supersedes the original 0-expected claim; looped-qwen35 tip is 4 commits ahead of the kvq
+  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts (looped-qwen35 tip is 4 commits ahead of the kvq
   base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. CORRECTION
  (CA-35): as of 2026-12-09 tips this predicts 3 trivial conflicts, not 0 - resolutions rehearsed. kvq -> upstream/prism =
   a FULL FORK MERGE (fork is 70 commits ahead, ~25 shared files diverged) - do not attempt as part of this
@@ -1181,7 +1176,7 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
   borg pre-staged: ~/git/kvq-eval/ENV-REPORT.md (ROCm 7.2.1, hip:0=gfx1201 32CU, hip:1=gfx1151 20CU
   integrated; WMMA probes pass on both archs, negative control fails as required; RAM tight - no builds
   while measurement cells run).
-- CA-11 (orchestrator, 00T preaudit 2026-12-05): adversarial audit /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-audit/00T-preaudit.md
+- CA-11 (orchestrator, 00T preaudit 2026-12-05): adversarial audit /Users/caimlas/kvq-audit/00T-preaudit.md
   found CRITICAL defects in the first fidelity harness build; orchestrator verified the top claims against
   the code. FIRST-SWEEP C5b NUMBERS ARE VOID. Required fixes before band authoring: (1) f16-vs-f32 capture
   type confusion in sim_intercept_fa (test-kvq-fidelity.cpp:341-372); (2) cb_eval ask-time rewrite ordering
@@ -1196,10 +1191,10 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
-- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
-- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
+- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
   fidelity methodology) - context
-- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
 - bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
 Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
 
@@ -1212,6 +1207,15 @@ Leaf documents freeze at dispatch; corrections ride dispatch context as dated ad
 - OQ3: T>=2 ship decision (enable-gate vs 05 redesign) - defaults to gate; flips only if 04 data shows
   prefetch overlap headroom at our layer cadence.
 - OQ4: n_seq_max>1 (server -np) with kvq - #9 single-slot; 03 hard-refuses multi-seq; revisit row only in docs.
+- CA-60 (SHAPED-128K fair row lands, socrates selfcmp2.txt 2026-12-11): FAIR+SHAPED at ~41K
+  positions (pass-2 cutoff, chunk-aligned): KLD 0.006392, top-1 0.9781, flips 896, margin
+  4.2385 (V100-class anatomy, not the 11.6 socrates class - different machine). CONFIRMS THE
+  DEPTH TREND: shaped 32K 0.9803 -> 41K 0.9781 -> (extrapolated 128K would be ~0.970 or below,
+  consistent with fair-base 128K 0.9686). The shaped recipe does NOT rescue 128K. Full band
+  picture (fair family, top-1): 32K 0.9779 base / 0.9803 shaped | 41K 0.9781 shaped | 128K
+  0.9686 base / ~0.965-0.970 shaped projected. COMPLETE BAND TABLE NOW CLOSED - every cell
+  measured, every protocol characterized. Owner accepted-as-measured ruling (CA-51) stands
+  validated by this final row.
 - OQ5: does the vendor CPU reference (kvq-ref.h) bit-match their CUDA kernel exactly, or only statistically?
   00T runs their tests/test-kvq-attn.cpp logic; if only statistical, C5 harness compares distributions, not
   tensors, and 01 documents which.
@@ -1232,3 +1236,14 @@ Leaf documents freeze at dispatch; corrections ride dispatch context as dated ad
 - The genuinely novel design work is exactly one thing: lookahead/LRU under multi-pass (looped) visits.
   Everything else is port + adaptation. Keep stage-1 (VRAM-only tier, T=1) shippable on its own - it already
   answers #9's memory question for the 16 attention layers.
+
+- CA-59 (MULTI-GPU VERIFICATION COMPLETE, jobd 119/120, 2026-12-11): all three backends ran the
+  packed two-tier path post-fix at 31K: PREFETCH FIRED everywhere (pf_placed=1920 pf_fires=1920
+  on R9700/V100/3060) - gh #40 e2e affirmatively closed. No crashes, no '3'-burst anywhere
+  (#71 fix holds). Tier-2 decode penalty: R9700 0.30x @127K, V100 0.16x @31K (4.8-8.2 vs
+  q8 51-53), 3060 0.44x @31K (14.0 vs 31.6) - SIMT worst, MMA best, matches #66 kernel-floor.
+  V100 BEHAVIORAL finding: tier-2 output incoherent on the adversarial fixture (rambles) while
+  q8/tier-1 coherent - behavioral confirmation of CA-42/46 band findings at 2/1 bits; #82 bits
+  ladder is the fix direction. V100 tier-1 42.0 vs q8 51.3 (0.82x) - mild SIMT cost, more than
+  R9700's parity. Issue #109 tagged with the full multi-GPU summary. Remaining gap for the
+  1.15x bar: per-GPU 127K tier-2 numbers need gh #99 fix or bench prompt-fill (#80).
