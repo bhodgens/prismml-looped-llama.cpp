@@ -7,12 +7,17 @@ is the same stack #89 is forensicing.
 
 Evidence base: phase-1 probe (/Users/caimlas/kvq-audit/loopres-probe.md),
 phase-2 32K cells (/Users/caimlas/kvq-audit/loopres-phase2.md), phase-3 128K
-replay cells (/Users/caimlas/kvq-audit/loopres-phase3.md, G0-G3 on the frozen
-cap128k.bin). Phase-3 depth results sharpen this doc: un-shaped residual coding
-holds 0.9744-0.9746 at 128K vs 0.9717 for identical-bits full copies (+0.27 pt,
--343 to -379 flips, degradation slope 32K->128K -0.42 pt vs the copy family's
--0.62 pt) - residual planes are measurably MORE depth-stable than full planes,
-which is the property the aliasing layout needs to be worth building.
+replay cells (/Users/caimlas/kvq-audit/loopres-phase3.md, G0-G6 on the frozen
+cap128k.bin). Phase-3 depth results sharpen this doc:
+- un-shaped: residual holds 0.9741-0.9746 at 128K vs 0.9717 for identical-bits
+  full copies (+0.27 pt, -343 flips, degradation slope 32K->128K -0.42 pt vs
+  the copy family's -0.62 pt) - residual planes are measurably MORE
+  depth-stable than full planes;
+- shaped (G4 = R3 + sink-exact 128 + window 256): 0.9759 / 3155 flips at
+  1.803 avg b/v - within 39 flips of the F2 absolute bar (0.9762/3124, which
+  also carries bms and cannot stack with resid), and better KLD (0.006813 vs
+  0.006862) at effectively equal bits. Sink/window shaping stacks with the
+  residual scheme as designed (row bypasses, no basis transform).
 
 ## 1. The problem this layout exists to solve
 
