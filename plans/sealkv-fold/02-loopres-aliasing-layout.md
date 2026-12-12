@@ -8,7 +8,11 @@ is the same stack #89 is forensicing.
 Evidence base: phase-1 probe (/Users/caimlas/kvq-audit/loopres-probe.md),
 phase-2 32K cells (/Users/caimlas/kvq-audit/loopres-phase2.md), phase-3 128K
 replay cells (/Users/caimlas/kvq-audit/loopres-phase3.md, G0-G3 on the frozen
-cap128k.bin).
+cap128k.bin). Phase-3 depth results sharpen this doc: un-shaped residual coding
+holds 0.9744-0.9746 at 128K vs 0.9717 for identical-bits full copies (+0.27 pt,
+-343 to -379 flips, degradation slope 32K->128K -0.42 pt vs the copy family's
+-0.62 pt) - residual planes are measurably MORE depth-stable than full planes,
+which is the property the aliasing layout needs to be worth building.
 
 ## 1. The problem this layout exists to solve
 
@@ -108,6 +112,14 @@ the delta grid: 1b -> 8 words (32 B), 2b -> 16 words (64 B) at D=256. The packed
 row / table byte layout of the anchor is byte-for-byte unchanged, so tier-1
 unpack paths, the CPU oracle, and 02a/02b fine kernels keep working on the
 anchor untouched.
+
+Shaping interaction (phase-3 harness gate: bms/rht are barred with resid coding
+because the delta is taken in the stored basis and bms/rht transform the rows
+first): sink-exact and window-exact rows are row bypasses, not basis
+transforms - a real store applies them per sub-plane (an exact row has no
+delta). The residual scheme therefore stacks with the sink/window half of the
+shaping stack, and the bms half would need a phase-4 codec question (delta in
+the BMS-shifted basis), not a layout change.
 
 ### 4.2 Cache surface
 
