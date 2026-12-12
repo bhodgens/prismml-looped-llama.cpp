@@ -50,6 +50,16 @@
 //     default 6..9) at N bits with C2 grids; the anchor plane is written to the
 //     cache first, later rows reconstruct as anchor_recon + delta_hat.
 //     --bits-k-later/--bits-v-later override full-row bits for later slots.
+//   issue #68 phase 4: --bms composes with --resid: later-pass planes take the
+//     ANCHOR plane's per-block channel-mean offsets (computed on the anchor rows
+//     by the existing BMS path, stored once on the anchor side, zero extra bits
+//     per pass). The same offsets are applied to anchor and later rows before
+//     the delta, so they cancel in the difference; the lift rides the anchor's
+//     own better BMS-shifted reconstruction. --resid-tab 1 = later delta planes
+//     reuse the anchor chunk's fitted basis (mu/fwd/inv free; bits+step refit at
+//     the delta avg_bits, charged as thin rows) - the 0.263 b/v per-plane table
+//     tax collapses. --resid-tab 2 = strict anchor-table reuse (code the delta
+//     with the anchor's own widths; no new per-channel rows at all).
 //   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> [--max-kld V] [--min-top1 V]
 //   test-kvq-fidelity --self-test
 
@@ -371,6 +381,8 @@ static bool files_identical(const char * a, const char * b) {
     return same;
 }
 
+static int run_self_test_p4_codec(); // defined after fit_offline (phase 4 unit gate)
+
 static int run_self_test() {
     // shaping primitives: fwht involution, rht fwd/inv, bms dequant determinism
     {
@@ -404,6 +416,13 @@ static int run_self_test() {
         b.dequant(m2.data(), 16);
         b.dequant(m2.data(), 16); // same bytes both times: encoder/decoder agree
     }
+    printf("self-test: shaping primitives OK\n");
+
+    // issue #68 phase 4 unit gate: bms-basis residuals + anchor-table reuse (below)
+    if (run_self_test_p4_codec() != 0) {
+        return 2;
+    }
+
     const int n_vocab = 512;
     FILE * fa = fopen("/tmp/kvq-selftest-a.ndjson", "w");
     FILE * fb = fopen("/tmp/kvq-selftest-b.ndjson", "w");
@@ -546,6 +565,9 @@ struct sim_cfg {
     int resid_from  = 10; // first later-pass attn slot (pass-1 group start)
     int resid_to    = 17; // last later-pass attn slot (pass-2 group end)
     int resid_base  = 6;  // pass-0 anchor group start slot; anchor(s) = base + (s-from)%4
+    int resid_tab   = 0;  // #68 phase 4: 1 = delta planes reuse the anchor chunk basis
+                          //     (mu/fwd/inv stored once; bits+step+aux refit, thin charge);
+                          //     2 = strict anchor-table reuse (anchor widths, 0 charge)
 };
 
 // roundtrip + storage accounting sums for the effective-bits table (#26 item 2)
@@ -595,6 +617,29 @@ struct sim_stats {
 
 static sim_cfg  g_cfg;
 static sim_stats g_stats;
+
+// #68 phase 4 --resid-tab: anchor chunk tables reused by later-pass delta fits.
+// Indexed [(chunk*G + head)*8 + grp*2 + side], grp = anchor - resid_base, side 0=K 1=V
+struct anchor_tab {
+    llama_kvq_table t;
+    bool ok = false;
+};
+static std::vector<anchor_tab> g_anchor_tab;
+
+// #68 phase 4 self-test hook: when set, fit_offline counts nonzero delta elements
+// on resid planes (the shared-offset cancellation gate: a later plane equal to the
+// anchor plane differences to EXACTLY zero when the delta rides the raw rows -
+// (L - M) - (A - M) = L - A, the offsets cancel).
+static bool g_zero_delta_check = false;
+static long long g_zero_delta_nonzero = 0;
+
+// #68 phase 4 bms-basis residuals: raw snapshot of the anchor planes' rows taken
+// before the fit rewrites g_cap in place. With --bms the anchor's per-block offsets
+// are applied to anchor and later rows before the delta; being the SAME offsets they
+// cancel: (L - M) - (A - M) = L - A, so the later side references the raw anchor
+// rows (offsets stored once on the anchor side, zero extra per-pass cost) and
+// identical planes difference to EXACTLY zero. [plane*G + head]
+static std::vector<std::vector<ggml_fp16_t>> g_anchor_raw_k, g_anchor_raw_v;
 
 // captured store: per (fa slot, head) rows of f16, [pos x D]
 struct kv_store {
@@ -904,6 +949,27 @@ static void fit_offline(int chunk_rows) {
     rk.init(D, 0x5ea117ull);
     rv.init(D, 0x5ea118ull);
 
+    // #68 phase 4 --resid-tab: per (chunk, head, anchor plane, side) anchor tables,
+    // filled when the anchor slot is processed (ascending slot order guarantees that
+    // happens before any later slot of the same (chunk, head) reads them)
+    if (g_cfg.resid_tab && (g_cfg.resid_k || g_cfg.resid_v)) {
+        const int n_full0 = (int)(g_cap.k[(size_t) g_cfg.resid_base*G].size() / D) / chunk_rows;
+        g_anchor_tab.assign((size_t) std::max(1, n_full0)*G*4*2, anchor_tab{});
+    }
+    // #68 phase 4 bms-basis residuals: snapshot the anchor planes' raw rows before
+    // the fit rewrites g_cap (the later-side delta references them; offsets cancel)
+    if (g_cfg.bms > 0 && (g_cfg.resid_k || g_cfg.resid_v)) {
+        g_anchor_raw_k.assign((size_t) 4*G, {});
+        g_anchor_raw_v.assign((size_t) 4*G, {});
+        for (int p = 0; p < 4; p++) {
+            const int slot = g_cfg.resid_base + p;
+            for (int g = 0; g < G; g++) {
+                g_anchor_raw_k[(size_t) p*G + g] = g_cap.k[(size_t) slot*G + g];
+                if (g_cfg.bms_v) g_anchor_raw_v[(size_t) p*G + g] = g_cap.v[(size_t) slot*G + g];
+            }
+        }
+    }
+
     for (int s = 0; s < g_cap.n_slots; s++) {
         // issue #68 phase 2: later-pass slots may code residuals vs the (already
         // reconstructed) pass-0 anchor slot instead of full rows
@@ -950,26 +1016,36 @@ static void fit_offline(int chunk_rows) {
                     for (int p = 0; p < n_code; p++) rv.fwd(vx.data() + (size_t) p*D);
                 }
 
-                // issue #27 item 2: block-mean subtraction over completed blocks
+                // issue #27 item 2: block-mean subtraction over completed blocks.
+                // #68 phase 4: with resid coding, applying the anchor's per-block offsets to
+                // the later rows before the delta cancels exactly against the anchor-side
+                // add-back: (L - M) - (anchor_rec - M) == L - anchor_rec, since anchor_rec
+                // already carries M. So the later side skips its own offsets and their charge:
+                // offsets are stored once, on the anchor side, zero extra per-pass cost, and
+                // the delta rides the anchor's better BMS-shifted reconstruction.
                 const int B   = g_cfg.bms;
                 const int n_blk = B > 0 ? n_code/B : 0;
+                const bool bms_k_later = is_later && B > 0 && resid_k_bits > 0;
+                const bool bms_v_later = is_later && B > 0 && g_cfg.bms_v && resid_v_bits > 0;
                 std::vector<kvq_bms_block> kb(n_blk), vb(n_blk);
                 std::vector<float> km((size_t) n_code*D, 0.0f), vm((size_t) n_code*D, 0.0f);
                 for (int b = 0; b < n_blk; b++) {
                     std::vector<float> mean(D, 0.0f);
                     const int b0 = b*B;
-                    for (int p = b0; p < b0 + B; p++) {
-                        for (int i = 0; i < D; i++) mean[i] += kx[(size_t) p*D + i]/B;
-                    }
-                    kb[b].encode(mean.data(), D, g_cfg.bms_bits);
-                    kb[b].dequant(mean.data(), D); // decoder-visible mean
-                    for (int p = b0; p < b0 + B; p++) {
-                        for (int i = 0; i < D; i++) {
-                            km[(size_t) p*D + i] = mean[i];
-                            kx[(size_t) p*D + i] -= mean[i];
+                    if (!bms_k_later) {
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) mean[i] += kx[(size_t) p*D + i]/B;
+                        }
+                        kb[b].encode(mean.data(), D, g_cfg.bms_bits);
+                        kb[b].dequant(mean.data(), D); // decoder-visible mean
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) {
+                                km[(size_t) p*D + i] = mean[i];
+                                kx[(size_t) p*D + i] -= mean[i];
+                            }
                         }
                     }
-                    if (g_cfg.bms_v) {
+                    if (!bms_v_later && g_cfg.bms_v) {
                         std::fill(mean.begin(), mean.end(), 0.0f);
                         for (int p = b0; p < b0 + B; p++) {
                             for (int i = 0; i < D; i++) mean[i] += vx[(size_t) p*D + i]/B;
@@ -985,7 +1061,7 @@ static void fit_offline(int chunk_rows) {
                     }
                 }
                 if (B > 0) {
-                    const int sides = g_cfg.bms_v ? 2 : 1;
+                    const int sides = (bms_k_later ? 0 : 1) + (bms_v_later || !g_cfg.bms_v ? 0 : 1);
                     g_bits.bms_bits += (long long) sides*n_blk*(16 + (long long) D*g_cfg.bms_bits); // bf16 scale + offset codes per side
                 }
 
@@ -1001,12 +1077,25 @@ static void fit_offline(int chunk_rows) {
                 }
                 // #68 phase 2: code the delta against the decoder-visible anchor rows
                 // (the anchor slot was processed earlier in this ascending loop and its
-                // g_cap rows already hold the reconstructed f16)
+                // g_cap rows already hold the reconstructed f16).
+                // #68 phase 4 bms-basis: the sides the anchor BMS-shifted take the anchor's
+                // RAW rows as the delta reference instead - the shared offsets are applied to
+                // anchor and later sides alike, so they cancel in the difference:
+                // (L - M) - (A - M) = L - A, exactly zero for identical planes, and the
+                // later side stores/charges no offsets (anchor side pays once). The decode
+                // re-add always uses the reconstructed anchor row (store-legal L3 alias).
                 std::vector<ggml_fp16_t> * ak_rows = nullptr;
                 std::vector<ggml_fp16_t> * av_rows = nullptr;
+                std::vector<ggml_fp16_t> * ak_rec = nullptr;
+                std::vector<ggml_fp16_t> * av_rec = nullptr;
                 if (resid_k_bits > 0 || resid_v_bits > 0) {
-                    ak_rows = &g_cap.k[(size_t) anchor*G + g];
-                    av_rows = &g_cap.v[(size_t) anchor*G + g];
+                    const int ai = (anchor - g_cfg.resid_base)*G + g;
+                    const bool raw_k = g_cfg.bms > 0;
+                    const bool raw_v = g_cfg.bms > 0 && g_cfg.bms_v;
+                    ak_rows = raw_k ? &g_anchor_raw_k[ai] : &g_cap.k[(size_t) anchor*G + g];
+                    av_rows = raw_v ? &g_anchor_raw_v[ai] : &g_cap.v[(size_t) anchor*G + g];
+                    ak_rec = &g_cap.k[(size_t) anchor*G + g];
+                    av_rec = &g_cap.v[(size_t) anchor*G + g];
                 }
                 if (resid_k_bits > 0) {
                     for (int p = 0; p < n_code; p++) {
@@ -1026,16 +1115,58 @@ static void fit_offline(int chunk_rows) {
                         }
                     }
                 }
+                if (g_zero_delta_check && (resid_k_bits > 0 || resid_v_bits > 0)) {
+                    // shared BMS offsets must cancel exactly: identical planes -> zero delta
+                    for (int i = 0; i < n_code*D; i++) {
+                        if (kx[(size_t) i] != 0.0f || vx[(size_t) i] != 0.0f) g_zero_delta_nonzero++;
+                    }
+                }
                 llama_kvq_table tk, tv;
                 std::vector<int8_t> kc((size_t) n_code*D), vc((size_t) n_code*D);
                 std::vector<float>  gv((size_t) n_code, 1.0f);
-                bool okk = kvq_ref_fit_encode(tk, kx.data(), n_code, D,
-                        mk.data(), (float) (resid_k_bits ? resid_k_bits : bk), false, kc.data(), nullptr, g_cfg.threads);
-                bool okv = kvq_ref_fit_encode(tv, vx.data(), n_code, D,
-                        ident.data(), (float) (resid_v_bits ? resid_v_bits : bv), true, vc.data(), gv.data(), g_cfg.threads);
+                bool okk = false, okv = false;
+                // #68 phase 4 --resid-tab: code the delta rows against the anchor chunk's
+                // fitted table instead of fitting a new one (1 = anchor basis reused,
+                // bits/step refit at the delta's own avg_bits, thin charge; 2 = strict
+                // anchor-table reuse, anchor widths, zero table charge)
+                const size_t tab_idx = is_later && anchor >= 0
+                        ? (size_t)((((size_t) c*G + g)*4 + (anchor - g_cfg.resid_base))*2) : 0;
+                const bool reuse = is_later && g_cfg.resid_tab && anchor >= 0 &&
+                                   resid_k_bits > 0 && resid_v_bits > 0 &&
+                                   tab_idx + 1 < g_anchor_tab.size() &&
+                                   g_anchor_tab[tab_idx].ok && g_anchor_tab[tab_idx + 1].ok;
+                if (reuse) {
+                    if (g_cfg.resid_tab == 2) {
+                        tk = g_anchor_tab[tab_idx].t;
+                        tv = g_anchor_tab[tab_idx + 1].t;
+                        okk = okv = true;
+                    } else {
+                        okk = kvq_ref_fit_reuse(tk, g_anchor_tab[tab_idx].t, kx.data(), n_code,
+                                (float) (resid_k_bits ? resid_k_bits : bk), false, g_cfg.threads);
+                        okv = kvq_ref_fit_reuse(tv, g_anchor_tab[tab_idx + 1].t, vx.data(), n_code,
+                                (float) (resid_v_bits ? resid_v_bits : bv), true, g_cfg.threads);
+                    }
+                    if (okk) kvq_ref_encode(tk, kx.data(), n_code, kc.data(), nullptr, g_cfg.threads);
+                    if (okv) kvq_ref_encode(tv, vx.data(), n_code, vc.data(), gv.data(), g_cfg.threads);
+                }
+                if (!reuse) {
+                    okk = kvq_ref_fit_encode(tk, kx.data(), n_code, D,
+                            mk.data(), (float) (resid_k_bits ? resid_k_bits : bk), false, kc.data(), nullptr, g_cfg.threads);
+                    okv = kvq_ref_fit_encode(tv, vx.data(), n_code, D,
+                            ident.data(), (float) (resid_v_bits ? resid_v_bits : bv), true, vc.data(), gv.data(), g_cfg.threads);
+                }
                 if (okk && okv) {
                     g_stats.chunks_fitted++;
                     g_bits.coded_chunks++;
+                    // #68 phase 4: snapshot the anchor plane tables for --resid-tab reuse
+                    if (g_cfg.resid_tab && !is_later &&
+                        s >= g_cfg.resid_base && s < g_cfg.resid_base + 4) {
+                        const size_t base = (size_t)(((size_t) c*G + g)*4 + (s - g_cfg.resid_base))*2;
+                        g_anchor_tab[base].t = tk;
+                        g_anchor_tab[base].ok = true;
+                        g_anchor_tab[base + 1].t = tv;
+                        g_anchor_tab[base + 1].ok = true;
+                    }
                     int bits_sum = 0;
                     for (int cc = 0; cc < D; cc++) bits_sum += tk.bits[cc];
                     g_bits.k_code_bits += (long long) n_code*bits_sum;
@@ -1045,10 +1176,16 @@ static void fit_offline(int chunk_rows) {
                     g_bits.v_code_bits += (long long) n_code*bits_sum;
                     const long long v_bits_sum = (long long) n_code*bits_sum;
                     g_bits.v_gain_bits += (long long) n_code*16;
-                    g_bits.table_bits  += 2*((long long) D*D*8 + 3LL*D*32 + D*8);
+                    // #68 phase 4: reused tables are not re-stored (anchor mu/fwd/inv ride
+                    // the anchor page). tab1 charges the refit widths+steps (per-channel
+                    // bits byte + f32 step, both sides); tab2 (anchor widths) is free.
+                    const long long tab_charge = reuse
+                            ? (g_cfg.resid_tab == 2 ? 0LL : 2LL*D*(8 + 32))
+                            : 2*((long long) D*D*8 + 3LL*D*32 + D*8);
+                    g_bits.table_bits  += tab_charge;
                     // group routing for the T-pass capacity view
                     const long long grp_bits = k_bits_sum + v_bits_sum + (long long) n_code*16
-                                             + 2*((long long) D*D*8 + 3LL*D*32 + D*8);
+                                             + tab_charge;
                     const long long grp_vals = (long long) n_code*D*2;
                     const bool anchor_grp = (g_cfg.resid_k || g_cfg.resid_v) &&
                                             s >= g_cfg.resid_base && s < g_cfg.resid_base + 4;
@@ -1069,7 +1206,7 @@ static void fit_offline(int chunk_rows) {
                         for (int p = 0; p < n_code; p++) {
                             for (int i = 0; i < D; i++) {
                                 const float a = ggml_fp16_to_fp32(
-                                        (*ak_rows)[(size_t) (lo + p)*D + i]);
+                                        (*ak_rec)[(size_t) (lo + p)*D + i]);
                                 rec[(size_t) p*D + i] += a;
                             }
                         }
@@ -1102,7 +1239,7 @@ static void fit_offline(int chunk_rows) {
                         for (int p = 0; p < n_code; p++) {
                             for (int i = 0; i < D; i++) {
                                 const float a = ggml_fp16_to_fp32(
-                                        (*av_rows)[(size_t) (lo + p)*D + i]);
+                                        (*av_rec)[(size_t) (lo + p)*D + i]);
                                 rec[(size_t) p*D + i] += a;
                             }
                         }
@@ -1151,6 +1288,100 @@ static void fit_offline(int chunk_rows) {
             }
         }
     }
+}
+
+// #68 phase 4 unit gate: bms-basis residual delta + anchor-table reuse on a synthetic
+// capture. Runs the offline fit three ways (tab 0/1/2) and asserts:
+//  (a) identical later/anchor planes code an EXACTLY zero delta with --bms (shared
+//      anchor offsets cancel: (L - M) - (A - M) = L - A), and
+//  (b) table accounting drops under reuse: tab1 (refit rows) < tab0 (per-plane
+//      tables), tab2 (strict anchor widths) < tab1.
+static int run_self_test_p4_codec() {
+    {
+        sim_cfg cfg_save = g_cfg;
+        bits_account bits_save = g_bits;
+        sim_stats stats_save = g_stats;
+        kv_store cap_save;
+        std::vector<std::vector<double>> qgram_save;
+        int maxchunks_save = g_maxchunks, pass1_save = g_pass1_slots, real_save = g_real_tokens;
+
+        const int Dm = 16, Gm = 1, Cm = 64, Sn = 14; // slots 0-5 other, 6-9 anchor, 10-13 later
+        g_cfg = sim_cfg{};
+        g_cfg.chunk = Cm; g_cfg.threads = 1;
+        g_cfg.bms = 16; g_cfg.bms_bits = 4; g_cfg.bms_v = 1;
+        g_cfg.resid_k = 1; g_cfg.resid_v = 2;
+        g_cfg.resid_base = 6; g_cfg.resid_from = 10; g_cfg.resid_to = 13;
+        g_cap = kv_store{};
+        g_cap.n_slots = Sn; g_cap.n_heads = Gm; g_cap.D = Dm; g_cap.n_pos = Cm;
+        g_cap.k.assign((size_t) Sn*Gm, std::vector<ggml_fp16_t>((size_t) Cm*Dm));
+        g_cap.v.assign((size_t) Sn*Gm, std::vector<ggml_fp16_t>((size_t) Cm*Dm));
+        std::mt19937 mrand(11);
+        std::uniform_real_distribution<float> mud(-2.0f, 2.0f);
+        for (int s = 0; s < Sn; s++) {
+            for (int i = 0; i < Cm*Dm; i++) {
+                g_cap.k[(size_t) s][(size_t) i] = ggml_fp32_to_fp16(mud(mrand));
+                g_cap.v[(size_t) s][(size_t) i] = ggml_fp32_to_fp16(mud(mrand));
+            }
+        }
+        for (int s = g_cfg.resid_from; s <= g_cfg.resid_to; s++) { // identical to the anchor plane
+            const int a = g_cfg.resid_base + (s - g_cfg.resid_from)%4;
+            g_cap.k[(size_t) s] = g_cap.k[(size_t) a];
+            g_cap.v[(size_t) s] = g_cap.v[(size_t) a];
+        }
+        g_maxchunks = 1;
+        g_real_tokens = Cm;
+        g_pass1_slots = Sn;
+        g_qgram.assign((size_t) Sn*Gm, std::vector<double>((size_t) Dm*Dm, 0.0));
+        for (auto & acc : g_qgram) {
+            for (int i = 0; i < Dm; i++) acc[(size_t) i*Dm + i] = 1.0; // PD metric
+        }
+
+        long long tab_bits[3] = { 0, 0, 0 };
+        for (int tab = 0; tab <= 2; tab++) {
+            g_cfg.resid_tab = tab;
+            g_bits = bits_account{};
+            g_bits.total_values = 2LL*Sn*Gm*Cm*Dm;
+            g_stats = sim_stats{};
+            g_zero_delta_check = tab == 0;
+            g_zero_delta_nonzero = 0;
+            fit_offline(Cm);
+            g_zero_delta_check = false;
+            if (tab == 0 && g_zero_delta_nonzero != 0) {
+                fprintf(stderr, "self-test: bms-basis delta NOT zero for identical planes (%lld nonzero)\n",
+                        g_zero_delta_nonzero);
+                return 2;
+            }
+            if (g_stats.chunks_fitted == 0) {
+                fprintf(stderr, "self-test: resid-tab %d fit activated no chunks\n", tab);
+                return 2;
+            }
+            if (g_stats.rows_differing == 0) {
+                fprintf(stderr, "self-test: resid-tab %d coded no differing rows\n", tab);
+                return 2;
+            }
+            tab_bits[tab] = g_bits.table_bits;
+        }
+        if (!(tab_bits[1] < tab_bits[0] && tab_bits[2] < tab_bits[1])) {
+            fprintf(stderr, "self-test: anchor-table reuse accounting wrong: per-plane %lld, refit %lld, strict %lld\n",
+                    tab_bits[0], tab_bits[1], tab_bits[2]);
+            return 2;
+        }
+        printf("self-test: bms-basis residual delta = 0 exactly + resid-tab reuse accounting OK\n");
+
+        // restore the harness globals (self-test must not leak capture state)
+        g_cfg = cfg_save;
+        g_bits = bits_save;
+        g_stats = stats_save;
+        g_cap = std::move(cap_save);
+        g_qgram = std::move(qgram_save);
+        g_maxchunks = maxchunks_save;
+        g_pass1_slots = pass1_save;
+        g_real_tokens = real_save;
+        g_anchor_tab.clear();
+        g_anchor_raw_k.clear();
+        g_anchor_raw_v.clear();
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,11 +1650,11 @@ static int run_sim(dump_params dp) {
             return 2;
         }
         g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d resid-tab %d\n",
                 g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
                 g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
                 g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
-                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
+                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, g_cfg.resid_tab);
         fit_offline(g_cfg.chunk);
         g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
         g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1502,11 +1733,11 @@ static int run_sim(dump_params dp) {
         save_capture(dp.savecap.c_str()); // pre-fit rows + qgram, for --replay
     }
     g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d resid-tab %d\n",
             g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
             g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
             g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
-            g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
+            g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, g_cfg.resid_tab);
     fit_offline(g_cfg.chunk);
     g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
     g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1691,6 +1922,8 @@ int main(int argc, char ** argv) {
             g_cfg.resid_to = atoi(strtok(nullptr, "-"));
         } else if (!strcmp(argv[i], "--resid-base") && i + 1 < argc) {
             g_cfg.resid_base = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--resid-tab") && i + 1 < argc) {
+            g_cfg.resid_tab = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--savecap") && i + 1 < argc) {
             dp.savecap = argv[++i];
         } else if (!strcmp(argv[i], "--loadcap") && i + 1 < argc) {
@@ -1702,17 +1935,19 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
+    if ((g_cfg.resid_k || g_cfg.resid_v) && g_cfg.rht) {
+        // the delta is taken in the stored basis; rht rotates the rows first.
+        // --bms COMPOSES with resid since phase 4: the anchor's offsets are shared
+        // (applied to both sides before the delta, so they cancel; stored once).
+        fprintf(stderr, "resid coding is incompatible with --rht (bms-basis delta is the phase-4 path)\n");
+        return 2;
+    }
     if (dp.replay) {
         if (dp.loadcap.empty()) {
             fprintf(stderr, "replay: --loadcap <file> required\n");
             return 2;
         }
         return load_capture(dp.loadcap.c_str()) ? run_replay() : 2;
-    }
-    if ((g_cfg.resid_k || g_cfg.resid_v) && (g_cfg.rht || g_cfg.bms)) {
-        // the delta is taken in the stored basis; rht/bms transform the rows first
-        fprintf(stderr, "resid coding is incompatible with --rht/--bms (phase-2 cell set)\n");
-        return 2;
     }
     if (!dp.model || !dp.out || (!dp.prompt_file && !dp.random_tokens)) {
         fprintf(stderr, "usage: --dump/--sim --model <gguf> (--prompt-file <txt> | --random-tokens N) --out <ndjson>\n");

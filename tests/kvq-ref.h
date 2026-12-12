@@ -963,6 +963,68 @@ static bool kvq_ref_fit(llama_kvq_table & t, const float * x, int64_t n_tok, int
     return kvq_fit_impl(t, x, n_tok, n, metric, avg_bits, is_v, nullptr, n_threads);
 }
 
+// #68 phase 4 --resid-tab: refit one plane's rows against a FIXED basis (the anchor
+// chunk table's mu/fwd/inv); only the bits/step width allocation is re-optimised,
+// plus the V gain normalization. The basis is copied, never refitted or re-stored.
+static bool kvq_ref_fit_reuse(llama_kvq_table & t, const llama_kvq_table & base, const float * x, int64_t n_tok, float avg_bits, bool is_v, int n_threads) {
+    if (n_tok < 1 || base.n < 1 || base.n != (int) base.mu.size()) {
+        return false;
+    }
+    const int n = base.n;
+    t           = base;
+    t.is_v      = is_v;
+    std::vector<float> xc((size_t) n_tok*n);
+    kvq_parallel_for(n_tok, n_threads, [&](int, int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; r++) {
+            for (int i = 0; i < n; i++) {
+                xc[(size_t) r*n + i] = x[(size_t) r*n + i] - base.mu[i];
+            }
+        }
+    });
+    std::vector<float> y((size_t) n_tok*n);
+    kvq_matmul(xc.data(), n_tok, n, base.fwd.data(), n, y.data(), n_threads);
+    std::vector<double> var(n, 0.0);
+    if (is_v) {
+        // gain split on the reused basis, same two-pass shape as kvq_fit_impl
+        double den = 0.0;
+        for (int c = 0; c < n; c++) den += (double) base.sigma[c]*base.sigma[c];
+        std::vector<std::vector<double>> acc(std::max<int64_t>(1, std::min<int64_t>(n_threads, n_tok)));
+        kvq_parallel_for(n_tok, n_threads, [&](int ith, int64_t r0, int64_t r1) {
+            std::vector<double> & a = acc[ith];
+            a.assign(n, 0.0);
+            for (int64_t r = r0; r < r1; r++) {
+                const float * yr = y.data() + (size_t) r*n;
+                double ss = 0.0;
+                for (int c = 0; c < n; c++) ss += (double) yr[c]*yr[c];
+                const float g = (float) std::sqrt(ss/den) + 1e-8f;
+                for (int c = 0; c < n; c++) {
+                    const float v = yr[c]/g;
+                    a[c] += (double) v*v;
+                }
+            }
+        });
+        t.gain_den = (float) den;
+        for (int c = 0; c < n; c++) {
+            double s = 0.0;
+            for (const auto & a : acc) s += a[c];
+            var[c] = s/n_tok;
+        }
+    } else {
+        for (int64_t r = 0; r < n_tok; r++) {
+            for (int c = 0; c < n; c++) {
+                var[c] += (double) y[(size_t) r*n + c]*y[(size_t) r*n + c];
+            }
+        }
+        for (int c = 0; c < n; c++) var[c] /= n_tok;
+    }
+    t.bits = llama_kvq_alloc_bits(var, avg_bits);
+    t.step.resize(n);
+    for (int c = 0; c < n; c++) {
+        t.step[c] = kvq_gauss_step[t.bits[c]]*(float) std::sqrt(std::max(var[c], 1e-30));
+    }
+    return true;
+}
+
 // codes of one transformed row y (V: y is divided by the gain)
 static void kvq_code_row(const llama_kvq_table & t, float * y, int8_t * cr, float * gain) {
     const int n = t.n;
