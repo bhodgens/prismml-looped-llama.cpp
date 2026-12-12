@@ -218,6 +218,14 @@ bool llm_graph_input_posmask::can_reuse(const llm_graph_params & params) {
         return false;
     }
 
+    // gh #92: the kpos input is sized against the cache the graph was built on and
+    // set_input_kpos hard-refuses multi-stream caches. the identity anchor above
+    // already pins the cache; the stream check keeps the dense fallback if a future
+    // caller ever rebinds a same-cache context with a different stream layout.
+    if (kv->get_n_stream() != 1) {
+        return false;
+    }
+
     this->mctx = mctx_cur;
 
     bool res = true;

@@ -1361,7 +1361,11 @@ bool llama_kv_cache::get_supports_flash_attn_posmask() const {
 void llama_kv_cache::set_input_kpos(ggml_tensor * dst) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-    GGML_ASSERT(n_stream == 1);
+    // gh #92: build-gate + can_reuse identity keep this single-stream; abort, not
+    // assert, so an NDEBUG release never applies a posmask input to the wrong cache
+    if (n_stream != 1) {
+        GGML_ABORT("set_input_kpos on a multi-stream cache - posmask input built for a different cache layout");
+    }
     GGML_ASSERT(ggml_is_contiguous(dst));
     GGML_ASSERT((uint64_t) dst->ne[0] <= kpos[0].size());
 
