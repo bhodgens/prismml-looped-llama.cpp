@@ -733,7 +733,13 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   under BOTH posmask modes (#65 server-path VALIDATED; first zero-token POST = stop-eos on raw
   prompt for a chat model, not a defect - trivial prompt generated 34 t/s both arms, 'Paris.').
   Borg cleaned, board OUT logged, VRAM baseline 60MB.
-  REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
+- CA-56 (DECK + perf-final, 2026-12-11): slide 6 now carries the full story - band table, CA-51
+  ruling row (quality accepted as measured, per-depth bars), hardware status through #62/#64/#65/
+  #66/#71 fixes with post-fix PARITY numbers (R9700 tg128: q8 56.02+-0.11 | kvq tier-2
+  55.80+-0.12 (0.996x) | tier-1 55.68+-0.08), 3060 boundary cell post-fix coherent, #78/#73 gate
+  fixes noted. Render verified (kv6-verify.js 0 clip 0 err). REMAINING: shaped-128K fair row
+  (socrates STATUSFS), W2 depth-differentiated re-measure post-#99 fix, 3090 install + bar cells,
+  #96 sm_70 packed refusal, #99 cli 131072 abort, ampere branch merge.
 - CA-52 (#78/#73 fixes LANDED + POST-FIX PERF: the 1.15x bar is dead on AMD, commit 5b7616893):
   (1) gh #78 root cause deeper than 'log-only': eligibility ran ONCE at context INIT when
   loop_passes was still 1 (context.cpp:343 comment), the looped ctor MUTATES live cparams
