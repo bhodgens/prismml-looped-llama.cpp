@@ -761,6 +761,18 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   tier-1 ships as the capacity config (inert-at-depth caveat now known: it only pays at depths
   where publish actually fires, i.e. beyond the VRAM ceiling). NVIDIA bar lives or dies on the
   3090 cell (owner installing). W2 perf numbers post-fix are now the deck-truth.
+- CA-53 (MERGE COMPLETE 2026-12-11, looped-qwen35 @ 27135236e incl 34d1a6fd3/41dfcb7b9/27135236e
+  resolution chain): plan/kvq b28c042d1 merged --no-ff. Post-merge findings fixed inline:
+  (1) three-way -np behavior conflict discovered - fix/kvq-issues fb30405c9 (sibling, already in
+  looped-qwen35 via ce2f902ae) THROWS on --kvq+-np!=1 at parse; plan/kvq clamped at init hook.
+  Resolved per CA-51 Q4: clamp+warn wins (arg.cpp parse-time clamp w/ LLAMA_KVQ_FORCE_NP opt-out),
+  test-arg-parser rows updated to clamp semantics. (2) checkout accident during gate triage
+  briefly dropped LOOP_PROJ_*/loop_lora decls from qwen35-looped.h - restored from b28c042d1^1
+  (identical to ce2f902ae state, no semantic delta). (3) test-llama-kvq-eligibility call fixed
+  for the hparams signature. FINAL STATE: build clean, 16/16 suites green (kvq 5/5, looped,
+  arg-parser, smallfit, spec-sam, spec-hybrid, tool-gpu, posmask), quality-band gate PASS.
+  Ampere feat/ampere-ports (12 issues) merges separately after this settles. Remaining: #96
+  (sm_70 packed refusal), #73 closeout done, 3090 bar cells when installed, deck ruling row.
 - CA-50 (#71 FIXED + jobd adoption, 2026-12-11): (1) gh #71 root cause = kvq_test_dequant_row
   (store.h:120) read block_q8_0 as {qs[32]; f16 d} vs real {f16 d; qs[32]} (ggml-common.h:308):
   publish fit dequantized SHIFTED bytes -> NaN mu/step -> #62 guard flat-2-bit -> constant code
@@ -780,17 +792,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   IDs 9-16 = sibling session using jobd too. 3060 proxy on FIXED tree: v100-tip @ 61ce8245d does
   NOT include fd93867fd - numbers will still carry degenerate codes; treat as pipeline test,
   REAL cell after merge of #71 fix (bundle+rebuild follow-on once ruling lands).
-- CA-61 (GPU-queue state 2026-12-11, issue #94 filed, .scratch/jobd-stale-probe-issue.md):
-  jobd's socrates device probe is STALE - two dead llama-cli pids still listed as
-  foreign_occupied while nvidia-smi shows 0 MiB on both cards - so job 43 (prefetch
-  confirmation cell) is refused foreign_work indefinitely (1369+ decisions). Sibling
-  session's job 39 legitimately holds the borg:card0 queue; our borg CPU-build
-  duplicates (41/44) canceled/no_fit behind it; HIP builds are borg-only (no hipcc on
-  socrates - job 46 proved it, failed in 2 s). ALSO: intermittent SQLITE_BUSY storms on
-  submit/cancel. Step-9 prerequisites on borg: LCB release shards (test*.jsonl) not yet
-  on borg (only probe-lcb-prompts.json at ~/git/ws71-lcb/, 20 entries with
-  qid/answer/reasoning) + ws25-qids.json copy. Jobs land automatically when the probe
-  refreshes; nothing else blocking.
+- CA-62 (prefetch discriminator 2026-12-12, jobs 87+89 on socrates:1, merged-main
+  build, logs ~/git/kvq-fix-eval/cells66/prefetch/, comment posted on #40): the SIGABRT
+  at publish is IN THE NEW TRIGGER PATH. lead=99 arm (no reachable trigger target):
+  EXIT=0, coherent 31.6 t/s, pf_placed=0. lead=2 arm: exit 134 in the decode thread
+  right after "published 1 chunk(s)". Round-2 fix needed in build_decode_graph's
+  trigger construction (suspect: fetch graph references table/ridx not materialized at
+  publish boundary; CPU fixtures pre-materialized so 244/244 passed). #40 stays OPEN;
+  prefetch stays inert-by-crash until round 2. Lead=99 config also = a working
+  prefetch-free kvq cell for any future gating.
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
