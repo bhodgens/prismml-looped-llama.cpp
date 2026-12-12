@@ -62,7 +62,7 @@ for ctx in "${CTXS[@]}"; do
     top_q8=$(echo "$q8"  | sed -E 's/.*top-1 agreement: +([0-9.]+).*/\1/')
     kld_kv=$(echo "$kv"  | sed -E 's/.*KLD \(nats\): +([0-9.]+).*/\1/')
     top_kv=$(echo "$kv"  | sed -E 's/.*top-1 agreement: +([0-9.]+).*/\1/')
-    margin_kv=$(echo "$kv" | sed -E 's/.*max pre-flip margin \(ref\) +([0-9.]+).*/\1/')
+    margin_kv=$(echo "$kv" | sed -E 's/.*max pre-flip margin +([0-9.]+).*/\1/')
 
     # empty-field guard (audit minor): refuse to write invalid JSON rows
     [[ -n "$kld_q8" && -n "$top_q8" && -n "$kld_kv" && -n "$top_kv" && -n "$margin_kv" ]] || {

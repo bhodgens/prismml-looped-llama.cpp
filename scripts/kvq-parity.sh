@@ -195,7 +195,7 @@ run_tiny() {
             if guard_nan "$OUT/p1.compare.txt"; then
                 kld=$(sed -n 's/.*mean KLD (nats): //p'  "$OUT/p1.compare.txt")
                 top1=$(sed -n 's/.*top-1 agreement: \([0-9.]*\).*/\1/p' "$OUT/p1.compare.txt")
-                margin=$(sed -n 's/.*max pre-flip margin (ref) //p' "$OUT/p1.compare.txt")
+                margin=$(sed -n 's/.*max pre-flip margin //p' "$OUT/p1.compare.txt")
                 over=$(awk -v m="$margin" -v mm="$MARGIN_MAX" 'BEGIN{print (m > mm) ? 1 : 0}')
                 if [[ "$crc" -eq 0 && "$over" -eq 0 ]]; then
                     emit_cell "P1-sim-band" "PASS" "\"kld_mean\": $kld, \"top1\": $top1, \"max_preflip_margin\": $margin, \"activation\": \"chunks+rows>0\", \"evidence\": \"$OUT/p1.compare.txt\""

@@ -23,7 +23,12 @@
 //
 // Compare mode: streams two dumps position-by-position, mean KLD over the
 // union of the top-k supports + tail buckets, top-1 agreement, max pre-flip
-// margin read from the REFERENCE side. --max-kld/--min-top1 gate exit 0/1.
+// margin. KLD is directed: we evaluate KLD(a||b) and KLD(b||a) in the same
+// pass and report order-invariant values (issue #103): the gated headline is
+// the max over both directions, the detail lines print the sorted pair, and
+// the margin headline is the max over both sides' margins on the flip set.
+// Same input pair => byte-identical stdout regardless of argument order.
+// --max-kld/--min-top1 gate exit 0/1.
 //
 // Activation proof: a sim dump aborts (exit 2) unless FA nodes were seen,
 // chunks were fitted and the codec roundtrip error is nonzero.
@@ -244,7 +249,7 @@ static double line_kld(const line_dist & a, const line_dist & b) {
     return kl;
 }
 
-static int run_compare(const char * path_a, const char * path_b, double max_kld, double min_top1, bool gate) {
+static int run_compare(const char * path_a, const char * path_b, double max_kld, double min_top1, bool gate, FILE * out) {
     FILE * fa = fopen(path_a, "r");
     FILE * fb = fopen(path_b, "r");
     if (!fa || !fb) {
@@ -267,7 +272,12 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
         return gate ? 1 : 2;
     }
 
-    double kld_sum = 0.0;
+    // issue #103: KLD(a||b) != KLD(b||a) under top-k truncation, and the flip
+    // margin was read from argument A only. Both made the printed values depend
+    // on argv order. Fix: accumulate BOTH directed means in the same pass and
+    // report order-invariant numbers (same terms, same file order per direction
+    // => bit-stable whichever argument order is used).
+    double kld_ab_sum = 0.0, kld_ba_sum = 0.0;
     int64_t agree = 0, flips = 0, n_comp = 0;
     double margin_max_flip = 0.0;
     std::vector<char> la(1 << 20), lb(1 << 20);
@@ -276,7 +286,8 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
         if (!parse_line(la.data(), da) || !parse_line(lb.data(), db)) {
             continue;
         }
-        kld_sum += line_kld(da, db);
+        kld_ab_sum += line_kld(da, db);
+        kld_ba_sum += line_kld(db, da);
         n_comp++;
         // top-1 = first entry of the descending-prob top list
         int top_a = da.p.empty() ? -1 : da.p.begin()->first;
@@ -295,31 +306,37 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
             agree++;
         } else {
             flips++;
-            margin_max_flip = std::max(margin_max_flip, (double) da.margin); // reference side
+            // worst side's margin at this flip: order-invariant
+            margin_max_flip = std::max(margin_max_flip, (double) da.margin);
+            margin_max_flip = std::max(margin_max_flip, (double) db.margin);
         }
     }
     fclose(fa);
     fclose(fb);
 
-    const double kld_mean = n_comp ? kld_sum / (double) n_comp : 0.0;
+    const double kld_ab = n_comp ? kld_ab_sum / (double) n_comp : 0.0;
+    const double kld_ba = n_comp ? kld_ba_sum / (double) n_comp : 0.0;
+    // gate on the worst direction: conservative, and immune to argv order
+    const double kld_mean = std::max(kld_ab, kld_ba);
     const double top1 = n_comp ? (double) agree / (double) n_comp : 1.0;
 
-    printf("== kvq fidelity compare ==\n");
-    printf("positions      : %lld\n", (long long) n_comp);
-    printf("mean KLD (nats): %.6f\n", kld_mean);
-    printf("top-1 agreement: %.4f (%lld/%lld)\n", top1, (long long) agree, (long long) n_comp);
-    printf("flips          : %lld, max pre-flip margin (ref) %.4f\n", (long long) flips, margin_max_flip);
+    fprintf(out, "== kvq fidelity compare ==\n");
+    fprintf(out, "positions      : %lld\n", (long long) n_comp);
+    fprintf(out, "mean KLD (nats): %.6f\n", kld_mean);
+    fprintf(out, "KLD dirs (sorted): %.6f, %.6f\n", std::min(kld_ab, kld_ba), kld_mean);
+    fprintf(out, "top-1 agreement: %.4f (%lld/%lld)\n", top1, (long long) agree, (long long) n_comp);
+    fprintf(out, "flips          : %lld, max pre-flip margin (both) %.4f\n", (long long) flips, margin_max_flip);
     bool ok = true;
     if (gate) {
         if (kld_mean > max_kld) {
-            printf("GATE FAIL: KLD %.6f > %.6f\n", kld_mean, max_kld);
+            fprintf(out, "GATE FAIL: KLD %.6f > %.6f\n", kld_mean, max_kld);
             ok = false;
         }
         if (top1 < min_top1) {
-            printf("GATE FAIL: top1 %.4f < %.4f\n", top1, min_top1);
+            fprintf(out, "GATE FAIL: top1 %.4f < %.4f\n", top1, min_top1);
             ok = false;
         }
-        printf("gate: %s (KLD_MAX %.6f, TOP1_MIN %.4f)\n", ok ? "PASS" : "FAIL", max_kld, min_top1);
+        fprintf(out, "gate: %s (KLD_MAX %.6f, TOP1_MIN %.4f)\n", ok ? "PASS" : "FAIL", max_kld, min_top1);
     }
     return ok ? 0 : 1;
 }
@@ -327,6 +344,32 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
 // ---------------------------------------------------------------------------
 // self-test: identical dumps must give KLD 0, top1 1.0
 // ---------------------------------------------------------------------------
+
+// byte-compare two files (self-test determinism gate)
+static bool files_identical(const char * a, const char * b) {
+    FILE * fa = fopen(a, "rb");
+    FILE * fb = fopen(b, "rb");
+    if (!fa || !fb) {
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+        return false;
+    }
+    bool same = true;
+    int ca, cb;
+    while ((ca = fgetc(fa)) != EOF) {
+        cb = fgetc(fb);
+        if (ca != cb) {
+            same = false;
+            break;
+        }
+    }
+    if (same && fgetc(fb) != EOF) {
+        same = false;
+    }
+    fclose(fa);
+    fclose(fb);
+    return same;
+}
 
 static int run_self_test() {
     // shaping primitives: fwht involution, rht fwd/inv, bms dequant determinism
@@ -394,7 +437,87 @@ static int run_self_test() {
     fclose(fa);
     fclose(fb);
     printf("self-test: identical dumps\n");
-    return run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
+    if (run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true, stdout) != 0) {
+        return 2;
+    }
+
+    // issue #103 determinism gate: on a PAIRED-UNEQUAL dump, compare must emit
+    // byte-identical output across repeats and across argument order. The old
+    // code printed the directed KLD(a||b) and an A-side-only flip margin, so the
+    // numbers moved when argv order moved. The perturbation here is asymmetric
+    // on purpose (argmax swap + an extra support token + a different margin):
+    // the old code fails this gate, the fixed code passes it.
+    {
+        FILE * fc = fopen("/tmp/kvq-selftest-c.ndjson", "w");
+        if (!fc) {
+            return 2;
+        }
+        FILE * fin = fopen("/tmp/kvq-selftest-a.ndjson", "r");
+        if (!fin) {
+            fclose(fc);
+            return 2;
+        }
+        char buf[4096];
+        int line_no = -1;
+        while (fgets(buf, sizeof(buf), fin)) {
+            if (++line_no == 0) { // header
+                fputs(buf, fc);
+                continue;
+            }
+            char * t = line_no % 8 == 1 ? strstr(buf, "\"top\": [") : nullptr;
+            if (!t) {
+                fputs(buf, fc);
+                continue;
+            }
+            // entry1: t+2 = id1, c1 = ',', e1 = ']'; entry2 starts at e1+3
+            char * c1 = strchr(t + 2, ',');
+            char * e1 = c1 ? strchr(c1, ']') : nullptr;
+            char * c2 = e1 ? strchr(e1 + 3, ',') : nullptr;
+            char * e2 = c2 ? strchr(c2, ']') : nullptr;
+            if (!e2) {
+                fputs(buf, fc);
+                continue;
+            }
+            const int pos  = atoi(strstr(buf, "\"pos\": ") + 7);
+            const int id1  = (int) strtol(t + 2, nullptr, 10);
+            const int id2  = (int) strtol(e1 + 3, nullptr, 10);
+            const float p1 = strtof(c1 + 1, nullptr);
+            const float p2 = strtof(c2 + 1, nullptr);
+            // swap the top-two ids (flip the argmax), keep probs, add an extra
+            // support token only present on this side, offset the margin
+            fprintf(fc, "{\"pos\": %d, \"margin\": %.6f, \"tail\": %.8g, \"top\": [[%d,%.8g],[%d,%.8g],[%d,%.8g]",
+                    pos, std::log((double) p1) - std::log((double) p2) + 1.0,
+                    atof(strstr(buf, "\"tail\": ") + 8),
+                    id2, (double) p1, id1, (double) p2, 100000 + pos, 0.0001);
+            fputs(e2 + 1, fc); // rest of the list + closing + newline
+            continue;
+        }
+        fclose(fin);
+        fclose(fc);
+
+        FILE * o1 = fopen("/tmp/kvq-selftest-cmp1.txt", "w");
+        FILE * o2 = fopen("/tmp/kvq-selftest-cmp2.txt", "w");
+        FILE * o3 = fopen("/tmp/kvq-selftest-cmp3.txt", "w");
+        if (!o1 || !o2 || !o3) {
+            if (o1) fclose(o1);
+            if (o2) fclose(o2);
+            if (o3) fclose(o3);
+            return 2;
+        }
+        run_compare("/tmp/kvq-selftest-b.ndjson", "/tmp/kvq-selftest-c.ndjson", 1.0, 0.0, false, o1);
+        run_compare("/tmp/kvq-selftest-b.ndjson", "/tmp/kvq-selftest-c.ndjson", 1.0, 0.0, false, o2);
+        run_compare("/tmp/kvq-selftest-c.ndjson", "/tmp/kvq-selftest-b.ndjson", 1.0, 0.0, false, o3);
+        fclose(o1);
+        fclose(o2);
+        fclose(o3);
+        if (!files_identical("/tmp/kvq-selftest-cmp1.txt", "/tmp/kvq-selftest-cmp2.txt") ||
+            !files_identical("/tmp/kvq-selftest-cmp1.txt", "/tmp/kvq-selftest-cmp3.txt")) {
+            fprintf(stderr, "self-test: compare output NOT deterministic across repeats/argv order\n");
+            return 2;
+        }
+        printf("self-test: compare determinism OK (repeat + argv-order byte-identical)\n");
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,7 +1622,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
-        return run_compare(argv[2], argv[3], max_kld, min_top1, true);
+        return run_compare(argv[2], argv[3], max_kld, min_top1, true, stdout);
     }
     if (strcmp(argv[1], "--dump") && strcmp(argv[1], "--sim") && strcmp(argv[1], "--replay")) {
         fprintf(stderr, "unknown mode %s\n", argv[1]);
