@@ -774,8 +774,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   flag is common/arg.cpp-only) - added to #80 scope: bench flag plumbing is a small patch, needed
   before any bar-claim re-measure through bench. Authoritative post-fix tier-2/tier-1 numbers
   remain CA-52 llama-cli cells (0.30x / 1.00x). (3) #96 filed (sm_70 packed refusal on CUDA
-  split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
+  (3) #96 filed (sm_70 packed refusal on CUDA split buffers; V100 dense fallback healthy at 36.7 vs q8 32.3). (4) gh71-verdict 4/4-bit arm
   generated CLEAN text where 2/1 looped - bits ladder confirmed as the quality lever (#82).
+- CA-57 (tier-1 127.5K clean re-measure, /tmp/pm3.log on borg): tier-1 3 reps = 20.57 / 20.71 /
+  20.57 t/s (48.6/48.3/48.6 ms per tok) vs q8 baseline 20.5-20.6 -> TIER-1 PARITY CONFIRMED with
+  clean reps post-#71-fix. Tier-2 reps hit the gh #99 abort (timeout, no output) - tier-2 127K
+  perf measurement blocked on #99 (llama-cli embedded server abort at c131072 post-publish).
+  llama-bench alternative: --kvq plumbing landed f5c5459c but bench lacks -f prompt-file for
+  127K fill (llama-bench takes -p as token count with synthetic prompt only) - gh #99 fix or
+  bench -p prompt support needed for honest 127K tier-2 numbers.
 - CA-53 (MERGE COMPLETE 2026-12-11, looped-qwen35 @ 27135236e incl 34d1a6fd3/41dfcb7b9/27135236e
   resolution chain): plan/kvq b28c042d1 merged --no-ff. Post-merge findings fixed inline:
   (1) three-way -np behavior conflict discovered - fix/kvq-issues fb30405c9 (sibling, already in
