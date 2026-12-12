@@ -1681,6 +1681,18 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
         GGML_ASSERT(trig != nullptr);
         const ggml_tensor * ids = trig->src[0]->view_src;
         GGML_ASSERT(ids != nullptr && ggml_is_contiguous(ids) && ids->type == GGML_TYPE_F32);
+        if (l.pending) {
+            // gh #40 round 2: the previous graph was discarded at the publish
+            // boundary before its JOIN node computed, so pending is still set.
+            // Complete the prefetch host-side (drop() contract) and re-place.
+            wait(l);
+            work->mark_joined(l);
+            work->wait_mirror(l);
+            for (const auto & f : l.fetch) {
+                layer::forget(ls(ub_seq[f.st], l), f.g, f.slot, cap_tot, n_bmw);
+            }
+            l.fetch.clear();
+        }
         GGML_ASSERT(!l.pending); // ONE in-flight prefetch per layer (digest s6 item 4)
 
         const int64_t n_top = ids->ne[0];
