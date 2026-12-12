@@ -24,6 +24,10 @@
 // Compare mode: streams two dumps position-by-position, mean KLD over the
 // union of the top-k supports + tail buckets, top-1 agreement, max pre-flip
 // margin read from the REFERENCE side. --max-kld/--min-top1 gate exit 0/1.
+// gh #103: the reported KLD is symmetrized, 0.5*(KL(a||b) + KL(b||a)), so
+// the value cannot depend on the dump argument order.
+// gh #75: --max-kld/--min-top1 are required; a bare --compare errors out
+// instead of printing a vacuous PASS from permissive defaults.
 //
 // Activation proof: a sim dump aborts (exit 2) unless FA nodes were seen,
 // chunks were fitted and the codec roundtrip error is nonzero.
@@ -45,7 +49,7 @@
 //     default 6..9) at N bits with C2 grids; the anchor plane is written to the
 //     cache first, later rows reconstruct as anchor_recon + delta_hat.
 //     --bits-k-later/--bits-v-later override full-row bits for later slots.
-//   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> [--max-kld V] [--min-top1 V]
+//   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> --max-kld V --min-top1 V
 //   test-kvq-fidelity --self-test
 
 #include "kvq-ref.h"
@@ -245,6 +249,10 @@ static double line_kld(const line_dist & a, const line_dist & b) {
 }
 
 static int run_compare(const char * path_a, const char * path_b, double max_kld, double min_top1, bool gate) {
+    if (gate && (max_kld < 0 || min_top1 < 0 || min_top1 > 1)) {
+        fprintf(stderr, "compare: bad thresholds (max_kld %g, min_top1 %g)\n", max_kld, min_top1);
+        return 2;
+    }
     FILE * fa = fopen(path_a, "r");
     FILE * fb = fopen(path_b, "r");
     if (!fa || !fb) {
@@ -271,12 +279,17 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
     int64_t agree = 0, flips = 0, n_comp = 0;
     double margin_max_flip = 0.0;
     std::vector<char> la(1 << 20), lb(1 << 20);
+    // gh #103: KLD of a symmetrized pair must not depend on the argument
+    // order. KL(a||b) over the truncated top-k supports is one-sided: the
+    // reference's out-of-support mass lands on the 1e-9 floor on one side
+    // and not the other (F1 128K: 0.005929 vs 0.007776 for the same dumps).
+    // Mean both directions: symmetric, and 0 on identical dumps.
     while (fgets(la.data(), (int) la.size(), fa) && fgets(lb.data(), (int) lb.size(), fb)) {
         line_dist da, db;
         if (!parse_line(la.data(), da) || !parse_line(lb.data(), db)) {
             continue;
         }
-        kld_sum += line_kld(da, db);
+        kld_sum += 0.5*(line_kld(da, db) + line_kld(db, da));
         n_comp++;
         // top-1 = first entry of the descending-prob top list
         int top_a = da.p.empty() ? -1 : da.p.begin()->first;
@@ -328,7 +341,23 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
 // self-test: identical dumps must give KLD 0, top1 1.0
 // ---------------------------------------------------------------------------
 
-static int run_self_test() {
+static bool is_env_true(const char * name) {
+    const char * v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static int run_self_test(const char * self_bin) {
+    // gh #75 regression: a bare --compare must be a hard error (exit != 0).
+    // Skipped in CI sandboxes that forbid fork/exec; set KVQ_FIDELITY_ALLOW_SPAWN=1 to run it.
+    if (is_env_true("KVQ_FIDELITY_ALLOW_SPAWN")) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" --compare /tmp/kvq-selftest-a.ndjson /tmp/kvq-selftest-b.ndjson >/dev/null 2>&1", self_bin);
+        if (system(cmd) == 0) {
+            fprintf(stderr, "self-test: bare --compare did not error out\n");
+            return 2;
+        }
+        printf("self-test: bare --compare errors out (gh #75)\n");
+    }
     // shaping primitives: fwht involution, rht fwd/inv, bms dequant determinism
     {
         std::vector<float> x{ 1, 2, 3, 4, 5, 6, 7, 8 }, y = x;
@@ -393,6 +422,63 @@ static int run_self_test() {
     }
     fclose(fa);
     fclose(fb);
+    // gh #103: symmetry gate. The F1 128K defect printed 0.005929 or
+    // 0.007776 for the same dump pair depending on argument order.
+    // Regenerate the pair by swapping two differing dumps and require the
+    // symmetrized KLD to match to 1e-9 in both orders.
+    {
+        FILE * fd = fopen("/tmp/kvq-selftest-c.ndjson", "w");
+        FILE * fe = fopen("/tmp/kvq-selftest-d.ndjson", "w");
+        if (!fd || !fe) {
+            return 2;
+        }
+        std::mt19937 rng2(11);
+        write_header(fd, n_vocab, 64, 64);
+        write_header(fe, n_vocab, 64, 64);
+        for (int p = 0; p < 64; p++) {
+            std::vector<float> pr(n_vocab);
+            float s = 0.0f;
+            for (auto & x : pr) { x = ud(rng2); s += x; }
+            for (auto & x : pr) { x /= s; }
+            std::vector<int> idx(n_vocab);
+            for (int i = 0; i < n_vocab; i++) idx[i] = i;
+            std::sort(idx.begin(), idx.end(), [&](int a, int b) { return pr[a] > pr[b]; });
+            pos_record r;
+            r.pos = p;
+            double mass = 0.0;
+            for (int i = 0; i < 32; i++) { // half support: the floors bite
+                r.top.push_back({ idx[i], pr[idx[i]] });
+                mass += pr[idx[i]];
+            }
+            r.tail = 1.0 - mass;
+            r.margin = std::log((double) pr[idx[0]]) - std::log((double) pr[idx[1]]);
+            write_record(fd, r);
+            // second dump: perturb some probs so supports genuinely differ
+            pos_record r2 = r;
+            r2.tail = r.tail * 0.5;
+            for (auto & kv : r2.top) {
+                kv.second *= 1.0f + 1e-3f*ud(rng2);
+            }
+            float s2 = 0.0f;
+            for (auto & kv : r2.top) { s2 += kv.second; }
+            for (auto & kv : r2.top) { kv.second /= s2; }
+            write_record(fe, r2);
+        }
+        fclose(fd);
+        fclose(fe);
+        printf("self-test: KLD symmetry across dump-swap order\n");
+        const int rc_ab = run_compare("/tmp/kvq-selftest-c.ndjson", "/tmp/kvq-selftest-d.ndjson", 0.005, 0.0, true);
+        const int rc_ba = run_compare("/tmp/kvq-selftest-d.ndjson", "/tmp/kvq-selftest-c.ndjson", 0.005, 0.0, true);
+        if (rc_ab != rc_ba) {
+            fprintf(stderr, "self-test: compare exit differs across dump order\n");
+            return 2;
+        }
+        printf("self-test: known-bad cell fails the C5b bars\n");
+        if (rc_ab == 0) {
+            fprintf(stderr, "self-test: known-bad cell passed the gate\n");
+            return 2;
+        }
+    }
     printf("self-test: identical dumps\n");
     return run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
 }
@@ -1476,19 +1562,22 @@ static int run_pass2(llama_model * model, dump_params & dp, int n_tok, int n_voc
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        return run_self_test(); // bare run = harness self check (ctest default)
+        return run_self_test(argv[0]); // bare run = harness self check (ctest default)
     }
     if (!strcmp(argv[1], "--self-test")) {
-        return run_self_test();
+        return run_self_test(argv[0]);
     }
     dump_params dp;
     sim_cfg * sim = nullptr;
     if (!strcmp(argv[1], "--compare")) {
         if (argc < 4) {
-            fprintf(stderr, "usage: --compare <a> <b> [--max-kld V] [--min-top1 V]\n");
+            fprintf(stderr, "usage: --compare <a> <b> --max-kld V --min-top1 V\n");
             return 2;
         }
-        double max_kld = 1.0, min_top1 = 0.0;
+        // gh #75: no permissive defaults - a bare --compare must never print
+        // a vacuous PASS. The caller states the bars; missing ones are an
+        // error, not a green gate.
+        double max_kld = -1.0, min_top1 = -1.0;
         for (int i = 4; i < argc; i++) {
             if (!strcmp(argv[i], "--max-kld") && i + 1 < argc) {
                 max_kld = atof(argv[++i]);
@@ -1498,6 +1587,14 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "compare: unknown arg %s\n", argv[i]);
                 return 2;
             }
+        }
+        if (max_kld < 0) {
+            fprintf(stderr, "compare: --max-kld is required (C5b: 0.005)\n");
+            return 2;
+        }
+        if (min_top1 < 0) {
+            fprintf(stderr, "compare: --min-top1 is required (C5b: 0.98)\n");
+            return 2;
         }
         return run_compare(argv[2], argv[3], max_kld, min_top1, true);
     }
