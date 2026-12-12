@@ -830,6 +830,23 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   hardcode CUDA_VISIBLE_DEVICES silently override jobd admission - the job record
   then lies about the device; commands must derive the device from admission.
 
+- CA-66 (#67 WMMA calibration NO-GO, 2026-12-12, borg gfx1201, probe
+  .scratch/wmma-cal/{wmma-cal.cu,dbg.cu}, verdict .scratch/wmma-calibration-verdict.md,
+  comment posted on #67): the 5x calibration gate FAILED-TO-UNLOCK - the WMMA
+  prototype failed equivalence vs the CPU oracle (nmse 1e4+ over 4 fill-map
+  iterations; SIMT floor measured 64-100 us/launch), so the ratio is unmeasured
+  and the port was NOT written (gate rule respected; ggml tree untouched,
+  ctest -R kvq 7/7 on the CPU build). KEY DISCOVERY: the gfx12 f16 WMMA builtin's
+  raw fragment layout is cell [8*(L/16)+f][L%16] at lane L/elem f - it does NOT
+  match mma.cuh tile<16,16> RDNA4 accessors; upstream fattn only works because
+  ldmatrix reshapes on load, and kvq decodes codes directly into fragments, so
+  the design-doc's "reuse mma.cuh maps" plan produces garbage (proven by the
+  failed prototype). Any future port: fill fragments in the raw layout or add an
+  ldmatrix-shaped LDS staging. #67 stays OPEN with this evidence; the cheap
+  next cell is a corrected fill-map prototype (~1-2 h) if the owner wants the
+  port alive. Note: the design doc lives at kvq-audit/gh67-local-portmap.md
+  (kvq-audit/, not the worktree - brief path was wrong; memos were equivalent).
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
