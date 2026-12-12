@@ -369,7 +369,9 @@ struct llama_kvq_store::worker {
             // measured: a base upload queued before the join uploads delays them, one queued after the
             // mirror or after the GPU passed the join costs more (hazard H2 - keep the relative order)
             if (l->mir_busy) {
-                cv_done.wait(lk, [&]() { return stop || l->joined; });
+                // gh #40 round 2: ring mode never runs the non-ring join that
+                // sets joined; the mirror write alone closes the job there
+                cv_done.wait(lk, [&]() { return stop || l->joined || st.ring; });
                 const bool go = !stop;
                 lk.unlock();
                 if (go) {
@@ -1597,6 +1599,18 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                 ggml_backend_event_record(l.ev_cpy.get(), backend);
                 issue_tail(l, l.ev_cpy.get(), backend);
                 l.tb_rec = true; // one upload per graph; poll re-arms per ubatch
+            }
+            if (l.pending) {
+                // gh #40 round 2: ring mode has no scatter consumer yet (leaf 05);
+                // join the job and undo the plan, so the next graph may place
+                // the anchor again (the mirror write never reaches ridx here)
+                wait(l);
+                work->mark_joined(l);
+                work->wait_mirror(l);
+                for (const auto & f : l.fetch) {
+                    layer::forget(ls(ub_seq[f.st], l), f.g, f.slot, cap_tot, n_bmw);
+                }
+                l.fetch.clear();
             }
             return true;
         }

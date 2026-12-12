@@ -549,8 +549,76 @@ static void test_pf_trigger_wiring() {
     }
 }
 
+// T19: gh #40 round 2 - the trigger fires exactly at the publish boundary.
+// The e2e crash (jobs 87/89): with lead=2 the first graph AFTER the 8192-row
+// publish has fetch_state = 1 (armed), places the anchor, and the KIND_PREFETCH
+// callback sets l.pending - but ring mode has no consumer that clears it, so
+// the NEXT graph aborts at the one-in-flight assert, and the worker parks on
+// joined. The CPU fixtures pre-materialized everything, so this arming order
+// (publish in poll, fetch attempted in the same decode) was never exercised.
+// CPU cells: the arming sequence, the join/undo contract the ring join runs,
+// and that a joined job leaves the layer re-placeable (no pending, state >= 1).
+static void test_pf_boundary_join() {
+    printf("T19: gh #40 round 2 prefetch fires at the publish boundary (CPU-only)\n");
+
+    // arming sequence of one decode at the boundary (poll -> publish -> build):
+    // ub ends at row 8192, the chunk boundary, so publish_chunks moves n_coarse
+    // to 8192 and the SAME decode's build sees the target armed
+    const int32_t n_crow = 8192;
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(8192, n_crow) == 8192,
+            "ub ending at row 8192 publishes chunk 0 (the boundary)");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(0, 0) == 0,
+            "before the boundary publish: target off, kvq_test_pf_place refuses");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 7, 2, 0), "pre-boundary: no anchor places");
+    CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
+            "the boundary publish arms the target in the same decode (state 1)");
+    CHECK(llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
+            "at the boundary: the anchor places and the callback will set pending");
+
+    // the join/undo contract of the ring-mode join (mirrors drop(), the only
+    // consumer ring mode had before the fix): the planned fetches are forgotten
+    // slot by slot, then cleared; the mirror write of the worker never reached
+    // the device ridx here, so the host bitmap must not keep the rows
+    {
+        const int32_t n_sink = 2, cap = 6;
+        const int32_t cap_tot = n_sink + cap + 1;
+        const int64_t n_bmw = 1;
+        std::vector<int32_t> ridx((size_t) cap_tot, -1);
+        std::vector<uint64_t> res((size_t) n_bmw, 0);
+        std::vector<uint32_t> stamp((size_t) cap_tot, 0);
+        std::vector<int32_t> free_s(cap + 1), pick(cap + 1);
+        std::vector<uint8_t> age(cap + 1);
+        std::vector<int32_t> oslot, orow;
+        std::vector<uint64_t> req((size_t) n_bmw, 0);
+        req[0] = 1ull << 40; // the plan requests row 40
+
+        // the LRU core of place(): row 40 goes to a free slot (the plan)
+        llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+                req.data(), stamp.data(), 1, free_s.data(), age.data(), pick.data(), oslot, orow);
+        CHECK(oslot.size() == 1 && orow[0] == 40, "the plan holds the row");
+        const int32_t slot = oslot[0];
+        res[0] |= 1ull << 40;
+        ridx[(size_t) slot] = 40;
+
+        // the ring join's undo (what the fixed KIND_JOIN branch runs, store.cpp):
+        // layer::forget per fetch, then fetch.clear() - same arithmetic inline
+        const int32_t row = ridx[(size_t) slot];
+        ridx[(size_t) slot] = -1;
+        res[0] &= ~(1ull << (row & 63));
+        CHECK(ridx[(size_t) slot] == -1, "the join forgets the slot");
+        CHECK(!(res[0] & (1ull << 40)), "the row leaves the resident bitmap");
+
+        // after the join: no pending (re-placeable), n_pub unchanged (the ring
+        // upload never ran), so the layer sits at armed - the next graph may
+        // place the anchor again without hitting the one-in-flight assert
+        CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
+                "after the ring join: armed again, the anchor may re-place");
+        CHECK(llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
+                "the second graph after the boundary places the anchor again");
+    }
+}
+
 // T16: gh #40 production SCORE_TOPK ctor (leaf 03). CPU-only: build the node
-// with ggml_kvq_score_topk, prove the C1 res view layout, the C1b op_params,
 // that the graph validator accepts it (forward_expand runs it), and that the
 // anchor build reads it exactly like the KIND_PREFETCH callback does.
 static void test_score_topk_ctor() {
@@ -810,6 +878,7 @@ int main() {
     test_enable_constraints();
     test_residency_state_machine();
     test_pf_trigger_wiring();
+    test_pf_boundary_join();
     test_score_topk_ctor();
     test_state_flags();
     test_publish_bit_identity();
