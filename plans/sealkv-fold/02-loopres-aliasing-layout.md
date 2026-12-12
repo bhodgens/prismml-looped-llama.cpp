@@ -123,8 +123,9 @@ because the delta is taken in the stored basis and bms/rht transform the rows
 first): sink-exact and window-exact rows are row bypasses, not basis
 transforms - a real store applies them per sub-plane (an exact row has no
 delta). The residual scheme therefore stacks with the sink/window half of the
-shaping stack, and the bms half would need a phase-4 codec question (delta in
-the BMS-shifted basis), not a layout change.
+shaping stack (measured: G4 0.9759 vs G6 0.9735 - the residual delta is
+preserved under shaping), and the bms half would need a phase-4 codec question
+(delta in the BMS-shifted basis), not a layout change.
 
 ### 4.2 Cache surface
 
