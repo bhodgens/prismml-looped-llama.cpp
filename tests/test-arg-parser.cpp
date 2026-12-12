@@ -485,7 +485,9 @@ static void test(void) {
             std::vector<std::string> argv = { "binary_name", "--kvq", "-np", "4" };
             assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
             assert(p.kvq.enabled);
-            assert(p.n_parallel == 4);
+            // gh #73 resolution (CA-51 Q4): the parse-time hook now clamps too,
+            // so the value is already 1 here; the fixup stays idempotent.
+            assert(p.n_parallel == 1);
             common_params_kvq_n_parallel_fixup(p);
             assert(p.n_parallel == 1);
         }

@@ -8,6 +8,7 @@
 #include "llama-kv-cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -55,8 +56,9 @@ uint32_t looped_clamp_passes(uint32_t runtime_t, uint32_t gguf_count, bool terna
 }
 
 // rms_match: out_i = m_i * rms(ref) / rms(m), rms(v) = sqrt(sum(v^2)/n + eps).
-// eps 1e-6 is the value the graph passes to ggml_rms_norm; it floors the ratio
-// so an all-zero m stays finite.
+// eps 1e-6 floors the ratio so an all-zero m stays finite. This is the
+// rms_match ratio floor (plugin.zig:672,738; looped_qwen38.py:61) - issue #23
+// keeps it at 1e-6; only the overlay weight-norms moved to 1e-5.
 void looped_rms_match(float * out, const float * m, const float * ref, int n) {
     float ms = 0.0f;
     float rs = 0.0f;
@@ -103,6 +105,35 @@ float looped_inv_rms(const float * v, int n) {
 bool looped_ngl_short(int n_gpu_layers, uint32_t n_layer_all) {
     return n_gpu_layers > 0 && (uint32_t) n_gpu_layers < n_layer_all;
 }
+
+// issue #19: LoRALinear scale (looped_qwen38.py:362-366): eff_rank =
+// min(rank, in_dims, out_dims); alpha/rank when both live, 1.0 for a live
+// rank with alpha<=0, 0 for no rank.
+float looped_lora_scale(int rank, int d_in, int d_out, float alpha) {
+    const int eff_rank = rank > 0 ? std::min(rank, std::min(d_in, d_out)) : 0;
+    if (eff_rank <= 0) {
+        return 0.0f;
+    }
+    return alpha > 0.0f ? alpha / (float) eff_rank : 1.0f;
+}
+
+// issue #23: eps for the loop overlay weight-norms (ws norm_s, ws norm_a, core
+// mixer norm). Reference pins 1e-5 (loopedqwen plugins/looped_qwen38/plugin.zig:668-669,699);
+// the rms_match ratio floor stays 1e-6 (plugin.zig:672,738; looped_qwen38.py:61).
+// build_norm_overlay below is the only path allowed to consume this value.
+// The pin helper keeps the static_assert integral (C++17); flipping the
+// constant to anything but 1e-5 fails the build.
+constexpr float LOOPED_OVERLAY_NORM_EPS_VAL = 1e-5f;
+
+constexpr int looped_overlay_eps_pin() {
+    return LOOPED_OVERLAY_NORM_EPS_VAL == 1e-5f ? 1 : 0;
+}
+static_assert(looped_overlay_eps_pin() == 1,
+        "issue #23: overlay norm eps must stay 1e-5 (plugin.zig:668-669,699)");
+
+// header declares this extern; the definition here exports it so
+// tests/test-looped-lora.cpp can assert the value at runtime
+const float LOOPED_OVERLAY_NORM_EPS = LOOPED_OVERLAY_NORM_EPS_VAL;
 
 // ---------------------------------------------------------------------------
 // placeholder arch/tensor enum ids (orchestrator integration point)
@@ -233,7 +264,7 @@ ggml_tensor * llama_model_qwen35_looped::create_loop_tensor(llama_model_loader &
 
 void llama_model_qwen35_looped::load_proj_lora(llama_model_loader & ml, const char * prefix,
         std::unordered_map<std::string, proj_lora> & dst, int idx, bool core_lora_base,
-        const char * module_seg, bool is_recr_slot) {
+        const char * module_seg, bool is_recr_slot, int rank, float alpha, int * proj_bits, int phys) {
     // real ckpt names carry a module segment: linear_attn.* on GDN slots,
     // self_attn.* on attention slots, mlp.* on every slot
     static const char * attn_projs[] = { "q_proj", "k_proj", "v_proj", "o_proj", nullptr };
@@ -280,7 +311,50 @@ void llama_model_qwen35_looped::load_proj_lora(llama_model_loader & ml, const ch
                 l.rem_delta = create_tensor(ml, tn(t_rd, (std::string(projs[pi].mod) + "." + proj + ".rem_delta").c_str(), idx), { mr->ne[0], mr->ne[1] }, TENSOR_NOT_REQUIRED);
             }
         }
-        dst[proj] = l;
+        // issue #19: reference scale (looped_qwen38.py:362-366): eff_rank =
+        // min(rank, in_dims, out_dims) from the projection dims, not the stored rows
+        if (l.a != nullptr && l.b != nullptr) {
+            // validate against the site's base projection: a family that does
+            // not fit the site dims cannot be applied (the shapes the graph
+            // hooks see are fixed by the base weight). Skip + warn rather
+            // than load dead weights.
+            int64_t d_in = -1;
+            int64_t d_out = -1;
+            const llama_layer & L = layers[phys];
+            const int64_t ne = hparams.n_embd;
+            if (strcmp(proj, "in_proj_a") == 0 || strcmp(proj, "in_proj_b") == 0) {
+                d_in = ne; d_out = hparams.ssm_dt_rank;
+            } else if (strcmp(proj, "in_proj_qkv") == 0) {
+                d_in = ne; d_out = L.wqkv ? L.wqkv->ne[1] : -1;
+            } else if (strcmp(proj, "out_proj") == 0) {
+                d_in = L.ssm_out ? L.ssm_out->ne[0] : -1; d_out = L.ssm_out ? L.ssm_out->ne[1] : -1;
+            } else if (strcmp(proj, "q_proj") == 0) {
+                d_in = ne; d_out = L.wq ? L.wq->ne[1] : (int64_t) hparams.n_embd_head_k() * hparams.n_head(phys) * 2;
+            } else if (strcmp(proj, "k_proj") == 0) {
+                d_in = ne; d_out = L.wk ? L.wk->ne[1] : (int64_t) hparams.n_embd_k_gqa();
+            } else if (strcmp(proj, "v_proj") == 0) {
+                d_in = ne; d_out = L.wv ? L.wv->ne[1] : (int64_t) hparams.n_embd_v_gqa();
+            } else if (strcmp(proj, "o_proj") == 0) {
+                d_in = L.wo ? L.wo->ne[0] : -1; d_out = L.wo ? L.wo->ne[1] : -1;
+            } else if (strcmp(proj, "up_proj") == 0) {
+                d_in = L.ffn_up ? L.ffn_up->ne[0] : -1; d_out = L.ffn_up ? L.ffn_up->ne[1] : -1;
+            } else if (strcmp(proj, "down_proj") == 0) {
+                d_in = L.ffn_down ? L.ffn_down->ne[0] : -1; d_out = L.ffn_down ? L.ffn_down->ne[1] : -1;
+            }
+            if (d_in < 0 || l.a->ne[0] != d_in || l.b->ne[1] != d_out || l.a->ne[1] != l.b->ne[0]) {
+                LLAMA_LOG_WARN("%s: %s.%d %s.%s lora shapes [%lld,%lld]/[%lld,%lld] do not fit site dims [%lld, %lld] - skipping (not applied)\n",
+                        __func__, prefix, idx, module_seg, proj,
+                        (long long) l.a->ne[0], (long long) l.a->ne[1],
+                        (long long) (l.b ? l.b->ne[0] : -1), (long long) (l.b ? l.b->ne[1] : -1),
+                        (long long) d_in, (long long) d_out);
+                continue;
+            }
+            l.scale = looped_lora_scale(rank, (int) l.a->ne[0], (int) l.b->ne[1], alpha);
+            dst[proj] = l;
+            if (proj_bits != nullptr) {
+                *proj_bits |= loop_proj_bit_of(proj);
+            }
+        }
     }
 }
 
@@ -326,6 +400,7 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
     // per core step mixer (C2 loop_core.N.mixer.*)
     core.resize(span);
     core_lora.resize(span);
+    core_lora_projs.assign(span, 0);
     for (uint32_t i = 0; i < span; ++i) {
         auto & c = core[i];
         c.mix_a       = create_tensor(ml, tn(LLM_TENSOR_QW35_LOOP_CORE_MIXER_MIX_A, i),       { n_embd, (int64_t) cfg.mixer_rank }, 0);
@@ -342,17 +417,23 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
             const uint32_t phys = (uint32_t) cfg.start + i;
             const bool rec = phys < (uint32_t) hparams.n_layer_all && hparams.is_recr(phys);
             load_proj_lora(ml, "loop_core", core_lora[i], (int) i, true,
-                    rec ? "linear_attn" : "self_attn", rec);
+                    rec ? "linear_attn" : "self_attn", rec,
+                    (int) cfg.lora_rank, cfg.lora_alpha, &core_lora_projs[i], (int) phys);
         }
     }
 
-    // coda lora (C2 loop_coda.N.<proj>.*, NOT pass-gated)
-    coda_lora.resize(cfg.coda_lora_layers);
-    for (uint32_t j = 0; j < cfg.coda_lora_layers; ++j) {
+    // coda lora (C2 loop_coda.N.<proj>.*, NOT pass-gated). Reference clamps
+    // the count to the coda length (looped_qwen38.py:657).
+    const uint32_t n_exit = n_phys - cfg.end;
+    const uint32_t coda_layers = std::min(cfg.coda_lora_layers, n_exit);
+    coda_lora.resize(coda_layers);
+    coda_lora_projs.assign(coda_layers, 0);
+    for (uint32_t j = 0; j < coda_layers; ++j) {
         const uint32_t phys_exit = cfg.end + j;
         const bool rec_exit = phys_exit < (uint32_t) hparams.n_layer_all && hparams.is_recr(phys_exit);
         load_proj_lora(ml, "loop_coda", coda_lora[j], (int) j, false,
-                rec_exit ? "linear_attn" : "self_attn", rec_exit);
+                rec_exit ? "linear_attn" : "self_attn", rec_exit,
+                (int) cfg.coda_lora_rank, cfg.lora_alpha, &coda_lora_projs[j], (int) phys_exit);
     }
 
     // MTP/nextn block (GGUF qwen35_looped.nextn_predict_layers = 1 with sidecar):
@@ -383,6 +464,8 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
         layer.nextn.eh_proj = create_tensor(ml, tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il), { 2 * n_embd, n_embd }, 0);
         layer.nextn.enorm   = create_tensor(ml, tn(LLM_TENSOR_NEXTN_ENORM,   "weight", il), { n_embd }, 0);
         layer.nextn.hnorm   = create_tensor(ml, tn(LLM_TENSOR_NEXTN_HNORM,   "weight", il), { n_embd }, 0);
+        // vendor 15-tensor MTP head carries this; NOT_REQUIRED so 14-tensor files load
+        layer.nextn.shared_head_norm = create_tensor(ml, tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd }, TENSOR_NOT_REQUIRED);
     }
 
     // share the physical weights into every virtual cache slot (inkling2
@@ -392,6 +475,85 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
     const uint32_t n_slots_no_mtp = hparams.n_layer_all - hparams.n_layer_nextn;
     for (uint32_t il = n_phys; il < n_slots_no_mtp; ++il) {
         layers[il] = layers[looped_layer_phys(il, n_phys, cfg.start, cfg.end)];
+    }
+
+    // issue #19: activation proof log. The counters here are the loaded-family
+    // census (what the graph MUST apply); the graph increments the applied
+    // counters per build. disabled_env = kill-switch seen at load.
+    loop_lora_disabled_env = getenv("LLAMA_LOOPED_DISABLE_LORA") != nullptr;
+    int n_core_families = 0;
+    int n_coda_families = 0;
+    for (const auto & m : core_lora) {
+        n_core_families += (int) m.size();
+    }
+    for (const auto & m : coda_lora) {
+        n_coda_families += (int) m.size();
+    }
+
+    // issue #19 loaded-but-dead circuit part 2: cross-check the file census.
+    // every *.lora_a in the file must be registered by a probe family above;
+    // an unrecognised (slot, module, proj) name means no hook site covers it
+    int n_unrecognised = 0;
+    for (const auto & w : ml.weights_map) {
+        const std::string & name = w.first;
+        size_t la = name.rfind(".lora_a");
+        if (la == std::string::npos) {
+            continue;
+        }
+        int slot = -1;
+        bool is_core = name.rfind("loop_core.", 0) == 0;
+        bool is_coda = name.rfind("loop_coda.", 0) == 0;
+        if (!is_core && !is_coda) {
+            continue; // stock adapter lora - not a loop family
+        }
+        if (sscanf(name.c_str(), is_core ? "loop_core.%d." : "loop_coda.%d.", &slot) != 1
+                || slot < 0 || slot >= (int) (is_core ? core_lora.size() : coda_lora.size())) {
+            LLAMA_LOG_WARN("%s: file lora family '%s' outside the configured slots\n", __func__, name.c_str());
+            n_unrecognised++;
+            continue;
+        }
+        const std::string mid = name.substr(std::string(is_core ? "loop_core." : "loop_coda.").size());
+        size_t dot = mid.find('.');                    // end of slot digits
+        std::string rest = mid.substr(dot + 1);        // "layer.<mod>.<proj>.lora_a" or "<mod>.<proj>.lora_a"
+        if (is_core && rest.rfind("layer.", 0) == 0) {
+            rest = rest.substr(strlen("layer."));
+        }
+        rest = rest.substr(0, rest.size() - strlen(".lora_a"));
+        const char * proj = strrchr(rest.c_str(), '.');
+        proj = proj ? proj + 1 : rest.c_str();
+        const auto & map = is_core ? core_lora[slot] : coda_lora[slot];
+        if (map.find(proj) == map.end()) {
+            LLAMA_LOG_WARN("%s: file lora family '%s' not registered (unknown proj or shape-rejected)\n",
+                    __func__, name.c_str());
+            n_unrecognised++;
+        }
+    }
+    GGML_ASSERT(n_unrecognised == 0 && "loop lora coverage: file families not covered by any hook site (issue #19)");
+
+    LLAMA_LOG_INFO("loop lora: core=%d coda=%d gated=%s disabled_env=%d\n",
+            n_core_families, n_coda_families,
+            cfg.count > 1 ? "yes" : "no", (int) loop_lora_disabled_env);
+
+    static const char * bit_names[] = { "q_proj", "k_proj", "v_proj", "o_proj",
+        "in_proj_qkv", "in_proj_a", "in_proj_b", "out_proj", "up_proj", "down_proj" };
+    for (uint32_t i = 0; i < core_lora.size(); ++i) {
+        LLAMA_LOG_DEBUG("%s: core slot %u module=%s loaded projs:", __func__, i,
+                cfg.start + i < (uint32_t) hparams.n_layer_all && hparams.is_recr(cfg.start + i) ? "linear_attn" : "self_attn");
+        for (int b = 0; b < 10; ++b) {
+            if (core_lora_projs[i] & (1 << b)) {
+                LLAMA_LOG_DEBUG(" %s", bit_names[b]);
+            }
+        }
+        LLAMA_LOG_DEBUG("\n");
+    }
+    for (uint32_t j = 0; j < coda_lora.size(); ++j) {
+        LLAMA_LOG_DEBUG("%s: coda slot %u loaded projs:", __func__, j);
+        for (int b = 0; b < 10; ++b) {
+            if (coda_lora_projs[j] & (1 << b)) {
+                LLAMA_LOG_DEBUG(" %s", bit_names[b]);
+            }
+        }
+        LLAMA_LOG_DEBUG("\n");
     }
 
     LLAMA_LOG_INFO("%s: loop overlay loaded: ws %d, core %d, coda %d\n",
@@ -404,7 +566,30 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35_looped::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        // MTP on the looped graph is leaf 04; delegate to the stock builder
+        // issue #21: staged-hidden draft (head consumes the looped final hidden
+        // staged over embd_state, no nextn block re-run). ws73 measured draft
+        // acceptance collapse on the ship model (tau 2.3 -> 1.18, tg -50%):
+        // the published hidden was post output_norm, the head wants pre
+        // (issue #37, fixed: STAGED=1 now publishes the pre-norm row). Default
+        // stays legacy until the ws78 ship-model A/B clears the tau bar.
+        // issue #37 round 2 (ws78): STAGED=1 still fails the bar (tau 1.36 vs
+        // 3.19, p_pos2 0.000) - the blockless head is miscalibrated on the
+        // block-trained ship sidecar and its feedback row was off-basis.
+        // STAGED=2 keeps the trunk pre-norm publication but routes the draft
+        // through the stock block graph (legacy math, calibrated feedback).
+        // read per build, not static: the gate tests A/B both routes in-process
+        const char * se = getenv("LLAMA_MTP_STAGED");
+        const bool staged_on = se && atoi(se) == 1;
+        if (staged_on) {
+            return std::make_unique<graph_mtp>(*this, params, /*from_staged_hidden=*/ true);
+        }
+        if (se && atoi(se) == 2) {
+            static bool logged2 = false;
+            if (!logged2) {
+                logged2 = true;
+                LLAMA_LOG_INFO("%s: mtp draft: block graph on pre-norm staged hidden (issue #37 r2)\n", __func__);
+            }
+        }
         return llama_model_qwen35::build_arch_graph(params);
     }
     return std::make_unique<graph>(*this, params);
@@ -460,10 +645,71 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     passes = (int) t;
     LLAMA_LOG_INFO("%s: looped graph passes = %d\n", __func__, passes);
 
+    // kvq (CA-7 surprise 1): plumb the pass count into cparams before any
+    // attention layer builds so the eligibility predicate can refuse T>=2.
+    // mutable cparams: llm_graph_context holds a const ref to the live struct
+    const_cast<llama_cparams &>(cparams).loop_passes = passes;
+    if (cparams.kvq.enabled && passes != 1) {
+        // gh #78: log-only refusal still built packed nodes; clearing the switch
+        // here keeps every downstream kvq path inert (store, graph, per-slot)
+        const_cast<llama_cparams &>(cparams).kvq.enabled = false;
+        LLAMA_LOG_INFO("%s: kvq refused, loop passes = %d (T=1 only until leaf 05)\n",
+                __func__, passes);
+    }
+
     // per spec section 3: max_slot = T_max - 2 when configured, pass slots clamp
     const uint32_t span = m.cfg.end - m.cfg.start;
     const int max_slot = m.cfg.count >= 2 ? (int) m.cfg.count - 2 : 0;
     const int m_loop_n_phys = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
+
+    // issue #19: loop LoRA injection. Kill-switch (LLAMA_LOOPED_DISABLE_LORA,
+    // presence-checked like LLAMA_ATTN_POS_MASK_DISABLE): env set -> ctx never
+    // attached -> today's exact bits at any T. Reference activity windows
+    // (looped_qwen38.py:1220-1257): core loras run only on extra passes p >= 1,
+    // coda loras only when T > 1; pass 0 and T=1 stay lora-free, so the
+    // T=1 == stock identity holds with loras live.
+    const bool lora_disabled_env = m.loop_lora_disabled_env;
+    const bool lora_live = !lora_disabled_env && passes > 1;
+
+    // issue #2 O3: per-family LoRA gain. Read per build (LLAMA_MTP_STAGED
+    // pattern) so gate tests A/B arms in-process. Global LLAMA_LOOPED_LORA_GAIN,
+    // per-family LLAMA_LOOPED_LORA_GAIN_CORE/_CODA override it. 1.0 (unset or
+    // unparseable) keeps the graph bit-identical to pre-O3; T=1 attaches no ctx
+    // at all (lora_live requires passes > 1), so gain is T=1-invariant by
+    // construction. Negative/zero rejected (0 duplicates the kill-switch).
+    auto looped_lora_gain_env = [](const char * name) -> float {
+        const char * e = getenv(name);
+        if (e == nullptr) {
+            return -1.0f; // absent sentinel
+        }
+        char * end = nullptr;
+        const float v = strtof(e, &end);
+        if (end == e || !std::isfinite(v) || v <= 0.0f) {
+            LLAMA_LOG_WARN("%s: %s='%s' rejected, using 1.0\n", __func__, name, e);
+            return 1.0f;
+        }
+        return v;
+    };
+    const float gain_global = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN");
+    float gain_core = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CORE");
+    float gain_coda = looped_lora_gain_env("LLAMA_LOOPED_LORA_GAIN_CODA");
+    if (gain_core < 0.0f) {
+        gain_core = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+    if (gain_coda < 0.0f) {
+        gain_coda = gain_global > 0.0f ? gain_global : 1.0f;
+    }
+
+    loop_lora_ctx core_ctx;
+    loop_lora_ctx coda_ctx;
+    if (lora_live) {
+        core_ctx.max_slot = max_slot;
+        core_ctx.counter = &m.core_lora_applied;
+        core_ctx.gated_counter = &m.core_lora_deltas;
+        coda_ctx.counter = &m.coda_lora_applied;
+        core_ctx.gain = gain_core;
+        coda_ctx.gain = gain_coda;
+    }
 
     // thinking flag: off -> omega_eff 0 -> LoopCD short-circuits (spec section 4)
     bool thinking = getenv("LLAMA_LOOPED_THINKING") == nullptr ||
@@ -471,6 +717,11 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
     cb(inpL, "model.input_embed", -1);
+
+    // issue #19: snapshot proof counters to log per-build applications at -v
+    const int lora_ca0 = m.core_lora_applied;
+    const int lora_cd0 = m.core_lora_deltas;
+    const int lora_xa0 = m.coda_lora_applied;
 
     auto * inp = build_inp_mem_hybrid();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -525,10 +776,11 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     };
 
     // per-token RMS ratio helper (eps 1e-6 inside the sqrt, per loop_guards):
-    // returns x scaled to the RMS of ref
+    // returns x scaled to the RMS of ref. WS49: route via build_rms_match
+    // (sum-of-squares form). The old inv_ref = rms_norm(ref)/ref divided by
+    // each ref lane: 0/0 -> NaN on a zero lane, amplified by loop passes.
     auto rms_match = [&](ggml_tensor * x, ggml_tensor * ref) -> ggml_tensor * {
-        ggml_tensor * inv_ref = ggml_div(ctx0, ggml_rms_norm(ctx0, ref, 1e-6f), ref);
-        return ggml_div(ctx0, ggml_rms_norm(ctx0, x, 1e-6f), inv_ref);
+        return build_rms_match(x, ref);
     };
 
     // ---- prelude: layers 0..core_start-1 (physical slots) ----
@@ -557,7 +809,25 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         // mixer before every core layer, then the shared-base layer (spec section 2)
         for (uint32_t i = 0; i < span; ++i) {
             cur = build_cross_pass_mixer(cur, m_prev, i, p_idx, rem_idx);
+
+            // issue #19: core LoRA, pass-gated on this pass's (p_idx, rem_idx)
+            loop_lora_ctx * ctx = nullptr;
+            if (lora_live && !m.core_lora[i].empty()) {
+                core_ctx.by_proj    = &m.core_lora[i];
+                core_ctx.p_idx      = p_idx;
+                core_ctx.rem_idx    = rem_idx;
+                core_ctx.required_bits = m.core_lora_projs[i];
+                core_ctx.applied_bits = 0;
+                ctx = &core_ctx;
+                loop_lora = ctx;
+            }
             cur = run_layer(cur, (int) m_loop_n_phys + (p - 1) * (int) span + (int) i);
+            if (ctx != nullptr) {
+                GGML_ASSERT((ctx->applied_bits & ctx->required_bits) == ctx->required_bits
+                        && "loop lora coverage: loaded family not applied (issue #19)");
+                loop_lora = nullptr;
+                ctx->p_idx = ctx->rem_idx = -1;
+            }
         }
         m_penult = m_prev;
         m_prev = cur;
@@ -575,8 +845,28 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
 
     // ---- exit layers core_end..n_phys-1 (physical slots; virtual loop slots
     // above n_phys are pass-internal and must NOT run as exit layers) ----
-    for (int il = (int) m.cfg.end; il < (int) m_loop_n_phys; ++il) {
-        cur = run_layer(cur, il);
+    {
+        auto run_exit_layer = [&](ggml_tensor * cur, int il) -> ggml_tensor * {
+            const int slot_j = il - (int) m.cfg.end;
+            loop_lora_ctx * ctx = nullptr;
+            if (lora_live && slot_j < (int) m.coda_lora.size() && !m.coda_lora[slot_j].empty()) {
+                coda_ctx.by_proj = &m.coda_lora[slot_j];
+                coda_ctx.required_bits = m.coda_lora_projs[slot_j];
+                coda_ctx.applied_bits = 0;
+                ctx = &coda_ctx;
+                loop_lora = ctx;
+            }
+            ggml_tensor * out = run_layer(cur, il);
+            if (ctx != nullptr) {
+                GGML_ASSERT((ctx->applied_bits & ctx->required_bits) == ctx->required_bits
+                        && "loop lora coverage: loaded family not applied (issue #19)");
+                loop_lora = nullptr;
+            }
+            return out;
+        };
+        for (int il = (int) m.cfg.end; il < (int) m_loop_n_phys; ++il) {
+            cur = run_exit_layer(cur, il);
+        }
     }
 
     // capture concat (stock parity)
@@ -592,9 +882,17 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         ggml_build_forward_expand(gf, cap);
     }
 
+    // issue #37: the looped nextn head is calibrated on the pre-final-norm hidden
+    // (reference plugin.zig mtp_pre_norm=true), while the default published row
+    // stays post-norm for stock-compat consumers (upstream #24025 convention).
+    // Flip the published basis only when the staged draft route is selected (same
+    // env build_arch_graph uses), so the legacy route keeps today's bits.
+    const char * pub_env = getenv("LLAMA_MTP_STAGED");
+    const bool staged_pub = pub_env && atoi(pub_env) != 0;
+    ggml_tensor * h_pre = cur;
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
+    res->t_h_nextn = staged_pub ? h_pre : cur;
 
     // the in-loop narrow_last crop was deferred to here (loop slots must keep
     // full token width through the core). narrows on both stock paths:
@@ -621,6 +919,10 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    LLAMA_LOG_DEBUG("loop lora build: T=%d core_applied=%d core_gated=%d coda_applied=%d%s\n",
+            passes, m.core_lora_applied - lora_ca0, m.core_lora_deltas - lora_cd0,
+            m.coda_lora_applied - lora_xa0, lora_disabled_env ? " disabled_env=1" : "");
 }
 
 // f16 loop overlays met the f32 hidden stream; the mixed types abort the
@@ -628,6 +930,28 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
 // does all loop math in FP32. No-op when the overlay is already f32.
 static ggml_tensor * looped_overlay_f32(ggml_context * ctx0, ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+}
+
+// issue #23: the three overlay weight-norms (ws norm_s / norm_a, mixer norm)
+// normalize at 1e-5 like the reference (plugin.zig:668-669,699); build_norm's
+// hparams.f_norm_rms_eps (1e-6) stays reserved for stock trunk/output norms.
+// static_assert pins the value; flipping the constant breaks the build.
+ggml_tensor * llama_model_qwen35_looped::graph::build_norm_overlay(ggml_tensor * cur, ggml_tensor * mw, int site) {
+    static_assert(looped_overlay_eps_pin() == 1, "issue #23 overlay norm eps");
+    // issue #23 probe: once-per-site line, so test-looped-lora can assert all
+    // three overlay sites (0=norm_s, 1=norm_a, 2=mixer) route through the 1e-5
+    // builder. Rerouting a site back to build_norm silences its line -> fails.
+    static bool logged[3] = { false, false, false };
+    if (site >= 0 && site < 3 && !logged[site]) {
+        logged[site] = true;
+        LLAMA_LOG_INFO("loop overlay norm site=%d eps=%.7g\n", site, (double) LOOPED_OVERLAY_NORM_EPS_VAL);
+    }
+    cur = ggml_rms_norm(ctx0, cur, LOOPED_OVERLAY_NORM_EPS_VAL);
+    if (mw) {
+        cb(cur, "norm", -1);
+        cur = ggml_mul(ctx0, cur, mw);
+    }
+    return cur;
 }
 
 // per-token rms_match: out = x * rms_eps(ref) / rms_eps(x). Built from
@@ -649,8 +973,8 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_workspace_gate(
         ggml_tensor * anchor, ggml_tensor * m_prev, int p_idx, int rem_idx) {
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
 
-    ggml_tensor * ns = build_norm(m_prev, looped_overlay_f32(ctx0, m.ws_norm_s), nullptr, LLM_NORM_RMS, -1);
-    ggml_tensor * na = build_norm(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * ns = build_norm_overlay(m_prev, looped_overlay_f32(ctx0, m.ws_norm_s), 0);
+    ggml_tensor * na = build_norm_overlay(anchor, looped_overlay_f32(ctx0, m.ws_norm_a), 1);
 
     // s_hat = ns scaled to the per-token RMS of anchor (eps 1e-6)
     ggml_tensor * s_hat = build_rms_match(ns, anchor);
@@ -683,7 +1007,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_cross_pass_mixer(
     const auto & m = static_cast<const llama_model_qwen35_looped &>(model);
     const auto & c = m.core[core_i];
 
-    ggml_tensor * u = build_norm(m_prev, looped_overlay_f32(ctx0, c.mix_norm), nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * u = build_norm_overlay(m_prev, looped_overlay_f32(ctx0, c.mix_norm), 2);
     ggml_tensor * delta = ggml_mul_mat(ctx0, c.mix_a, u); // [R, N]
     delta = ggml_mul_mat(ctx0, c.mix_b, delta);           // [S, N]
 
@@ -732,6 +1056,12 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cu
     const uint32_t span = m.cfg.end - m.cfg.start;
     const int n_phys_l = hparams.n_layer() - (int) (m.cfg.count - 1) * (int) span;
     const int base = pass == 0 ? (int) m.cfg.start : n_phys_l + (pass - 1) * (int) span;
+
+    // kvq (CA-7 surprise 1): the per-slot build path refuses too, matching the
+    // main eligibility check; keep this a no-op when kvq is off.
+    if (cparams.kvq.enabled && cparams.loop_passes != 1) {
+        LLAMA_LOG_INFO("%s: kvq refused at per-slot build, pass = %d\n", __func__, pass);
+    }
 
     for (uint32_t i = 0; i < span; ++i) {
         const int il = base + (int) i;
