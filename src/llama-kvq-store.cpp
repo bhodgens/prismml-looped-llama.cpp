@@ -2023,6 +2023,13 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         const auto it_t = layer_of_il.find(il_t);
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
             layer & lt = layers[it_t->second];
+            // gh #109: an anchor emitted in an earlier graph whose callback was
+            // dropped by a graph rebuild leaves l.pending set (the join copy
+            // callback never ran). Re-emitting while pending trips the ONE
+            // in-flight assert in the KIND_PREFETCH callback, so join first.
+            if (lt.pending) {
+                wait(lt);
+            }
             layer_tensors & tt = lt.t;
             // the node is built in THIS call's ctx; the anchor gates on the local
             // handle, so a stale tt.pf_ids from a freed graph ctx is never read
