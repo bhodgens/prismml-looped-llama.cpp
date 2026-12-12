@@ -860,7 +860,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     invalid_param = true;
                     break;
                 }
-                auto p = string_split<bool>(argv[i], split_delim);
+                auto p = string_split<int>(argv[i], split_delim);
                 params.kvq.insert(params.kvq.end(), p.begin(), p.end());
             } else if (arg == "--kvq-tier") {
                 if (++i >= argc) {
