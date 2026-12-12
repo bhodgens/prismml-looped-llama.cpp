@@ -179,7 +179,7 @@ int main(void) {
         model.hparams.n_layer_all        = 1;
         model.hparams.n_embd_head_k_full = 128;
         model.hparams.is_swa_impl[0]     = 0;
-        if (!llama_graph_kvq_eligible(cp, model, pick_dev(true, false))) {
+        if (!llama_graph_kvq_eligible(cp, model.hparams, pick_dev(true, false))) {
             ++g_fail;
             printf("  FAIL: store-init phase should be eligible\n");
         } else {
