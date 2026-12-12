@@ -298,7 +298,9 @@ static void test(void) {
 
         common_params kvq_four;
         argv = {"binary_name", "--kvq", "-np", "4"};
-        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_four, LLAMA_EXAMPLE_SERVER));
+        // gh #73 resolution (CA-51 Q4: clamp+warn, not throw): -np 4 clamps to 1
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), kvq_four, LLAMA_EXAMPLE_SERVER));
+        assert(kvq_four.n_parallel == 1);
 
         // gh #71 lesson: --kvq must raise the verbosity floor so the INFO-level
         // lifecycle lines (store enable, publish, refusal) are visible

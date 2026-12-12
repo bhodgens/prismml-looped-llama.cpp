@@ -919,11 +919,23 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             common_log_set_verbosity_thold(4);
             LOG_WRN("kvq: raising log verbosity to 4 (kvq lifecycle lines are INFO-level)\n");
         }
+        // gh #73 resolution (owner CA-51 Q4: clamp+warn, not throw): explicit
+        // --kvq with -np != 1 clamps to the single-stream contract with a loud
+        // warning. LLAMA_KVQ_FORCE_NP=1 keeps N and stays dense (OQ4 refusal
+        // at llama init remains the backstop).
         if (params.n_parallel < 0) {
             params.n_parallel = 1;
             LOG_WRN("kvq: n_parallel is 1, the kvq cache is single-sequence\n");
         } else if (params.n_parallel != 1) {
-            throw std::invalid_argument("error: --kvq needs -np 1 (the kvq cache is single-sequence)\n");
+            if (std::getenv("LLAMA_KVQ_FORCE_NP") != nullptr) {
+                LOG_WRN("kvq: LLAMA_KVQ_FORCE_NP set, keeping n_parallel = %d - "
+                        "the kvq eligibility refuses multi-seq, inference stays dense\n",
+                        params.n_parallel);
+            } else {
+                LOG_WRN("kvq: forcing n_parallel = 1 (single-stream contract OQ4); "
+                        "override with LLAMA_KVQ_FORCE_NP=1 to keep N and stay dense\n");
+                params.n_parallel = 1;
+            }
         }
     }
 
