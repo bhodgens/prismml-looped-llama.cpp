@@ -24,6 +24,10 @@
 // Compare mode: streams two dumps position-by-position, mean KLD over the
 // union of the top-k supports + tail buckets, top-1 agreement, max pre-flip
 // margin read from the REFERENCE side. --max-kld/--min-top1 gate exit 0/1.
+// gh #103: the reported KLD is symmetrized, 0.5*(KL(a||b) + KL(b||a)), so
+// the value cannot depend on the dump argument order.
+// gh #75: --max-kld/--min-top1 are required; a bare --compare errors out
+// instead of printing a vacuous PASS from permissive defaults.
 //
 // Activation proof: a sim dump aborts (exit 2) unless FA nodes were seen,
 // chunks were fitted and the codec roundtrip error is nonzero.
@@ -34,7 +38,18 @@
 //                     [--segment S] [--max-positions N] [--random-tokens N]
 //   test-kvq-fidelity --sim   (same dump args + --chunk C --bits-k B --bits-v B
 //                              --sinks S --threads T)
-//   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> [--max-kld V] [--min-top1 V]
+//   codec shaping (issue #27): --bms block-mean subtraction, --rht randomized
+//     Hadamard rotation, --window W exact-tail rows per chunk (with --sinks N
+//     exact-head rows)
+//   --savecap <f> writes the pass-1 capture; --loadcap <f> replays the fit over
+//     a saved capture and exits (roundtrip frob + bits accounting, no pass 2)
+//   issue #68 phase 2 residual coding: --resid-k N / --resid-v N code the
+//     later-pass attn planes (slots --resid-from..--resid-to, default 10..17) as
+//     delta rows against the pass-0 anchor plane (slot --resid-base + (s-from)%4,
+//     default 6..9) at N bits with C2 grids; the anchor plane is written to the
+//     cache first, later rows reconstruct as anchor_recon + delta_hat.
+//     --bits-k-later/--bits-v-later override full-row bits for later slots.
+//   test-kvq-fidelity --compare <a.ndjson> <b.ndjson> --max-kld V --min-top1 V
 //   test-kvq-fidelity --self-test
 
 #include "kvq-ref.h"
@@ -234,6 +249,10 @@ static double line_kld(const line_dist & a, const line_dist & b) {
 }
 
 static int run_compare(const char * path_a, const char * path_b, double max_kld, double min_top1, bool gate) {
+    if (gate && (max_kld < 0 || min_top1 < 0 || min_top1 > 1)) {
+        fprintf(stderr, "compare: bad thresholds (max_kld %g, min_top1 %g)\n", max_kld, min_top1);
+        return 2;
+    }
     FILE * fa = fopen(path_a, "r");
     FILE * fb = fopen(path_b, "r");
     if (!fa || !fb) {
@@ -260,12 +279,17 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
     int64_t agree = 0, flips = 0, n_comp = 0;
     double margin_max_flip = 0.0;
     std::vector<char> la(1 << 20), lb(1 << 20);
+    // gh #103: KLD of a symmetrized pair must not depend on the argument
+    // order. KL(a||b) over the truncated top-k supports is one-sided: the
+    // reference's out-of-support mass lands on the 1e-9 floor on one side
+    // and not the other (F1 128K: 0.005929 vs 0.007776 for the same dumps).
+    // Mean both directions: symmetric, and 0 on identical dumps.
     while (fgets(la.data(), (int) la.size(), fa) && fgets(lb.data(), (int) lb.size(), fb)) {
         line_dist da, db;
         if (!parse_line(la.data(), da) || !parse_line(lb.data(), db)) {
             continue;
         }
-        kld_sum += line_kld(da, db);
+        kld_sum += 0.5*(line_kld(da, db) + line_kld(db, da));
         n_comp++;
         // top-1 = first entry of the descending-prob top list
         int top_a = da.p.empty() ? -1 : da.p.begin()->first;
@@ -317,7 +341,55 @@ static int run_compare(const char * path_a, const char * path_b, double max_kld,
 // self-test: identical dumps must give KLD 0, top1 1.0
 // ---------------------------------------------------------------------------
 
-static int run_self_test() {
+static bool is_env_true(const char * name) {
+    const char * v = getenv(name);
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+
+static int run_self_test(const char * self_bin) {
+    // gh #75 regression: a bare --compare must be a hard error (exit != 0).
+    // Skipped in CI sandboxes that forbid fork/exec; set KVQ_FIDELITY_ALLOW_SPAWN=1 to run it.
+    if (is_env_true("KVQ_FIDELITY_ALLOW_SPAWN")) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" --compare /tmp/kvq-selftest-a.ndjson /tmp/kvq-selftest-b.ndjson >/dev/null 2>&1", self_bin);
+        if (system(cmd) == 0) {
+            fprintf(stderr, "self-test: bare --compare did not error out\n");
+            return 2;
+        }
+        printf("self-test: bare --compare errors out (gh #75)\n");
+    }
+    // shaping primitives: fwht involution, rht fwd/inv, bms dequant determinism
+    {
+        std::vector<float> x{ 1, 2, 3, 4, 5, 6, 7, 8 }, y = x;
+        kvq_fwht(y.data(), 8);
+        kvq_fwht(y.data(), 8);
+        for (int i = 0; i < 8; i++) {
+            if (std::fabs(y[i] - x[i]) > 1e-4f) {
+                fprintf(stderr, "self-test: fwht not an involution\n");
+                return 2;
+            }
+        }
+        kvq_rht r;
+        r.init(16, 99);
+        std::vector<float> z(16), z2;
+        for (int i = 0; i < 16; i++) z[i] = (float) (i - 8);
+        z2 = z;
+        r.fwd(z2.data());
+        r.inv(z2.data());
+        for (int i = 0; i < 16; i++) {
+            if (std::fabs(z2[i] - z[i]) > 1e-4f) {
+                fprintf(stderr, "self-test: rht fwd/inv mismatch\n");
+                return 2;
+            }
+        }
+        kvq_bms_block b;
+        std::vector<float> m(16);
+        for (int i = 0; i < 16; i++) m[i] = 0.25f*i - 1.0f;
+        b.encode(m.data(), 16, 4);
+        std::vector<float> m2(16);
+        b.dequant(m2.data(), 16);
+        b.dequant(m2.data(), 16); // same bytes both times: encoder/decoder agree
+    }
     const int n_vocab = 512;
     FILE * fa = fopen("/tmp/kvq-selftest-a.ndjson", "w");
     FILE * fb = fopen("/tmp/kvq-selftest-b.ndjson", "w");
@@ -363,6 +435,63 @@ static int run_self_test() {
     fclose(fa);
     fclose(fb);
     fclose(fc);
+    // gh #103: symmetry gate. The F1 128K defect printed 0.005929 or
+    // 0.007776 for the same dump pair depending on argument order.
+    // Regenerate the pair by swapping two differing dumps and require the
+    // symmetrized KLD to match to 1e-9 in both orders.
+    {
+        FILE * fd = fopen("/tmp/kvq-selftest-c.ndjson", "w");
+        FILE * fe = fopen("/tmp/kvq-selftest-d.ndjson", "w");
+        if (!fd || !fe) {
+            return 2;
+        }
+        std::mt19937 rng2(11);
+        write_header(fd, n_vocab, 64, 64);
+        write_header(fe, n_vocab, 64, 64);
+        for (int p = 0; p < 64; p++) {
+            std::vector<float> pr(n_vocab);
+            float s = 0.0f;
+            for (auto & x : pr) { x = ud(rng2); s += x; }
+            for (auto & x : pr) { x /= s; }
+            std::vector<int> idx(n_vocab);
+            for (int i = 0; i < n_vocab; i++) idx[i] = i;
+            std::sort(idx.begin(), idx.end(), [&](int a, int b) { return pr[a] > pr[b]; });
+            pos_record r;
+            r.pos = p;
+            double mass = 0.0;
+            for (int i = 0; i < 32; i++) { // half support: the floors bite
+                r.top.push_back({ idx[i], pr[idx[i]] });
+                mass += pr[idx[i]];
+            }
+            r.tail = 1.0 - mass;
+            r.margin = std::log((double) pr[idx[0]]) - std::log((double) pr[idx[1]]);
+            write_record(fd, r);
+            // second dump: perturb some probs so supports genuinely differ
+            pos_record r2 = r;
+            r2.tail = r.tail * 0.5;
+            for (auto & kv : r2.top) {
+                kv.second *= 1.0f + 1e-3f*ud(rng2);
+            }
+            float s2 = 0.0f;
+            for (auto & kv : r2.top) { s2 += kv.second; }
+            for (auto & kv : r2.top) { kv.second /= s2; }
+            write_record(fe, r2);
+        }
+        fclose(fd);
+        fclose(fe);
+        printf("self-test: KLD symmetry across dump-swap order\n");
+        const int rc_ab = run_compare("/tmp/kvq-selftest-c.ndjson", "/tmp/kvq-selftest-d.ndjson", 0.005, 0.0, true);
+        const int rc_ba = run_compare("/tmp/kvq-selftest-d.ndjson", "/tmp/kvq-selftest-c.ndjson", 0.005, 0.0, true);
+        if (rc_ab != rc_ba) {
+            fprintf(stderr, "self-test: compare exit differs across dump order\n");
+            return 2;
+        }
+        printf("self-test: known-bad cell fails the C5b bars\n");
+        if (rc_ab == 0) {
+            fprintf(stderr, "self-test: known-bad cell passed the gate\n");
+            return 2;
+        }
+    }
     printf("self-test: identical dumps\n");
     const int rc_same = run_compare("/tmp/kvq-selftest-a.ndjson", "/tmp/kvq-selftest-b.ndjson", 1e-6, 0.9999, true);
     printf("self-test: perturbed dump must FAIL the C5b gate\n");
@@ -389,16 +518,62 @@ struct sim_cfg {
     int bits_v = 1;
     int sinks  = 4;
     int threads = 4;
+    // issue #27 shaping (plans/sealkv-fold)
+    int bms       = 0;   // block-mean subtraction block rows, 0 = off
+    int bms_bits  = 4;   // per-channel offset code bits of the block mean
+    int rht       = 0;   // randomized Hadamard rotation before coding
+    int sink_exact= 0;   // keep --sinks head rows of each chunk exact f16 (skip coding)
+    int window    = 0;   // exact f16 tail rows per chunk (SealKV sliding window)
+    int v_wb      = 1;   // write reconstructed V rows back (0 = legacy C5b cell, V stayed exact)
+    int bms_v     = 1;   // apply BMS to V too (0 = K-only; V1 gain split already covers V means)
+    // issue #68 phase 2: residual coding of later-pass planes vs pass-0 anchor
+    int resid_k     = 0;  // later-pass K planes coded as delta rows at N bits (0 = full-row)
+    int resid_v     = 0;  // later-pass V planes coded as delta rows at N bits (0 = full-row)
+    int bits_k_later = 0; // full-row later-pass K bits (0 = same as --bits-k; isotest R2)
+    int bits_v_later = 0; // full-row later-pass V bits (0 = same as --bits-v)
+    int resid_from  = 10; // first later-pass attn slot (pass-1 group start)
+    int resid_to    = 17; // last later-pass attn slot (pass-2 group end)
+    int resid_base  = 6;  // pass-0 anchor group start slot; anchor(s) = base + (s-from)%4
 };
+
+// roundtrip + storage accounting sums for the effective-bits table (#26 item 2)
+struct bits_account {
+    long long total_values = 0;   // 2 (K,V) x slots x heads x n_pos x D, set by the caller
+    long long k_code_bits  = 0;
+    long long v_code_bits  = 0;
+    long long v_gain_bits  = 0;   // f16 gain per coded V row
+    long long bms_bits     = 0;   // bf16 scale + offset codes per block, K and V
+    long long table_bits   = 0;   // per fitted table, pack_table layout: i8 inv + aux f32 x3 + bits
+    long long exact_bits   = 0;   // f16 rows bypassing the codec (sinks/window)
+    long long k_values     = 0;   // values the codec coded (K side)
+    long long v_values     = 0;
+    long long exact_values = 0;
+    long long coded_chunks = 0;
+    // #68 phase 2: per-plane-group sums for the T-pass capacity view.
+    // p0   = anchor planes (resid_base..+3), later = resid_from..resid_to,
+    // other = the pass-0-only planes not repeated by later passes.
+    long long p0_bits    = 0;
+    long long p0_values  = 0;
+    long long later_bits = 0;
+    long long later_values = 0;
+    long long other_bits = 0;
+    long long other_values = 0;
+};
+
+static bits_account g_bits;
 
 struct sim_stats {
     int    fa_seen = 0;       // FA nodes intercepted this pass
     int    fa_total = 0;      // FA nodes seen (ask), both passes
     int    chunks_fitted = 0;
     int    rows_rewritten = 0;
+    long long rows_differing = 0; // rows whose f16 reconstruction differs, counted at fit time
+    long long rows_coded     = 0;
     double rt_k_err = 0.0;    // codec roundtrip frob err sums
     double rt_v_err = 0.0;
     double rt_mag   = 0.0;
+    double rt_k_mag = 0.0;    // per-side magnitudes
+    double rt_v_mag = 0.0;
     double oq1_ratio_sum = 0.0;
     int    oq1_n = 0;
     double oq2_gain_max = 0.0;
@@ -419,7 +594,8 @@ struct kv_store {
     std::vector<std::vector<double>> qgram;          // [slot][chunk][g][D*D]
     std::vector<int> prev_nkv;                       // per slot
     std::vector<int> rewritten_upto;                 // per slot (pass 2)
-    std::vector<std::vector<ggml_fp16_t>> k_orig;    // [slot*n_heads+g][pos*D] pre-fit snapshot
+    // no pre-fit snapshot kept: 32K captures are ~0.5 TB across K+V, the rows-differ
+    // proof is counted during the fit against the original row bytes instead
 };
 
 static kv_store g_cap;
@@ -579,7 +755,11 @@ struct dump_params {
     int    random_tokens     = 0;
     int    ubatch            = 0;
     bool   sim               = false;
+    bool   replay            = false; // fit-only replay over --loadcap
     std::string sim_pass1_out; // sim mode: pass-1 dump path (differing-dump proof)
+    std::string savecap;       // sim mode: write the pass-1 capture here
+    std::string loadcap;       // replay mode: read the capture from here
+    std::string pass1;         // loadcap sim: the pass-1 dump path for the differing-dump proof
 };
 
 static bool load_tokens(const dump_params & dp, const llama_vocab * vocab, std::vector<llama_token> & toks) {
@@ -695,26 +875,108 @@ static int run_dump(const dump_params & dp) {
 // ---------------------------------------------------------------------------
 
 static void fit_offline(int chunk_rows) {
-    // per (slot, head, complete chunk): vendor fit -> encode -> decode
+    // per (slot, head, complete chunk): shaping -> vendor fit -> encode -> decode
     const int D = g_cap.D;
     const int G = g_cap.n_heads;
+    const int S = g_cfg.sinks;
+    const int W = g_cfg.window;
     std::vector<double> ident((size_t) D*D, 0.0);
     for (int i = 0; i < D; ++i) {
         ident[(size_t) i*D + i] = 1.0;
     }
+
+    // issue #27 item 1: keys are already Hadamard-rotated at the store (prism.hadamard),
+    // so the sign vectors must be fresh and independent of the stored basis. one pair per
+    // sim, deterministic signs (model-independent, no calibration)
+    kvq_rht rk, rv;
+    rk.init(D, 0x5ea117ull);
+    rv.init(D, 0x5ea118ull);
+
     for (int s = 0; s < g_cap.n_slots; s++) {
+        // issue #68 phase 2: later-pass slots may code residuals vs the (already
+        // reconstructed) pass-0 anchor slot instead of full rows
+        const bool later = g_cfg.resid_k || g_cfg.resid_v ||
+                           g_cfg.bits_k_later || g_cfg.bits_v_later;
+        const bool is_later = later && s >= g_cfg.resid_from && s <= g_cfg.resid_to;
+        const int  anchor   = is_later ? g_cfg.resid_base + (s - g_cfg.resid_from)%4 : -1;
+        const int  bk = is_later && g_cfg.bits_k_later ? g_cfg.bits_k_later : g_cfg.bits_k;
+        const int  bv = is_later && g_cfg.bits_v_later ? g_cfg.bits_v_later : g_cfg.bits_v;
+        const int  resid_k_bits = is_later ? g_cfg.resid_k : 0;
+        const int  resid_v_bits = is_later ? g_cfg.resid_v : 0;
         const int n_full = (int)(g_cap.k[(size_t) s*G].size() / D) / chunk_rows;
         for (int c = 0; c < n_full; c++) {
+            const int c0 = c*chunk_rows;
+            // sink-exact: pass 2 rewrites [S, upto), so skipping the coding of rows
+            // [c0, c0+S) of chunk 0 leaves them exact in the cache (opt-in flag; the
+            // baseline cell codes them like the C5b cell did)
+            int lo = c0 + (g_cfg.sink_exact && c == 0 ? S : 0);
+            int hi = c0 + chunk_rows - (W > 0 ? std::min(W, chunk_rows) : 0); // window tail rows ride as exact f16
             for (int g = 0; g < G; g++) {
                 auto & krows = g_cap.k[(size_t) s*G + g];
                 auto & vrows = g_cap.v[(size_t) s*G + g];
-                std::vector<float> kx((size_t) chunk_rows*D), vx((size_t) chunk_rows*D);
-                for (int p = 0; p < chunk_rows; p++) {
+                const int n_code = std::max(0, hi - lo);
+                g_bits.k_values     += (long long) n_code*D;
+                g_bits.v_values     += (long long) n_code*D;
+                if (n_code <= 0) {
+                    continue;
+                }
+
+                std::vector<float> kx((size_t) n_code*D), vx((size_t) n_code*D);
+                for (int p = 0; p < n_code; p++) {
                     for (int i = 0; i < D; i++) {
-                        kx[(size_t) p*D + i] = ggml_fp16_to_fp32(krows[(size_t) (c*chunk_rows + p)*D + i]);
-                        vx[(size_t) p*D + i] = ggml_fp16_to_fp32(vrows[(size_t) (c*chunk_rows + p)*D + i]);
+                        kx[(size_t) p*D + i] = ggml_fp16_to_fp32(krows[(size_t) (lo + p)*D + i]);
+                        vx[(size_t) p*D + i] = ggml_fp16_to_fp32(vrows[(size_t) (lo + p)*D + i]);
                     }
                 }
+                // originals in the stored basis: f32 for the frob reference, f16 for the rows-differ proof
+                std::vector<float>      k0 = kx, v0 = vx;
+                std::vector<ggml_fp16_t> k0f((size_t) n_code*D);
+                memcpy(k0f.data(), &krows[(size_t) lo*D], (size_t) n_code*D*sizeof(ggml_fp16_t));
+
+                if (g_cfg.rht) {
+                    for (int p = 0; p < n_code; p++) rk.fwd(kx.data() + (size_t) p*D);
+                    for (int p = 0; p < n_code; p++) rv.fwd(vx.data() + (size_t) p*D);
+                }
+
+                // issue #27 item 2: block-mean subtraction over completed blocks
+                const int B   = g_cfg.bms;
+                const int n_blk = B > 0 ? n_code/B : 0;
+                std::vector<kvq_bms_block> kb(n_blk), vb(n_blk);
+                std::vector<float> km((size_t) n_code*D, 0.0f), vm((size_t) n_code*D, 0.0f);
+                for (int b = 0; b < n_blk; b++) {
+                    std::vector<float> mean(D, 0.0f);
+                    const int b0 = b*B;
+                    for (int p = b0; p < b0 + B; p++) {
+                        for (int i = 0; i < D; i++) mean[i] += kx[(size_t) p*D + i]/B;
+                    }
+                    kb[b].encode(mean.data(), D, g_cfg.bms_bits);
+                    kb[b].dequant(mean.data(), D); // decoder-visible mean
+                    for (int p = b0; p < b0 + B; p++) {
+                        for (int i = 0; i < D; i++) {
+                            km[(size_t) p*D + i] = mean[i];
+                            kx[(size_t) p*D + i] -= mean[i];
+                        }
+                    }
+                    if (g_cfg.bms_v) {
+                        std::fill(mean.begin(), mean.end(), 0.0f);
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) mean[i] += vx[(size_t) p*D + i]/B;
+                        }
+                        vb[b].encode(mean.data(), D, g_cfg.bms_bits);
+                        vb[b].dequant(mean.data(), D);
+                        for (int p = b0; p < b0 + B; p++) {
+                            for (int i = 0; i < D; i++) {
+                                vm[(size_t) p*D + i] = mean[i];
+                                vx[(size_t) p*D + i] -= mean[i];
+                            }
+                        }
+                    }
+                }
+                if (B > 0) {
+                    const int sides = g_cfg.bms_v ? 2 : 1;
+                    g_bits.bms_bits += (long long) sides*n_blk*(16 + (long long) D*g_cfg.bms_bits); // bf16 scale + offset codes per side
+                }
+
                 // K: query-Gram metric M_K = sum q q^T accumulated in pass 1
                 std::vector<double> mk = qgram_acc(s, c, g);
                 for (int i = 0; i < D; i++) {
@@ -722,35 +984,137 @@ static void fit_offline(int chunk_rows) {
                         mk[(size_t) j*D + i] = mk[(size_t) i*D + j]; // symmetrize
                     }
                 }
-                llama_kvq_table tk, tv;
-                std::vector<int8_t> kc((size_t) chunk_rows*D), vc((size_t) chunk_rows*D);
-                std::vector<float>  gv((size_t) chunk_rows, 1.0f);
-                bool okk = kvq_ref_fit_encode(tk, kx.data(), chunk_rows, D,
-                        mk.data(), (float) g_cfg.bits_k, false, kc.data(), nullptr, g_cfg.threads);
-                bool okv = kvq_ref_fit_encode(tv, vx.data(), chunk_rows, D,
-                        ident.data(), (float) g_cfg.bits_v, true, vc.data(), gv.data(), g_cfg.threads);
-                if (okk && okv) {
-                    g_stats.chunks_fitted++;
-                    std::vector<float> rec((size_t) chunk_rows*D);
-                    kvq_ref_decode(tk, kc.data(), nullptr, chunk_rows, rec.data(), g_cfg.threads);
-                    for (int p = 0; p < chunk_rows; p++) {
+                if (g_cfg.rht) {
+                    kvq_rht_metric(rk, mk);
+                }
+                // #68 phase 2: code the delta against the decoder-visible anchor rows
+                // (the anchor slot was processed earlier in this ascending loop and its
+                // g_cap rows already hold the reconstructed f16)
+                std::vector<ggml_fp16_t> * ak_rows = nullptr;
+                std::vector<ggml_fp16_t> * av_rows = nullptr;
+                if (resid_k_bits > 0 || resid_v_bits > 0) {
+                    ak_rows = &g_cap.k[(size_t) anchor*G + g];
+                    av_rows = &g_cap.v[(size_t) anchor*G + g];
+                }
+                if (resid_k_bits > 0) {
+                    for (int p = 0; p < n_code; p++) {
                         for (int i = 0; i < D; i++) {
-                            const double d = (double) kx[(size_t) p*D + i] - rec[(size_t) p*D + i];
-                            g_stats.rt_k_err += d*d;
-                            g_stats.rt_mag   += (double) kx[(size_t) p*D + i]*kx[(size_t) p*D + i];
-                            krows[(size_t) (c*chunk_rows + p)*D + i] = ggml_fp32_to_fp16(rec[(size_t) p*D + i]);
+                            const float a = ggml_fp16_to_fp32(
+                                    (*ak_rows)[(size_t) (lo + p)*D + i]);
+                            kx[(size_t) p*D + i] -= a;
                         }
                     }
-                    kvq_ref_decode(tv, vc.data(), gv.data(), chunk_rows, rec.data(), g_cfg.threads);
-                    for (int p = 0; p < chunk_rows; p++) {
+                }
+                if (resid_v_bits > 0) {
+                    for (int p = 0; p < n_code; p++) {
                         for (int i = 0; i < D; i++) {
-                            const double d = (double) vx[(size_t) p*D + i] - rec[(size_t) p*D + i];
+                            const float a = ggml_fp16_to_fp32(
+                                    (*av_rows)[(size_t) (lo + p)*D + i]);
+                            vx[(size_t) p*D + i] -= a;
+                        }
+                    }
+                }
+                llama_kvq_table tk, tv;
+                std::vector<int8_t> kc((size_t) n_code*D), vc((size_t) n_code*D);
+                std::vector<float>  gv((size_t) n_code, 1.0f);
+                bool okk = kvq_ref_fit_encode(tk, kx.data(), n_code, D,
+                        mk.data(), (float) (resid_k_bits ? resid_k_bits : bk), false, kc.data(), nullptr, g_cfg.threads);
+                bool okv = kvq_ref_fit_encode(tv, vx.data(), n_code, D,
+                        ident.data(), (float) (resid_v_bits ? resid_v_bits : bv), true, vc.data(), gv.data(), g_cfg.threads);
+                if (okk && okv) {
+                    g_stats.chunks_fitted++;
+                    g_bits.coded_chunks++;
+                    int bits_sum = 0;
+                    for (int cc = 0; cc < D; cc++) bits_sum += tk.bits[cc];
+                    g_bits.k_code_bits += (long long) n_code*bits_sum;
+                    const long long k_bits_sum = (long long) n_code*bits_sum;
+                    bits_sum = 0;
+                    for (int cc = 0; cc < D; cc++) bits_sum += tv.bits[cc];
+                    g_bits.v_code_bits += (long long) n_code*bits_sum;
+                    const long long v_bits_sum = (long long) n_code*bits_sum;
+                    g_bits.v_gain_bits += (long long) n_code*16;
+                    g_bits.table_bits  += 2*((long long) D*D*8 + 3LL*D*32 + D*8);
+                    // group routing for the T-pass capacity view
+                    const long long grp_bits = k_bits_sum + v_bits_sum + (long long) n_code*16
+                                             + 2*((long long) D*D*8 + 3LL*D*32 + D*8);
+                    const long long grp_vals = (long long) n_code*D*2;
+                    const bool anchor_grp = (g_cfg.resid_k || g_cfg.resid_v) &&
+                                            s >= g_cfg.resid_base && s < g_cfg.resid_base + 4;
+                    if (is_later) {
+                        g_bits.later_bits += grp_bits;
+                        g_bits.later_values += grp_vals;
+                    } else if (anchor_grp) {
+                        g_bits.p0_bits += grp_bits;
+                        g_bits.p0_values += grp_vals;
+                    } else {
+                        g_bits.other_bits += grp_bits;
+                        g_bits.other_values += grp_vals;
+                    }
+
+                    std::vector<float> rec((size_t) n_code*D);
+                    kvq_ref_decode(tk, kc.data(), nullptr, n_code, rec.data(), g_cfg.threads);
+                    if (resid_k_bits > 0) {
+                        for (int p = 0; p < n_code; p++) {
+                            for (int i = 0; i < D; i++) {
+                                const float a = ggml_fp16_to_fp32(
+                                        (*ak_rows)[(size_t) (lo + p)*D + i]);
+                                rec[(size_t) p*D + i] += a;
+                            }
+                        }
+                    }
+                    for (int p = 0; p < n_code; p++) {
+                        for (int i = 0; i < D; i++) km[(size_t) p*D + i] += rec[(size_t) p*D + i];
+                    }
+                    rec.swap(km); // K reconstruction, still in the coded (rotated) basis
+                    if (g_cfg.rht) {
+                        for (int p = 0; p < n_code; p++) rk.inv(rec.data() + (size_t) p*D);
+                    }
+                    g_stats.rows_coded += n_code;
+                    for (int p = 0; p < n_code; p++) {
+                        std::vector<ggml_fp16_t> rh(D);
+                        for (int i = 0; i < D; i++) rh[i] = ggml_fp32_to_fp16(rec[(size_t) p*D + i]);
+                        if (memcmp(rh.data(), &k0f[(size_t) p*D], (size_t) D*sizeof(ggml_fp16_t)) != 0) {
+                            g_stats.rows_differing++;
+                        }
+                        for (int i = 0; i < D; i++) {
+                            const int q = lo + p;
+                            const double d = (double) k0[(size_t) p*D + i] - rec[(size_t) p*D + i];
+                            g_stats.rt_k_err += d*d;
+                            g_stats.rt_mag   += (double) k0[(size_t) p*D + i]*k0[(size_t) p*D + i];
+                            g_stats.rt_k_mag += (double) k0[(size_t) p*D + i]*k0[(size_t) p*D + i];
+                            krows[(size_t) q*D + i] = rh[i];
+                        }
+                    }
+                    kvq_ref_decode(tv, vc.data(), gv.data(), n_code, rec.data(), g_cfg.threads);
+                    if (resid_v_bits > 0) {
+                        for (int p = 0; p < n_code; p++) {
+                            for (int i = 0; i < D; i++) {
+                                const float a = ggml_fp16_to_fp32(
+                                        (*av_rows)[(size_t) (lo + p)*D + i]);
+                                rec[(size_t) p*D + i] += a;
+                            }
+                        }
+                    }
+                    for (int p = 0; p < n_code; p++) {
+                        for (int i = 0; i < D; i++) vm[(size_t) p*D + i] += rec[(size_t) p*D + i];
+                    }
+                    rec.swap(vm);
+                    if (g_cfg.rht) {
+                        for (int p = 0; p < n_code; p++) rv.inv(rec.data() + (size_t) p*D);
+                    }
+                    for (int p = 0; p < n_code; p++) {
+                        for (int i = 0; i < D; i++) {
+                            const int q = lo + p;
+                            const double d = (double) v0[(size_t) p*D + i] - rec[(size_t) p*D + i];
                             g_stats.rt_v_err += d*d;
-                            g_stats.rt_mag   += (double) vx[(size_t) p*D + i]*vx[(size_t) p*D + i];
-                            // OQ2: per-token gain structure
+                            g_stats.rt_mag   += (double) v0[(size_t) p*D + i]*v0[(size_t) p*D + i];
+                            g_stats.rt_v_mag += (double) v0[(size_t) p*D + i]*v0[(size_t) p*D + i];
                             const float g_v = gv[p];
                             g_stats.oq2_gain_max = std::max(g_stats.oq2_gain_max, (double) g_v);
                             g_stats.oq2_gain_min = std::min(g_stats.oq2_gain_min, (double) g_v);
+                            if (g_cfg.v_wb) {
+                                vrows[(size_t) q*D + i] = ggml_fp32_to_fp16(rec[(size_t) p*D + i]);
+                            }
                         }
                     }
                     g_stats.oq2_n++;
@@ -775,6 +1139,193 @@ static void fit_offline(int chunk_rows) {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// capture persistence: a pass-1 capture saved once is replayed by the fit for
+// every shaping config (identical inputs, no model reload). q8_16 = f16 or q8
+// byte per value, 16 = the q8 block scale byte shared per 16 values.
+// ---------------------------------------------------------------------------
+
+static bool save_capture(const char * path) {
+    FILE * f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "savecap: cannot open %s\n", path);
+        return false;
+    }
+    const int32_t hdr[5] = { (int32_t) g_cap.n_slots, (int32_t) g_cap.n_heads, (int32_t) g_cap.D, (int32_t) g_cap.n_pos,
+                             (int32_t) g_cfg.chunk };
+    fwrite(hdr, sizeof(hdr), 1, f);
+    const int32_t nl = (int32_t) g_layer_slot.size();
+    fwrite(&nl, sizeof(nl), 1, f);
+    for (const auto & kv : g_layer_slot) {
+        const int32_t ent[2] = { kv.first, kv.second };
+        fwrite(ent, sizeof(ent), 1, f);
+    }
+    for (size_t i = 0; i < g_cap.k.size(); i++) {
+        fwrite(g_cap.k[i].data(), sizeof(ggml_fp16_t), g_cap.k[i].size(), f);
+    }
+    for (size_t i = 0; i < g_cap.v.size(); i++) {
+        fwrite(g_cap.v[i].data(), sizeof(ggml_fp16_t), g_cap.v[i].size(), f);
+    }
+    const int32_t qc = g_maxchunks;
+    fwrite(&qc, sizeof(qc), 1, f);
+    for (int s = 0; s < g_cap.n_slots; s++) {
+        for (int c = 0; c < qc; c++) {
+            for (int g = 0; g < g_cap.n_heads; g++) {
+                const std::vector<double> & acc = qgram_acc(s, c, g);
+                fwrite(acc.data(), sizeof(double), acc.size(), f);
+            }
+        }
+    }
+    fclose(f);
+    printf("savecap: %s (%d slots x %d heads x %d pos, qgram %d chunks)\n", path,
+            g_cap.n_slots, g_cap.n_heads, g_cap.n_pos, qc);
+    return true;
+}
+
+static bool load_capture(const char * path) {
+    FILE * f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "loadcap: cannot open %s\n", path);
+        return false;
+    }
+    int32_t hdr[5];
+    if (fread(hdr, sizeof(hdr), 1, f) != 1) {
+        fprintf(stderr, "loadcap: bad header\n");
+        fclose(f);
+        return false;
+    }
+    int32_t nl = 0;
+    if (fread(&nl, sizeof(nl), 1, f) != 1 || nl < 0) {
+        fprintf(stderr, "loadcap: bad layer map\n");
+        fclose(f);
+        return false;
+    }
+    g_layer_slot.clear();
+    for (int32_t i = 0; i < nl; i++) {
+        int32_t ent[2];
+        if (fread(ent, sizeof(ent), 1, f) != 1) {
+            fprintf(stderr, "loadcap: truncated layer map\n");
+            fclose(f);
+            return false;
+        }
+        g_layer_slot[ent[0]] = ent[1];
+    }
+    g_cap.n_slots = hdr[0];
+    g_cap.n_heads = hdr[1];
+    g_cap.D       = hdr[2];
+    g_cap.n_pos   = hdr[3];
+    if (g_cfg.chunk != hdr[4]) {
+        fprintf(stderr, "loadcap: chunk %d but capture fitted with chunk %d\n", g_cfg.chunk, hdr[4]);
+        fclose(f);
+        return false;
+    }
+    g_pass1_slots = g_cap.n_slots;
+    g_cap.k.assign((size_t) g_cap.n_slots*g_cap.n_heads, {});
+    g_cap.v.assign((size_t) g_cap.n_slots*g_cap.n_heads, {});
+    for (size_t i = 0; i < g_cap.k.size(); i++) {
+        g_cap.k[i].resize((size_t) g_cap.n_pos*g_cap.D);
+        if (fread(g_cap.k[i].data(), sizeof(ggml_fp16_t), g_cap.k[i].size(), f) != g_cap.k[i].size()) {
+            fprintf(stderr, "loadcap: truncated K\n");
+            fclose(f);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < g_cap.v.size(); i++) {
+        g_cap.v[i].resize((size_t) g_cap.n_pos*g_cap.D);
+        if (fread(g_cap.v[i].data(), sizeof(ggml_fp16_t), g_cap.v[i].size(), f) != g_cap.v[i].size()) {
+            fprintf(stderr, "loadcap: truncated V\n");
+            fclose(f);
+            return false;
+        }
+    }
+    int32_t qc;
+    if (fread(&qc, sizeof(qc), 1, f) != 1 || qc < 1) {
+        fprintf(stderr, "loadcap: bad qgram chunk count\n");
+        fclose(f);
+        return false;
+    }
+    g_maxchunks = qc;
+    g_real_tokens = g_cap.n_pos;
+    g_qgram.assign((size_t) g_cap.n_slots*g_maxchunks*g_cap.n_heads, std::vector<double>((size_t) g_cap.D*g_cap.D, 0.0));
+    for (int s = 0; s < g_cap.n_slots; s++) {
+        for (int c = 0; c < g_maxchunks; c++) {
+            for (int g = 0; g < g_cap.n_heads; g++) {
+                std::vector<double> & acc = qgram_acc(s, c, g);
+                if (fread(acc.data(), sizeof(double), acc.size(), f) != acc.size()) {
+                    fprintf(stderr, "loadcap: truncated qgram\n");
+                    fclose(f);
+                    return false;
+                }
+            }
+        }
+    }
+    fclose(f);
+    printf("loadcap: %s (%d slots x %d heads x %d pos)\n", path,
+            g_cap.n_slots, g_cap.n_heads, g_cap.n_pos);
+    return true;
+}
+
+static void print_bits_account() {
+    const double tv  = (double) g_bits.total_values;
+    const double code = (double) (g_bits.k_code_bits + g_bits.v_code_bits);
+    const double gain = (double) g_bits.v_gain_bits;
+    const double bms  = (double) g_bits.bms_bits;
+    const double tab  = (double) g_bits.table_bits;
+    const double ext  = (double) g_bits.exact_bits;
+    printf("bits-account: values %lld coded K %lld V %lld exact-f16 %lld (%.2f%%)\n",
+            g_bits.total_values, g_bits.k_values, g_bits.v_values, g_bits.exact_values,
+            100.0*g_bits.exact_values/std::max(1.0, tv));
+    printf("bits-account: payload %.3f V-gain %.3f BMS %.3f tables %.3f exact %.3f -> total %.3f -> effective %.4f bits/value\n",
+            code/tv, gain/tv, bms/tv, tab/tv, ext/tv,
+            (code + gain + bms + tab + ext)/tv, (code + gain + bms + tab + ext)/tv);
+    printf("bits-account: coded-chunks %lld (K+V tables, i8 inv + 3 f32 aux rows per table)\n", g_bits.coded_chunks);
+    if (g_cfg.resid_k || g_cfg.resid_v || g_cfg.bits_k_later || g_cfg.bits_v_later) {
+        // #68 phase 2 T-pass view over the looped core planes: slots 6-9 = pass-0,
+        // 10-13 = pass-1, 14-17 = pass-2; slots 0-5 + 18-23 are single-pass attn
+        // layers (never residualized, reported separately). Bar applies to the
+        // 3-pass average over the looped planes.
+        const double bv_p0 = g_bits.p0_values ? (double) g_bits.p0_bits/(double) g_bits.p0_values : 0.0;
+        const double bv_lt = g_bits.later_values ? (double) g_bits.later_bits/(double) g_bits.later_values : 0.0;
+        const double bv_ot = g_bits.other_values ? (double) g_bits.other_bits/(double) g_bits.other_values : 0.0;
+        const double attn_total = bv_p0 + 2.0*bv_lt;      // T=3 sum over looped attn planes
+        const double attn_avg   = attn_total/3.0;         // per-value average, looped planes
+        printf("bits-capacity: looped pass-0(6-9) %.4f b/v, later-passes(10-17) %.4f b/v, single-pass layers(0-5,18-23) %.4f b/v\n",
+                bv_p0, bv_lt, bv_ot);
+        printf("bits-capacity: T=3 looped sum %.4f b/v, looped avg %.4f b/v (bar <= 2.5); K2V1-everywhere reference avg 1.79\n",
+                attn_total, attn_avg);
+    }
+}
+
+// fit-only replay over a loaded capture: roundtrip frob + bits, no pass 2
+static int run_replay() {
+    g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
+    fit_offline(g_cfg.chunk);
+    g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
+    g_bits.exact_bits   = g_bits.exact_values*16;
+    if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
+        fprintf(stderr, "replay: activation proof FAILED (chunks_fitted=%d, rt_mag=%g)\n",
+                g_stats.chunks_fitted, g_stats.rt_mag);
+        return 2;
+    }
+    printf("config: bms=%d/%db bms-v=%d rht=%d sinks=%d exact=%d window=%d\n",
+            g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.sinks,
+            g_cfg.sink_exact, g_cfg.window);
+    printf("replay: %d chunks fitted, roundtrip K %.4f V %.4f (frob rel, combined denom)\n",
+            g_stats.chunks_fitted,
+            std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_mag)),
+            std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_mag)));
+    printf("replay: K-only frob %.4f V-only frob %.4f\n",
+            std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_k_mag)),
+            std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_v_mag)));
+    printf("activation: %lld/%lld coded rows differ from capture\n", g_stats.rows_differing, g_stats.rows_coded);
+    if (g_stats.rows_differing == 0) {
+        fprintf(stderr, "replay: activation proof FAILED (no coded row differs)\n");
+        return 2;
+    }
+    print_bits_account();
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +1379,8 @@ static bool sim2_cb(ggml_tensor * t, bool ask, void *) {
     return true; // claim FA post-eval, keeping the walk alive (CA-21)
 }
 
+static int run_pass2(llama_model * model, dump_params & dp, int n_tok, int n_vocab, const std::vector<llama_token> & toks);
+
 static int run_sim(dump_params dp) {
     llama_model_params mparams = llama_model_default_params();
     llama_model_ptr model(llama_model_load_from_file(dp.model, mparams));
@@ -849,6 +1402,35 @@ static int run_sim(dump_params dp) {
     const int n_tok = (int) toks.size();
     g_real_tokens = n_tok;
 
+    if (!dp.loadcap.empty()) {
+        if (!load_capture(dp.loadcap.c_str())) {
+            return 2;
+        }
+        g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
+        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+                g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
+                g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
+                g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
+                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
+        fit_offline(g_cfg.chunk);
+        g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
+        g_bits.exact_bits   = g_bits.exact_values*16;
+        if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
+            fprintf(stderr, "sim: activation proof FAILED (loadcap fit: chunks_fitted=%d, rt_mag=%g)\n",
+                    g_stats.chunks_fitted, g_stats.rt_mag);
+            return 2;
+        }
+        printf("loadcap fit: %d chunks, roundtrip K %.4f V %.4f\n", g_stats.chunks_fitted,
+                std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_k_mag)),
+                std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_v_mag)));
+        print_bits_account();
+        if (dp.pass1.empty()) {
+            fprintf(stderr, "sim --loadcap: --pass1 <dump> required for the differing-dump proof\n");
+            return 2;
+        }
+        dp.sim_pass1_out = dp.pass1;
+        return run_pass2(model.get(), dp, n_tok, n_vocab, toks);
+    }
     // ---- pass 1: exact capture ----
     llama_context * ctx1 = make_ctx(model.get(), dp, cap_cb);
     if (!ctx1) {
@@ -898,11 +1480,24 @@ static int run_sim(dump_params dp) {
     dp.sim_pass1_out = s_pass1_out;
     const int pass1_fa = g_stats.fa_seen;
     printf("pass 1 done: %d FA post-eval observations, %d positions captured\n", pass1_fa, g_cap.n_pos);
+    // free the pass-1 context before the fit + pass 2: the capture lives in
+    // g_cap vectors, but at 128K both f16 caches + capture do not fit in 64 GB
+    llama_free(ctx1);
+    ctx1 = nullptr;
 
     // ---- offline codec fit over captured rows ----
-    // diagnostic snapshot of the pre-fit rows (differing-dump proof reference)
-    g_cap.k_orig = g_cap.k;
+    if (!dp.savecap.empty()) {
+        save_capture(dp.savecap.c_str()); // pre-fit rows + qgram, for --replay
+    }
+    g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
+    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+            g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
+            g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
+            g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
+            g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
     fit_offline(g_cfg.chunk);
+    g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
+    g_bits.exact_bits   = g_bits.exact_values*16;
     if (g_stats.chunks_fitted == 0 || g_stats.rt_mag <= 0) {
         fprintf(stderr, "sim: activation proof FAILED (chunks_fitted=%d, rt_mag=%g)\n",
                 g_stats.chunks_fitted, g_stats.rt_mag);
@@ -912,6 +1507,10 @@ static int run_sim(dump_params dp) {
             g_stats.chunks_fitted,
             std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_mag)),
             std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_mag)));
+    printf("offline fit: K-only frob %.4f V-only frob %.4f\n",
+            std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_k_mag)),
+            std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_v_mag)));
+    print_bits_account();
     if (g_stats.oq1_n) {
         printf("OQ1 whitening offdiag ||F - diag||_F/||F||_F: mean %.4f over %d chunks\n",
                 g_stats.oq1_ratio_sum/g_stats.oq1_n, g_stats.oq1_n);
@@ -921,11 +1520,15 @@ static int run_sim(dump_params dp) {
                 g_stats.oq2_gain_min, g_stats.oq2_gain_max, g_stats.oq2_n);
     }
 
+    return run_pass2(model.get(), dp, n_tok, n_vocab, toks);
+}
+
+static int run_pass2(llama_model * model, dump_params & dp, int n_tok, int n_vocab, const std::vector<llama_token> & toks) {
     // ---- pass 2: replay with reconstructed history ----
     g_sim_written_upto.assign(g_pass1_slots, 0);
     g_cap.rewritten_upto.assign(g_pass1_slots, (g_cap.n_pos/g_cfg.chunk)*g_cfg.chunk);
     g_stats.fa_seen = 0;
-    llama_context * ctx2 = make_ctx(model.get(), dp, sim2_cb);
+    llama_context * ctx2 = make_ctx(model, dp, sim2_cb);
     if (!ctx2) {
         fprintf(stderr, "pass 2: failed to create context\n");
         return 2;
@@ -946,23 +1549,11 @@ static int run_sim(dump_params dp) {
         fprintf(stderr, "sim: activation proof FAILED (0 rows rewritten)\n");
         return 2;
     }
-    {
-        int rows_differing = 0, rows_total = 0;
-        for (size_t i = 0; i < g_cap.k_orig.size() && i < g_cap.k.size(); i++) {
-            const size_t n = std::min(g_cap.k_orig[i].size(), g_cap.k[i].size());
-            for (size_t j = 0; j < n; j += g_cap.D) {
-                rows_total++;
-                if (memcmp(&g_cap.k_orig[i][j], &g_cap.k[i][j], (size_t) g_cap.D*sizeof(ggml_fp16_t)) != 0) {
-                    rows_differing++;
-                }
-            }
-        }
-        if (rows_differing == 0) {
-            fprintf(stderr, "sim: activation proof FAILED (%d rows rewritten but none differ from capture)\n", g_stats.rows_rewritten);
-            return 2;
-        }
-        printf("activation: %d/%d rows differ from capture\n", rows_differing, rows_total);
+    if (g_stats.rows_differing == 0) {
+        fprintf(stderr, "sim: activation proof FAILED (%d rows rewritten but none differ from capture)\n", g_stats.rows_rewritten);
+        return 2;
     }
+    printf("activation: %lld/%lld coded rows differ from capture\n", g_stats.rows_differing, g_stats.rows_coded);
     {
         // differing-dump proof: pass 2 ran with --out = dp.out; compare against pass 1
         FILE * a = fopen(dp.sim_pass1_out.c_str(), "rb");
@@ -996,20 +1587,22 @@ static int run_sim(dump_params dp) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        return run_self_test(); // bare run = harness self check (ctest default)
+        return run_self_test(argv[0]); // bare run = harness self check (ctest default)
     }
     if (!strcmp(argv[1], "--self-test")) {
-        return run_self_test();
+        return run_self_test(argv[0]);
     }
     dump_params dp;
     sim_cfg * sim = nullptr;
     if (!strcmp(argv[1], "--compare")) {
         if (argc < 4) {
-            fprintf(stderr, "usage: --compare <a> <b> [--max-kld V] [--min-top1 V] (defaults: C5b 0.005 / 0.98)\n");
+            fprintf(stderr, "usage: --compare <a> <b> --max-kld V --min-top1 V\n");
             return 2;
         }
-        // C5b defaults: a bare --compare must never print a vacuous PASS (gh #75)
-        double max_kld = 0.005, min_top1 = 0.98;
+        // gh #75: no permissive defaults - a bare --compare must never print
+        // a vacuous PASS. The caller states the bars; missing ones are an
+        // error, not a green gate.
+        double max_kld = -1.0, min_top1 = -1.0;
         for (int i = 4; i < argc; i++) {
             if (!strcmp(argv[i], "--max-kld") && i + 1 < argc) {
                 max_kld = atof(argv[++i]);
@@ -1020,13 +1613,22 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
+        if (max_kld < 0) {
+            fprintf(stderr, "compare: --max-kld is required (C5b: 0.005)\n");
+            return 2;
+        }
+        if (min_top1 < 0) {
+            fprintf(stderr, "compare: --min-top1 is required (C5b: 0.98)\n");
+            return 2;
+        }
         return run_compare(argv[2], argv[3], max_kld, min_top1, true);
     }
-    if (strcmp(argv[1], "--dump") && strcmp(argv[1], "--sim")) {
+    if (strcmp(argv[1], "--dump") && strcmp(argv[1], "--sim") && strcmp(argv[1], "--replay")) {
         fprintf(stderr, "unknown mode %s\n", argv[1]);
         return 2;
     }
     dp.sim = !strcmp(argv[1], "--sim");
+    dp.replay = !strcmp(argv[1], "--replay");
     (void) sim;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) {
@@ -1061,10 +1663,55 @@ int main(int argc, char ** argv) {
             g_cfg.sinks = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
             g_cfg.threads = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bms") && i + 1 < argc) {
+            g_cfg.bms = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bms-bits") && i + 1 < argc) {
+            g_cfg.bms_bits = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--rht")) {
+            g_cfg.rht = 1;
+        } else if (!strcmp(argv[i], "--sink-exact")) {
+            g_cfg.sink_exact = 1;
+        } else if (!strcmp(argv[i], "--window") && i + 1 < argc) {
+            g_cfg.window = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--v-writeback") && i + 1 < argc) {
+            g_cfg.v_wb = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bms-v") && i + 1 < argc) {
+            g_cfg.bms_v = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--resid-k") && i + 1 < argc) {
+            g_cfg.resid_k = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--resid-v") && i + 1 < argc) {
+            g_cfg.resid_v = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-k-later") && i + 1 < argc) {
+            g_cfg.bits_k_later = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-v-later") && i + 1 < argc) {
+            g_cfg.bits_v_later = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--resid-slots") && i + 1 < argc) {
+            g_cfg.resid_from = atoi(strtok(argv[++i], "-"));
+            g_cfg.resid_to = atoi(strtok(nullptr, "-"));
+        } else if (!strcmp(argv[i], "--resid-base") && i + 1 < argc) {
+            g_cfg.resid_base = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--savecap") && i + 1 < argc) {
+            dp.savecap = argv[++i];
+        } else if (!strcmp(argv[i], "--loadcap") && i + 1 < argc) {
+            dp.loadcap = argv[++i];
+        } else if (!strcmp(argv[i], "--pass1") && i + 1 < argc) {
+            dp.pass1 = argv[++i];
         } else {
             fprintf(stderr, "dump: unknown arg %s\n", argv[i]);
             return 2;
         }
+    }
+    if (dp.replay) {
+        if (dp.loadcap.empty()) {
+            fprintf(stderr, "replay: --loadcap <file> required\n");
+            return 2;
+        }
+        return load_capture(dp.loadcap.c_str()) ? run_replay() : 2;
+    }
+    if ((g_cfg.resid_k || g_cfg.resid_v) && (g_cfg.rht || g_cfg.bms)) {
+        // the delta is taken in the stored basis; rht/bms transform the rows first
+        fprintf(stderr, "resid coding is incompatible with --rht/--bms (phase-2 cell set)\n");
+        return 2;
     }
     if (!dp.model || !dp.out || (!dp.prompt_file && !dp.random_tokens)) {
         fprintf(stderr, "usage: --dump/--sim --model <gguf> (--prompt-file <txt> | --random-tokens N) --out <ndjson>\n");

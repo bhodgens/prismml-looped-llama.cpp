@@ -1,10 +1,10 @@
 # KVQ findings digest (companion to plans/kvq/, OUTSIDE the tree dir on purpose)
 
-Sources: /Users/caimlas/kvq-survey/ (vendor branch snapshot 2026-12-04, read-only: kvq-attn.cu 2309 L,
+Sources: /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (vendor branch snapshot 2026-12-04, read-only: kvq-attn.cu 2309 L,
 kvq-fit.cu 1079 L, llama-kvq-store.{h,cpp} 550/2635 L, llama-kvq-pool.h 165 L, llama-kvq-fit.h 204 L,
 llama-kvq-codec.{h,cpp} 47/596 L, llama-memory-hybrid-kvq.cpp 1623 L, tests/kvq-ref.h 317 L,
-theirs-ggml.h op contract 2585-2700), /Users/caimlas/posmask-survey/kvq-algorithm.md (196 L vendor doc),
-/Users/caimlas/loopedqwen-link-assessment.md, gh issue #9 + #12 thread, and grep anchors in our fork
+theirs-ggml.h op contract 2585-2700), /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md (196 L vendor doc),
+/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md, gh issue #9 + #12 thread, and grep anchors in our fork
 (looped-qwen35 @ adf0a2c86). This digest pins the decisions the tree encodes. The structural scanner
 treats every .md under plans/kvq/ as a leaf - keep this file here; do not "fix" it by adding fake sections.
 

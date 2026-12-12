@@ -46,13 +46,13 @@ verification waits for 06's HIP port or a cloud box: until then F4 gate cells on
 build-green + 06 runs them on gfx1201). State this plainly in your report; do not fake cells.
 
 ## Verified Anchors
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:23-30] KVQ_T/NBUF/RROWS/PROWS/LDP/LDR defines
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:171-172] kvq_mma m16n8k16 asm
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:190-194] cp.async inline PTX helpers
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:312,471,625,1021] kvq_prep / kvq_prep_c / kvq_coarse / kvq_precise kernels
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:1984-2002] kvq_launch orchestration (streams side/main)
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:2106-2111] mode decode incl. GGML_KVQ_NO_VGAIN
-- [/Users/caimlas/kvq-survey/kvq-attn.cu:2272] ampere_mma_available gate to adapt
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:23-30] KVQ_T/NBUF/RROWS/PROWS/LDP/LDR defines
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:171-172] kvq_mma m16n8k16 asm
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:190-194] cp.async inline PTX helpers
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:312,471,625,1021] kvq_prep / kvq_prep_c / kvq_coarse / kvq_precise kernels
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:1984-2002] kvq_launch orchestration (streams side/main)
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:2106-2111] mode decode incl. GGML_KVQ_NO_VGAIN
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/kvq-attn.cu:2272] ampere_mma_available gate to adapt
 - [ggml/src/ggml-cuda/cp-async.cuh] ours exists (posmask-era); API names differ - grep before use
 - [ggml/src/ggml-cuda/common.cuh:391-399] volta/turing/ampere_mma_available(cc) helpers
 - [ggml/src/ggml-cuda/ggml-cuda.cu:2690,8369] op switch + supports_op - add case GGML_OP_KVQ_ATTN

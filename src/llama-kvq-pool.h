@@ -92,6 +92,9 @@ public:
     size_t  max_host_bytes() const { return max_b; }
     size_t  keep_host_bytes() const { return keep_b; }
 
+    // raw page state for tests/diagnostics (ST_*); acquire load
+    int     page_state(int32_t page) const { return st[page].load(std::memory_order_acquire); }
+
     // allocations, and the waits that blocked
     struct stats {
         int32_t n_alloc = 0;  // allocations done
@@ -115,9 +118,9 @@ public:
 
     const layout & get_layout() const { return lay; }
 
-private:
     enum { ST_NONE = 0, ST_QUEUED = 1, ST_READY = 2, ST_FAILED = 3, ST_RELEASING = 4 };
 
+private:
     layout lay;
     ggml_backend_buffer_type_t buft = nullptr;
     size_t max_b = 0;
@@ -137,7 +140,10 @@ private:
     std::deque<int32_t>     todo;              // pages to allocate (or to drop)
     std::deque<int32_t>     todo_free;         // pages to free, after the allocations
     int32_t                 n_freeing = 0;     // frees in flight on the thread
-    int32_t                 n_inflight = 0;    // allocs in flight on the thread (lock released)
+    // gh #76: allocs in flight on the thread; mutated by the pool thread
+    // only, under m (bumped before the unlock, decremented after re-lock),
+    // so the predicate below can never observe 0 mid-alloc
+    int32_t                 n_inflight = 0;
     bool                    stop = false;
     int32_t                 n_commit = 0;      // pages that are queued, ready or being freed
     stats                   stat;

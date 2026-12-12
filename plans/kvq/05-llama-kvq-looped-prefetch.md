@@ -47,7 +47,7 @@ their loop is native layer-recurrent, not our graph-unrolled pass replay; do not
 - [src/models/qwen35-looped.cpp:25-31] looped_layer_phys / looped_pass_of - the multi-visit proof
 - [src/models/qwen35-looped.cpp:177-181] replay clones derive from full-attn trunk layer 3
 - [src/llama-graph.cpp:34] llama_graph_posmask_eligible - precedent for a static-once eligibility fn
-- [/Users/caimlas/kvq-survey/llama-kvq-store.h:333-334] pf_stamp/mirror per-stream state your aging edits
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-store.h:333-334] pf_stamp/mirror per-stream state your aging edits
 - [docs/looped-qwen35-spec.md] pass semantics reference for the decision doc citations
 
 ## Interface Contracts (From Parent)

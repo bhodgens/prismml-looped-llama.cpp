@@ -279,17 +279,17 @@ void llama_kvq_pool::run() {
         }
         const int32_t p = todo.front();
         todo.pop_front();
+        n_inflight++; // gh #76: bump under the lock so wait_frees cannot see 0 mid-alloc
         lk.unlock();
 
         const bool is_drop = drop[p];
         bool ok = true;
-        n_inflight++;
         if (!is_drop) {
             ok = alloc_now(p);
             cv_done.notify_all();
         }
-        n_inflight--;
         lk.lock();
+        n_inflight--;
         // re-read drop: trim may have marked the page while alloc_now held the
         // lock released; keep the flag until the kill decision below so the
         // in-flight alloc is freed, not left READY

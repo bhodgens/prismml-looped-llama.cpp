@@ -19,9 +19,12 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -110,6 +113,60 @@ static void test_pool_layout() {
         pool3.wait(p);
     }
     CHECK(pool3.trim() == 0, "trim frees nothing when keep covers all");
+}
+
+// gh #76 stress gate: wait_frees must imply quiescence. A feeder thread
+// re-queues all pages in a tight loop while trim + wait_frees churn below;
+// after wait_frees returns, every page must be settled (READY or NONE) -
+// observing QUEUED/RELEASING means the wait returned early (the unlocked
+// n_inflight window). TSAN builds additionally flag the unlocked counter.
+static void test_pool_wait_frees_stress() {
+    printf("T7b: pool wait_frees stress (gh #76 race gate)\n");
+    llama_kvq_pool::layout lay;
+    lay.n_layers = 1;
+    lay.G        = 1;
+    lay.C        = 4;
+    lay.n_rows   = 4;
+    lay.row_b    = 64;
+    lay.kc_row   = 16;
+    lay.vc_row   = 16;
+    lay.tab_slot = 16;
+
+    const int rounds = 100;
+    long early_observations = 0;
+    int  undrained = 0;
+    for (int r = 0; r < rounds; ++r) {
+        llama_kvq_pool pool(ggml_backend_cpu_buffer_type(), lay, 8, false, 0, 0);
+        std::atomic<bool> stop{false};
+        // saturate: one thread queues all pages in a tight loop
+        std::thread feeder([&]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (int p = 0; p < 8; ++p) {
+                    pool.queue(p);
+                }
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (int it = 0; it < 400; ++it) {
+            const int p = it % 8;
+            pool.trim();       // everything becomes drop-marked: worker frees
+            pool.wait_frees(); // must imply quiescence
+            const int st = pool.page_state(p);
+            if (st != llama_kvq_pool::ST_READY && st != llama_kvq_pool::ST_NONE) {
+                early_observations++;
+            }
+        }
+        stop.store(true);
+        feeder.join();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        pool.trim();
+        pool.wait_frees();
+        if (pool.n_alloc() != 0) {
+            undrained++;
+        }
+    }
+    CHECK(early_observations == 0, "wait_frees never returned with an unsettled page");
+    CHECK(undrained == 0, "stress rounds drained to zero allocated pages");
 }
 
 // ---- store-level host logic (T1-T6, T8) ----
@@ -872,6 +929,7 @@ int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
     test_pool_layout();
+    test_pool_wait_frees_stress();
     test_eviction_order();
     test_sink_pinning();
     test_dedup();

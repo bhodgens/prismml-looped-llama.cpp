@@ -53,11 +53,11 @@ measure, don't assume. The fitter runs BETWEEN ubatches (their poll() model, lla
 on the decode hot path.
 
 ## Verified Anchors
-- [/Users/caimlas/kvq-survey/llama-kvq-store.h:74-80,93,107-108,334,365] kinds, trig tensors, ctor params, mirror, n_sink
-- [/Users/caimlas/kvq-survey/llama-kvq-pool.h:30-45] layout struct (page = rows+codes+tab per layer)
-- [/Users/caimlas/kvq-survey/llama-kvq-fit.h:47,64,105,162-163] poll(), shared_min(), tab [D,2D+3,2G*n_grp], n_grp
-- [/Users/caimlas/kvq-survey/llama-kvq-store.cpp:2133] topk bound assert n_top*G*L <= prefetch_n*G*max_batch
-- [/Users/caimlas/kvq-survey/llama-kvq-store.cpp:1171] init log fields max_batch/prefetch_n/resident/lead
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-store.h:74-80,93,107-108,334,365] kinds, trig tensors, ctor params, mirror, n_sink
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-pool.h:30-45] layout struct (page = rows+codes+tab per layer)
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-fit.h:47,64,105,162-163] poll(), shared_min(), tab [D,2D+3,2G*n_grp], n_grp
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-store.cpp:2133] topk bound assert n_top*G*L <= prefetch_n*G*max_batch
+- [/Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/llama-kvq-store.cpp:1171] init log fields max_batch/prefetch_n/resident/lead
 - [ggml/include/ggml-backend.h:331,380] existing copy_callback (your early-variant twin)
 - [ggml/src/ggml-cuda/set-rows.cu] scatter pattern to reuse
 - [ggml/src/ggml-cuda/ggml-cuda.cu:7681] cudaHostRegister usage precedent
