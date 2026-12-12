@@ -509,6 +509,13 @@ NOT 4x on the whole cache. Host pages at 256K/T=1 are ~10.07 GiB pinned RAM.
 | `--kvq-bits-k` / `--kvq-bits-v` | 2 / 1 | K2V1 default bit budgets |
 | `--kvq-lead` | 2 | N-2 lookahead depth in chunks (T=1 assumption) |
 | `LLAMA_KVQ_DISABLE=<any>` | unset | kill switch -> full dense/f16 path, zero kvq nodes (src/llama-graph.cpp:87-90; getenv-presence, so `=0` STILL disables) |
+| `LLAMA_KVQ_DENSE_FALLBACK=<any>` | unset | gh #66/#71 escape hatch: in ring mode the store otherwise overrides the posmask gate so the packed node runs (llama-graph.cpp:3348-3349); setting this restores the dense q8_0 FA path - bit-exact vs stock q8 (verified in the campaign). getenv-presence, so `=0` still disables |
+| `LLAMA_KVQ_FORCE_NP=<any>` | unset | gh #73: `--kvq` clamps `-np` to 1 (single-stream contract OQ4); setting this keeps `-np N` (common/common.cpp:1462-1466). Eligibility then refuses multi-seq, so inference stays dense via OQ4 - bit-exact vs stock q8. getenv-presence |
+| `LLAMA_KVQ_ASYNC_PUBLISH=<any>` | unset | gh #64 test knob: the fit + upload + n_coarse bump run on the worker thread instead of the poll thread (src/llama-kvq-store.cpp:1870); unpublished rows ride the precise tail window until the join |
+| `LLAMA_KVQ_FIT_THREADS=<N>` | unset | gh #64 test knob: fit fan width; 0/unset = auto (one thread per unit up to hw concurrency), 1 = the old serial fit path (src/llama-kvq-store.h:433) |
+| `LLAMA_KVQ_FIT_PROFILE=<any>` | unset | gh #64 test knob: prints the per-phase fit histogram (src/llama-kvq-store.cpp:1846) |
+| `LLAMA_KVQ_UP_REPEAT=<k>` | unset (=1) | test knob: repeats every base upload k times to emulate a slower bus (src/llama-kvq-store.cpp:535) |
+| `LLAMA_KVQ_TEST_GEOM=<crow,prefetch_n,cap>` | unset | test knob: shrinks the coarse geometry so a tiny fixture can cross chunk boundaries; unit/e2e cells only (src/llama-kvq-store.cpp:79) |
 | chunk rows | 8192 | rows per codec chunk (`--kvq` has no CLI override; cparam `kvq_chunk_rows`) |
 | pinned sinks | 4 | `kvq_n_sink` rows never evicted |
 | (2026-12-08) quality status | - | band pending owner ruling - DO NOT cite any kvq quality number except this 32K table (the CA-30 32K sim row in 7.4) |
