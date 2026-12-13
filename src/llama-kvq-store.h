@@ -155,6 +155,21 @@ public:
         tk16[(size_t) cap16*D + slot] = ggml_fp32_to_fp16(gain);
     }
 
+    // one resident row pair (K then V q8_0, the mirror layout) into the tiles of
+    // one slot: the write the join/publish path and the CPU tests share (no drift)
+    static void kvq_test_write_tile_row_pair(const uint8_t * mk, const uint8_t * mv, int32_t D,
+            int32_t slot, int32_t cap16, ggml_fp16_t * tk16, ggml_fp16_t * tv16) {
+        float x[256];
+        GGML_ASSERT(D <= 256);
+        kvq_test_dequant_row(mk, D, x);
+        kvq_test_write_tile_row(x, D, slot, cap16, tk16, tv16);
+        kvq_test_dequant_row(mv, D, x);
+        kvq_test_write_tile_row(x, D, slot, cap16, tk16 + (size_t) cap16*D, tv16);
+        // the V gain word: the f16 d of the first q8_0 block of the V row
+        const float gain = ggml_fp16_to_fp32(*(const ggml_fp16_t *) mv);
+        kvq_test_write_tile_gain(D, gain, slot, cap16, tk16);
+    }
+
     // T=1 residency unit-test hooks, static inline: the CPU test binary and the
     // publish pass compile the SAME code, no drift. encode_row is one f32 row
     // into C2 packed words (+ the f16 gain word for V); fit_encode is the whole
@@ -731,6 +746,7 @@ private:
         uint32_t stamp    = 0;            // selection clock
         uint32_t pf_stamp = 0;            // stamp of the last prefetch
         uint8_t * mirror  = nullptr;      // pinned host mirror [2][G][cap_tot][ROW], in buf_mir of the sequence
+        bool     tiles_ok = false;        // the f16 tiles of the live resident slots are on the device
     };
 
     // the state of one sequence
@@ -945,6 +961,9 @@ private:
     // issue #67 round 3: the f16 tiles of the resident rows (publish) and of the
     // freshly fetched rows (join); rows lists the slot/row pairs to write
     void write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh);
+    // ring-mode JOIN: decode the just-written ring rows [p0, p1) into the tiles
+    // (their mirror cells are refreshed first, the dequant source of the tiles)
+    void refresh_tiles_from_ring(int32_t seq, int32_t p0, int32_t p1);
     void issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
     void issue_tail(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
     void read_ring(layer & l);

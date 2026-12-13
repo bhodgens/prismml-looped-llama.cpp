@@ -77,8 +77,10 @@ static void test_tile_write() {
         llama_kvq_store::kvq_test_dequant_row(vq.data() + (size_t) r*ROW, D, vf.data() + (size_t) r*D);
     }
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
+    std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16, ggml_fp32_to_fp16(0.0f));
     std::vector<ggml_fp16_t> tv((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
+    // tk spans BOTH tiles (K rows + the V rows/gain at +cap16*D) - the store's
+    // real tk16 [D, cap16, G, n_lay] carries the V tile in the same allocation
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kf.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
         llama_kvq_store::kvq_test_write_tile_row(vf.data() + (size_t) r*D, D, r, cap16, tk.data() + (size_t) cap16*D, tv.data());
@@ -100,6 +102,84 @@ static void test_tile_write() {
     printf("  mismatches: K %d/%d, V %d/%d, gains %d/%d\n",
             bad_k, C*D, bad_v, C*D, bad_g, C);
     CHECK(bad_k == 0 && bad_v == 0 && bad_g == 0, "tile cells equal the decoded values at the mapped positions");
+}
+
+// ---- cell 1b: the join/publish write path (kvq_test_write_tile_row_pair) - the
+// exact helper the store's JOIN branch now runs: a resident row PAIR (K then V,
+// the mirror layout) in, tile cells + gain out, at the fragment-mapped positions
+static void test_tile_join_write() {
+    printf("T20b: join/publish tile write (kvq_test_write_tile_row_pair)\n");
+    const int32_t D = 256, C = 8, cap16 = C + 1;
+    const size_t ROW = (size_t) (D/32)*34;
+
+    std::vector<float> kf((size_t) C*D), vf((size_t) C*D);
+    std::vector<uint8_t> kq((size_t) C*ROW), vq((size_t) C*ROW);
+    std::mt19937 rng(7712);
+    std::uniform_real_distribution<float> ud(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> ug(0.25f, 4.0f);
+    float vgain[C];
+    ggml_fp16_t vgain_f16[C]; // the pair write reads the gain from the V row's first block scale
+    for (int32_t r = 0; r < C; ++r) {
+        vgain[r] = ug(rng);
+        for (int32_t b = 0; b < D/32; ++b) {
+            const ggml_fp16_t kd = ggml_fp32_to_fp16(ud(rng));
+            const ggml_fp16_t vd = ggml_fp32_to_fp16(vgain[r]*ud(rng));
+            if (b == 0) {
+                vgain_f16[r] = vd;
+            }
+            memcpy(kq.data() + (size_t) r*ROW + (size_t) b*34, &kd, sizeof(ggml_fp16_t));
+            memcpy(vq.data() + (size_t) r*ROW + (size_t) b*34, &vd, sizeof(ggml_fp16_t));
+            for (int i = 0; i < 32; i++) {
+                kq[(size_t) r*ROW + (size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+                vq[(size_t) r*ROW + (size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+            }
+        }
+        llama_kvq_store::kvq_test_dequant_row(kq.data() + (size_t) r*ROW, D, kf.data() + (size_t) r*D);
+        llama_kvq_store::kvq_test_dequant_row(vq.data() + (size_t) r*ROW, D, vf.data() + (size_t) r*D);
+    }
+
+    // the mirror layout the JOIN branch reads: [G][cap_tot] K rows then V rows
+    const int32_t G = 2, cap_tot = C;
+    std::vector<uint8_t> mir((size_t) 2*G*cap_tot*ROW, 0);
+    const size_t nb_kv = (size_t) G*cap_tot*ROW;
+    for (int32_t g = 0; g < G; ++g) {
+        for (int32_t r = 0; r < C; ++r) {
+            uint8_t * mk = mir.data() + ((size_t) g*cap_tot + r)*ROW;
+            memcpy(mk,         kq.data() + (size_t) r*ROW, ROW);
+            memcpy(mk + nb_kv, vq.data() + (size_t) r*ROW, ROW);
+        }
+    }
+
+    std::vector<ggml_fp16_t> tk((size_t) G*2*D*cap16, ggml_fp32_to_fp16(0.0f));
+    std::vector<ggml_fp16_t> tv((size_t) G*2*D*cap16, ggml_fp32_to_fp16(0.0f));
+    // the pair write lays the V rows into tk at +cap16*D (a second [D, cap16]
+    // tile), so each head slice is 2*D*cap16 words here - matching the store,
+    // whose per-layer tk16/tv16 slice is also 2 tiles (K rows + V rows + gains)
+    for (int32_t g = 0; g < G; ++g) {
+        for (int32_t r = 0; r < C; ++r) {
+            const uint8_t * mk = mir.data() + ((size_t) g*cap_tot + r)*ROW;
+            llama_kvq_store::kvq_test_write_tile_row_pair(mk, mk + nb_kv, D, r, cap16,
+                    tk.data() + (size_t) g*2*D*cap16, tv.data() + (size_t) g*2*D*cap16);
+        }
+    }
+
+    int bad = 0, badk = 0, badv = 0, badg = 0;
+    for (int32_t g = 0; g < G; ++g) {
+        const size_t gbase = (size_t) g*2*D*cap16;
+        for (int32_t r = 0; r < C; ++r) {
+            for (int32_t i = 0; i < D; ++i) {
+                const float tkv = ggml_fp16_to_fp32(tk[gbase + (size_t) r*D + i]);
+                const float tvv = ggml_fp16_to_fp32(tv[gbase + (size_t) i*cap16 + r]);
+                if (std::fabs(tkv - kf[(size_t) r*D + i]) > 1e-3f*std::fabs(kf[(size_t) r*D + i]) + 1e-6f) { bad++; badk++; }
+                if (std::fabs(tvv - vf[(size_t) r*D + i]) > 1e-3f*std::fabs(vf[(size_t) r*D + i]) + 1e-6f) { bad++; badv++; }
+            }
+            const float g16 = ggml_fp16_to_fp32(tk[gbase + (size_t) cap16*D + r]);
+            const float gexp = ggml_fp16_to_fp32(vgain_f16[r]);
+            if (std::fabs(g16 - gexp) > 1e-3f*std::fabs(gexp)) { bad++; badg++; }
+        }
+    }
+    printf("  join-path mismatches: %d/%d cells (K %d, V %d, gains %d)\n", bad, G*(2*C*D + C), badk, badv, badg);
+    CHECK(bad == 0, "the join/publish pair write lands every decoded value at the mapped cell");
 }
 
 // ---- cell 2: the WMMA feeds over the written tiles equal a plain dot (the CPU twin
@@ -260,6 +340,7 @@ static void test_fallback_equivalence() {
 int main() {
     printf("== kvq f16 resident tiles (issue #67 round 3) ==\n");
     test_tile_write();
+    test_tile_join_write();
     test_tile_wmma_feeds();
     test_fallback_equivalence();
     if (g_fail > 0) {

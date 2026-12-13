@@ -384,17 +384,6 @@ struct llama_kvq_store::worker {
                     }
                 }
                 st.write_mirror(*l);
-                // issue #67 round 3: the tiles of the freshly fetched rows ride the
-                // same worker job (the mirror rows are already in place above); the
-                // stream is the plan's first stream (single-sequence prefetch jobs)
-                if (st.tk16_all && !l->fetch.empty()) {
-                    std::vector<std::array<int32_t, 3>> rows;
-                    rows.reserve(l->fetch.size());
-                    for (const auto & f : l->fetch) {
-                        rows.push_back({ f.g, f.slot, f.row });
-                    }
-                    st.write_tile_rows(*l, l->fetch.front().st, rows, true);
-                }
                 lk.lock();
                 l->mir_busy = false;
                 cv_done.notify_all();
@@ -1096,6 +1085,7 @@ void llama_kvq_store::reset_resident(int32_t seq) {
         q.stamp    = 0;
         q.pf_stamp = 0;
         l.fetch.clear();
+        q.tiles_ok = false; // the tile writes re-arm with the residency epoch
 
         // the sinks are pinned rows; they are never requested, so they are not in the bitmap
         for (int32_t g = 0; g < G; ++g) {
@@ -1175,7 +1165,40 @@ void llama_kvq_store::reset_base() {
     }
 }
 
-// worker thread, after the gather: the fetched rows from the staging into the slots of the mirror
+// the ring rows of the positions [p0, p1) became resident or moved slots: refresh
+// the pinned mirror cells and decode them into the f16 tiles of the JOIN path.
+// The tiles are shared across layers (indexed by li, S=1 ship config), so layer 0
+// carries the write for all of them.
+void llama_kvq_store::refresh_tiles_from_ring(int32_t seq, int32_t p0, int32_t p1) {
+    if (!tk16_all || p1 <= p0) {
+        return;
+    }
+    layer & l = layers[0];
+    layer_seq & q = ls(seq, l);
+    const size_t nb1  = (size_t) G*ROW;
+    const size_t nb_kv = (size_t) G*cap_tot*ROW;
+    for (int32_t p = p0; p < p1; ++p) {
+        const int32_t slot = p < n_sink ? p : n_sink + (p - n_sink) % cap;
+        const uint8_t * rk = (const uint8_t *) l.k_cache->data + (size_t) (p % n_cell)*nb1;
+        const uint8_t * rv = (const uint8_t *) l.v_cache->data + (size_t) (p % n_cell)*nb1;
+        for (int32_t g = 0; g < G; ++g) {
+            uint8_t * mk = q.mirror + ((size_t) g*cap_tot + slot)*ROW;
+            memcpy(mk,         rk + (size_t) g*ROW, ROW);
+            memcpy(mk + nb_kv, rv + (size_t) g*ROW, ROW);
+            ggml_fp16_t * tk = (ggml_fp16_t *) ((uint8_t *) tk16_all->data
+                + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)
+                + (size_t) g*tk16_nb2 + (size_t) slot*(size_t) D*sizeof(ggml_fp16_t));
+            ggml_fp16_t * tv = (ggml_fp16_t *) ((uint8_t *) tv16_all->data
+                + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)
+                + (size_t) g*tv16_nb2);
+            llama_kvq_store::kvq_test_write_tile_row_pair(mk, mk + nb_kv, D, slot, cap16, tk, tv);
+            stat_tile_rows++;
+        }
+    }
+    q.tiles_ok = true;
+}
+
+
 void llama_kvq_store::write_mirror(layer & l) {
     const size_t nb_kv = (size_t) G*cap_tot*ROW;
     for (size_t i = 0; i < l.fetch.size(); ++i) {
@@ -1216,16 +1239,7 @@ void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<
         // the mirror holds [G][cap_tot] K rows then V rows; sinks included (row = slot)
         const uint8_t * mk = q.mirror + ((size_t) g*cap_tot + slot)*ROW;
         const uint8_t * mv = mk + nb_kv;
-        float x[256];
-        GGML_ASSERT(D <= 256);
-        llama_kvq_store::kvq_test_dequant_row(mk, D, x);
-        llama_kvq_store::kvq_test_write_tile_row(x, D, slot, cap16, tk, tv);
-        llama_kvq_store::kvq_test_dequant_row(mv, D, x);
-        llama_kvq_store::kvq_test_write_tile_row(x, D, slot, cap16, tk + cap16*D, tv);
-        // the V gain word: the f16 d of the first q8_0 block of the V row (the exact
-        // value the packed V gain word carried)
-        const float gain = ggml_fp16_to_fp32(*(const ggml_fp16_t *) mv);
-        llama_kvq_store::kvq_test_write_tile_gain(D, gain, slot, cap16, tk);
+        llama_kvq_store::kvq_test_write_tile_row_pair(mk, mv, D, slot, cap16, tk, tv);
         stat_tile_rows++;
     }
 }
@@ -1718,6 +1732,37 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                     layer::forget(ls(ub_seq[f.st], l), f.g, f.slot, cap_tot, n_bmw);
                 }
                 l.fetch.clear();
+            }
+            // issue #67 round 3 (CA-63): the tiles ride the JOIN/publish path, not
+            // the prefetch worker - the prefetch trigger arms only at graph rebuild,
+            // so past the first publish of a single-request run it never fires and
+            // the resident rows the WMMA scan reads would never be decoded. First
+            // join of the residency epoch: sinks + the resident rows published so
+            // far; then every join refreshes the tail rows the ubatch just wrote.
+            if (tk16_all) {
+                layer_seq & ql = ls(ub_seq[0], l);
+                if (!ql.tiles_ok) {
+                    std::vector<std::array<int32_t, 3>> rows;
+                    rows.reserve((size_t) G*n_sink);
+                    for (int32_t g = 0; g < G; ++g) {
+                        for (int32_t sl = 0; sl < n_sink; ++sl) {
+                            rows.push_back({ g, sl, sl });
+                        }
+                    }
+                    write_tile_rows(l, ub_seq[0], rows, true);
+                }
+                if (it->second.first == 0) {
+                    refresh_tiles_from_ring(ub_seq[0], n_sink,
+                            (int32_t) std::min<int64_t>(ub_hi[0], n_sink + cap));
+                    ql.tiles_ok = true;
+                }
+                if (l.own && l.base_rec) {
+                    // the base upload ran before the tiles were decoded: re-issue it
+                    // so the device copy carries them (issue_base rides the same stream)
+                    ggml_backend_event_wait(backend_cp.get(), l.ev_base.get());
+                    l.base_rec = false;
+                    issue_base(l, nullptr, backend_cp.get());
+                }
             }
             return true;
         }
