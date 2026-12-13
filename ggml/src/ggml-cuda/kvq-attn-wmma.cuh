@@ -18,6 +18,7 @@
 // CUDA never compiles the device bodies (NO_DEVICE_CODE stubs); the sm_70 and Ampere
 // paths are untouched.
 
+#pragma once
 #include "kvq-attn.cuh"
 #include "kvq-attn-launch.cuh"
 
