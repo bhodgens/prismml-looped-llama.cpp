@@ -1028,8 +1028,8 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
                 l.t.tk16 = tk16_all;
                 l.t.tv16 = tv16_all;
             }
-            LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only)\n",
-                    __func__, cap16, tiles_b/1048576.0);
+            LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only) tk16ptr %p\n",
+                    __func__, cap16, tiles_b/1048576.0, (void*)tk16_all.get());
         }
         }
     }
@@ -1708,6 +1708,8 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     }
     layer & l = layers[it->second.first];
     const int kind = it->second.second;
+    LLAMA_LOG_INFO("kvq-dbg: copy hit layer %d kind %d ring %d tk16 %d\n",
+            (int) it->second.first, kind, (int) ring, (int)(tk16_all != nullptr));
 
     if (kind == KIND_JOIN) {
         if (ring) {
