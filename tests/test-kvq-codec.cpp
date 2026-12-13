@@ -128,7 +128,7 @@ static void test_c1_present(const char * name) {
     ggml_context * ctx = ggml_init(p);
     ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 8);
     ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, 8);
-    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, 1.0f, 8, 8, GGML_KVQ_ATTN);
+    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, NULL, NULL, 1.0f, 8, 8, GGML_KVQ_ATTN);
     CHECK(node != NULL, "op returns a node");
     if (node) {
         CHECK(node->op == GGML_OP_KVQ_ATTN, "node op is KVQ_ATTN");
@@ -136,7 +136,7 @@ static void test_c1_present(const char * name) {
         for (int s = 0; s < GGML_MAX_SRC && node->src[s]; s++) {
             n_src++;
         }
-        CHECK(n_src == 10 || (n_src == 9 && !node->src[9]), "src slots: 9 or 10 used (mask optional)");
+        CHECK(n_src == 10 || n_src == 12 || (n_src == 9 && !node->src[9]), "src slots: 9/10 used (mask optional), 12 with the f16 tiles");
     }
     ggml_free(ctx);
 #else
@@ -145,7 +145,7 @@ static void test_c1_present(const char * name) {
     ggml_context * ctx = ggml_init(p);
     ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 8);
     ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, 8);
-    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, 1.0f, 8, 8, 1 /* GGML_KVQ_ATTN */);
+    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, NULL, NULL, 1.0f, 8, 8, 1 /* GGML_KVQ_ATTN */);
     CHECK(node != NULL, "C1 RED: ggml_kvq_attn must return a node once leaf 01 lands (stub returns NULL)");
     ggml_free(ctx);
 #endif
@@ -160,7 +160,7 @@ static void test_c1_params(const char * name) {
     ggml_context * ctx = ggml_init(p);
     ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 8);
     ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, 8);
-    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, 0.125f, 8, 8, GGML_KVQ_ATTN | GGML_KVQ_NO_VGAIN);
+    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, kc, kc, kc, kc, kc, kc, kc, NULL, NULL, NULL, 0.125f, 8, 8, GGML_KVQ_ATTN | GGML_KVQ_NO_VGAIN);
     CHECK(node != NULL, "op returns a node");
     if (node) {
         float scale = 0.0f;
@@ -190,7 +190,7 @@ static void test_c1_build(const char * name) {
     ggml_tensor * v   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 128, 8, 1);
     ggml_tensor * rkv = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 128, 4, 2);
     ggml_tensor * ridx= ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
-    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, NULL, 0.125f, 16, 8, GGML_KVQ_ATTN);
+    ggml_tensor * node = ggml_kvq_attn(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, NULL, NULL, NULL, 0.125f, 16, 8, GGML_KVQ_ATTN);
     CHECK(node != NULL, "op builds with the 10-src layout");
     ggml_free(ctx);
 #else

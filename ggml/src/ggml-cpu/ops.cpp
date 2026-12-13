@@ -11887,6 +11887,13 @@ static void ggml_kvq_attn_f32(
     const ggml_tensor * rkv  = dst->src[7];
     const ggml_tensor * ridx = dst->src[8];
     const ggml_tensor * mask = dst->src[9];
+    // issue #67 round 3: pre-decoded f16 resident tiles (K row-major, V dim-major);
+    // the CPU oracle keeps the q8_0 resident rows as its reference, so it does not
+    // read the tiles - the numeric effect of the tiles is tested via the WMMA gate
+    const ggml_tensor * tk16 = dst->src[10];
+    const ggml_tensor * tv16 = dst->src[11];
+    GGML_UNUSED(tk16);
+    GGML_UNUSED(tv16);
 
     const float scale       = ggml_get_op_params_f32(dst, 0);
     const int   n_coarse    = ggml_get_op_params_i32(dst, 1);

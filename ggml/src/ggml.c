@@ -6742,6 +6742,8 @@ struct ggml_tensor * ggml_kvq_attn(
         struct ggml_tensor  * rkv,
         struct ggml_tensor  * ridx,
         struct ggml_tensor  * mask,
+        struct ggml_tensor  * tk16,
+        struct ggml_tensor  * tv16,
         float                 scale,
         int                   n_coarse,
         int                   n_chunk_rows,
@@ -6755,6 +6757,9 @@ struct ggml_tensor * ggml_kvq_attn(
     GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_SCORE ||
                 base == GGML_KVQ_ATTN_LSE || base == GGML_KVQ_SCORE_TOPK);
     GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_ATTN_LSE); // SCORE_TOPK has its own ctor (leaf 03)
+    // the f16 resident tiles ride together or not at all
+    GGML_ASSERT((mode & GGML_KVQ_F16_TILES) == 0 || (tk16 && tv16));
+    GGML_ASSERT((mode & GGML_KVQ_F16_TILES) != 0 || (!tk16 && !tv16));
 
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
@@ -6787,6 +6792,8 @@ struct ggml_tensor * ggml_kvq_attn(
     result->src[7] = rkv;
     result->src[8] = ridx;
     result->src[9] = mask;
+    result->src[10] = tk16;
+    result->src[11] = tv16;
 
     return result;
 }
@@ -6859,6 +6866,7 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     const struct ggml_tensor * k    = node->src[5];
     const struct ggml_tensor * v    = node->src[6];
     const struct ggml_tensor * ridx = node->src[8];
+    const struct ggml_tensor * rkv  = node->src[7];
 
     const int64_t D = q->ne[0];
     const int64_t G = k->ne[2];
@@ -6878,6 +6886,22 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     const int32_t n_coarse = ggml_get_op_params_i32(node, 1);
     GGML_ASSERT(n_coarse <= ggml_get_op_params_i32(node, 3)); // n_coarse_max
     GGML_ASSERT(pt->ne[0] >= (n_coarse + n_chunk_rows - 1)/n_chunk_rows);
+
+    // the f16 resident tiles (issue #67 round 3): both present or both absent,
+    // matching rkv's slot geometry, contiguous rows
+    const struct ggml_tensor * tk16 = node->src[10];
+    const struct ggml_tensor * tv16 = node->src[11];
+    GGML_ASSERT((tk16 != NULL) == (tv16 != NULL));
+    if (tk16) {
+        const int kvq_flags = ggml_get_op_params_i32(node, 2) & ~0xff;
+        GGML_ASSERT(kvq_flags & GGML_KVQ_F16_TILES);
+        GGML_ASSERT(tk16->type == GGML_TYPE_F16 && tv16->type == GGML_TYPE_F16);
+        GGML_ASSERT(tk16->ne[0] == D && tv16->ne[1] == D);
+        GGML_ASSERT(tk16->ne[1] >= rkv->ne[1] && tv16->ne[0] >= rkv->ne[1]);
+        GGML_ASSERT(tk16->ne[2] == G && tv16->ne[2] == G);
+        GGML_ASSERT(tk16->ne[3] == tv16->ne[3]);
+        GGML_ASSERT(ggml_is_contiguous(tk16) && ggml_is_contiguous(tv16));
+    }
 
     const int32_t kvq_mode = ggml_get_op_params_i32(node, 2);
     const int i0 = (kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK ? 15 : 13; // topk uses [13]=n_top [14]=n_sink

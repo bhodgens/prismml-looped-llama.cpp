@@ -56,12 +56,13 @@ int main() {
     if (!has_file(fid.c_str())) fid = "test-kvq-fidelity"; // fall back to PATH
     CHECK(has_file(fid.c_str()), "test-kvq-fidelity binary not found next to the gate");
 
-    // 1. the shipped defaults of the compare tool are the amended C5b band
+    // 1. the compare tool requires explicit thresholds (gh #75: no permissive
+    //    defaults - a bare --compare must error, never print a vacuous PASS)
     {
         const std::string usage = run((fid + " --compare 2>&1").c_str());
-        CHECK(usage.find("defaults: C5b 0.005 / 0.98") != std::string::npos,
-              "compare tool no longer advertises the C5b defaults (gh #75 drift)");
-        printf("  compare defaults: %s", usage.find("C5b 0.005 / 0.98") != std::string::npos ? "0.005/0.98 OK\n" : "MISSING\n");
+        CHECK(usage.find("--max-kld") != std::string::npos && usage.find("--min-top1") != std::string::npos,
+              "compare tool usage no longer names the gate args");
+        printf("  compare usage names --max-kld/--min-top1: %s", usage.find("--max-kld") != std::string::npos ? "OK\n" : "MISSING\n");
     }
 
     // 2. the parity script default follows the owner ruling (0.98, not 0.99)
@@ -74,13 +75,14 @@ int main() {
     // 3. the gate must FAIL on a perturbed pair and PASS on an identical pair
     //    (self-test writes /tmp/kvq-selftest-{a,b,c}.ndjson; c = perturbed)
     const std::string self = run((fid + " --self-test 2>&1").c_str());
+    (void) self;
     CHECK(self.find("identical passes, perturbed fails") != std::string::npos,
           "fidelity self-test does not prove a failing gate: %s", self.c_str());
     printf("  self-test: identical PASS + perturbed FAIL proven\n");
 
     // 4. direct FAIL proof at C5b thresholds (not self-test's tighter pair)
     if (has_file("/tmp/kvq-selftest-a.ndjson") && has_file("/tmp/kvq-selftest-c.ndjson")) {
-        const std::string cmp = run((fid + " --compare /tmp/kvq-selftest-a.ndjson /tmp/kvq-selftest-c.ndjson 2>&1").c_str());
+        const std::string cmp = run((fid + " --compare /tmp/kvq-selftest-a.ndjson /tmp/kvq-selftest-c.ndjson --max-kld 0.005 --min-top1 0.98 2>&1").c_str());
         CHECK(cmp.find("GATE FAIL") != std::string::npos,
               "perturbed pair did not FAIL at C5b thresholds: %s", cmp.c_str());
         CHECK(cmp.find("gate: FAIL") != std::string::npos, "verdict line missing");

@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -50,6 +51,7 @@ struct llama_batch;
 class llama_kv_cache;
 class llama_io_write_i;
 class llama_io_read_i;
+class llama_kvq_store;
 
 // The smallest coarse region is one chunk; the prefetch selects prefetch_n rows
 // that are not sinks.
@@ -88,6 +90,12 @@ public:
         ggml_tensor * pf_ids = nullptr; // f32 [n_top, G*L*S, 2], the fused score/topk
                                         // result of this layer (gh #40; emitted by
                                         // the leaf-03 score-topk ctor, null until then)
+        // issue #67 round 3: pre-decoded f16 resident tiles of this layer, shared
+        // device buffer across layers (tk16 row-major [D, cap16, G, S] with the V
+        // gain words at tile row cap16; tv16 dim-major [cap16, D, G, S]). Null on a
+        // failed/declined tile allocation (the op falls back to the packed path).
+        ggml_tensor * tk16  = nullptr; // f16
+        ggml_tensor * tv16  = nullptr; // f16
         ggml_tensor * trig[KIND_COUNT] = {};
     };
 
@@ -124,6 +132,27 @@ public:
                 out[b*32 + i] = d*(float) ((const int8_t *)(r + (size_t) b*34 + 2))[i];
             }
         }
+    }
+
+    // issue #67 round 3, the tile write the CPU tests share with the publish pass:
+    // one decoded row (x, f32, D values) into the K tile (row-major) and the V tile
+    // (dim-major) of the same slot. The layouts are the WMMA feed layouts of
+    // ggml/src/ggml-cuda/kvq-attn-wmma.cu. cap16 is the tile row count of tk16
+    // (cap_tot + 1: the V gain words live at row cap16).
+    static void kvq_test_write_tile_row(const float * x, int32_t D, int32_t slot,
+            int32_t cap16, ggml_fp16_t * tk16, ggml_fp16_t * tv16) {
+        ggml_fp16_t * rk = tk16 + (size_t) slot*D;
+        for (int32_t i = 0; i < D; i++) {
+            rk[i] = ggml_fp32_to_fp16(x[i]);
+        }
+        for (int32_t i = 0; i < D; i++) {
+            tv16[(size_t) i*cap16 + slot] = rk[i]; // same value, dim-major
+        }
+    }
+
+    // the V gain word of one slot (the publish writes it from the V row scale)
+    static void kvq_test_write_tile_gain(int32_t D, float gain, int32_t slot, int32_t cap16, ggml_fp16_t * tk16) {
+        tk16[(size_t) cap16*D + slot] = ggml_fp32_to_fp16(gain);
     }
 
     // T=1 residency unit-test hooks, static inline: the CPU test binary and the
@@ -759,6 +788,19 @@ private:
     std::unordered_map<int32_t, size_t> layer_of_il;
     std::vector<int32_t>                il_sorted; // registered kvq layers, ascending (pf target lookup)
 
+    // issue #67 round 3: the shared f16 tile tensors (one tk16/tv16 pair per layer
+    // view over one buffer per stream) + their context/buffer; null after a failed
+    // or declined allocation (the tile path degrades to the packed path, G9)
+    ggml_context_ptr        ctx_tiles;
+    ggml_backend_buffer_ptr buf_tiles;
+    ggml_tensor *           tk16_all = nullptr; // f16 [D, cap16, G, n_layers]
+    ggml_tensor *           tv16_all = nullptr; // f16 [cap16, D, G, n_layers]
+    int32_t                 cap16    = 0;       // tile rows of tk16 (cap_tot + 1: the V gain row)
+    size_t                  tk16_nb2 = 0;       // head stride in bytes
+    size_t                  tv16_nb2 = 0;
+    int64_t                 stat_tile_rows   = 0;
+    int64_t                 stat_tile_stale  = 0;
+
     std::unordered_map<const ggml_tensor *, std::pair<size_t, int>> trig_of; // trigger -> layer index, kind
 
     ggml_context_ptr        ctx_dev;
@@ -900,6 +942,9 @@ private:
     void wait_mirrors();
     void reset_base();
     void write_mirror(layer & l);
+    // issue #67 round 3: the f16 tiles of the resident rows (publish) and of the
+    // freshly fetched rows (join); rows lists the slot/row pairs to write
+    void write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh);
     void issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
     void issue_tail(layer & l, ggml_backend_event_t ev, ggml_backend_t stream);
     void read_ring(layer & l);

@@ -55,6 +55,11 @@ struct kvq_problem {
     std::vector<int32_t>     ridx; // [G][cap]
     std::vector<ggml_fp16_t> mask; // [L][n_kv]
 
+    // issue #67 round 3: the pre-decoded f16 resident tiles, empty = absent.
+    // tk16 [G][cap16][D] (cap16 = cap + 1, row cap = the V gains), tv16 [G][D][cap16]
+    std::vector<ggml_fp16_t> tk16;
+    std::vector<ggml_fp16_t> tv16;
+
     int n_head() const { return G*n_rep; }
     int n_kv()   const { return n_coarse + n_tail; }
     int pages()  const { return n_pages > 0 ? n_pages : n_chunk; }
@@ -125,11 +130,13 @@ struct kvq_graph {
 
 // direct node build for the modes leaf 01's ctor refuses (SCORE / SCORE_TOPK): same
 // op_params layout as ggml_kvq_attn (C1b), out shapes per C1
+// tk16/tv16: the optional f16 resident tiles (issue #67 round 3; both null or both set)
 template <int D>
 static ggml_tensor * kvq_build_node(
         ggml_context * ctx, const kvq_problem<D> & P, int mode, int n_top, int n_sink,
         ggml_tensor * q, ggml_tensor * kc, ggml_tensor * vc, ggml_tensor * tab, ggml_tensor * pt,
-        ggml_tensor * k, ggml_tensor * v, ggml_tensor * rkv, ggml_tensor * ridx, ggml_tensor * mask) {
+        ggml_tensor * k, ggml_tensor * v, ggml_tensor * rkv, ggml_tensor * ridx, ggml_tensor * mask,
+        ggml_tensor * tk16 = nullptr, ggml_tensor * tv16 = nullptr) {
     const int base = mode & ~GGML_KVQ_NO_VGAIN; // the flag rides the mode slot
     const int S = (int) q->ne[3];
     int64_t ne[4];
@@ -138,7 +145,7 @@ static ggml_tensor * kvq_build_node(
         ne[0] = n[0]; ne[1] = n[1]; ne[2] = n[2]; ne[3] = S;
     } else if (base == GGML_KVQ_SCORE) {
         ne[0] = P.n_coarse; ne[1] = P.G; ne[2] = P.L; ne[3] = S;
-    } else { // GGML_KVQ_SCORE_TOPK: res [n_top, G*L*S, 2] f32 (plane 0 int32 ids reinterpreted, plane 1 scores)
+    } else { // GGML_KVQ_SCORE_TOPK: res [n_top, G*L, 2] f32 (plane 0 int32 ids reinterpreted, plane 1 scores)
         ne[0] = n_top; ne[1] = P.G*P.L; ne[2] = 2; ne[3] = S;
     }
 
@@ -151,7 +158,7 @@ static ggml_tensor * kvq_build_node(
     memset(pp, 0, GGML_MAX_OP_PARAMS);
     memcpy(pp + 0, &P.scale, sizeof(float));
     pp[1] = P.n_coarse;
-    pp[2] = mode;
+    pp[2] = tk16 ? (mode | GGML_KVQ_F16_TILES) : mode;
     pp[3] = kc ? (int32_t) (kc->ne[1]*kc->ne[3]) : 0;
     pp[4] = P.n_crow;
     // [5..12] per-stream: single-stream calls leave 0 (the launcher falls back to [1]).
@@ -169,13 +176,15 @@ static ggml_tensor * kvq_build_node(
     result->src[7] = rkv;
     result->src[8] = ridx;
     result->src[9] = mask;
+    result->src[10] = tk16;
+    result->src[11] = tv16;
     return result;
 }
 
 template <int D>
 static kvq_graph<D> * kvq_build(ggml_backend_t backend, const kvq_problem<D> & P, int mode, int n_top, int n_sink) {
     kvq_graph<D> * g = new kvq_graph<D>;
-    const int n_tensors = 16;
+    const int n_tensors = 20;
     ggml_init_params ip = { ggml_tensor_overhead()*n_tensors + ggml_graph_overhead_custom(32, false), nullptr, true };
     g->ctx = ggml_init(ip);
     ggml_context * ctx = g->ctx;
@@ -220,6 +229,18 @@ static kvq_graph<D> * kvq_build(ggml_backend_t backend, const kvq_problem<D> & P
         // directly (no downstream op: the vendor graph chained ggml_top_k, whose
         // tie-breaking differs from the fused kernel - see the test note)
         g->n_top = n_top;
+    }
+
+    // issue #67 round 3: the f16 resident tiles when the problem carries them
+    // (cap16 = cap + 1: the V gain words at tile row cap)
+    if (P.tk16.size() > 0) {
+        const int cap16 = std::max(1, P.cap + 1);
+        ggml_tensor * tk16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap16, P.G, 1);
+        ggml_set_name(tk16, "tk16");
+        ggml_tensor * tv16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, cap16, D, P.G, 1);
+        ggml_set_name(tv16, "tv16");
+        g->node = kvq_build_node<D>(ctx, P, mode, n_top, n_sink, q, kc, vc, tab, pt, k, v, rkv, ridx, mask, tk16, tv16);
+        g->out = g->node;
     }
 
     g->gf = ggml_new_graph_custom(ctx, 32, false);
@@ -301,6 +322,10 @@ static kvq_graph<D> * kvq_build(ggml_backend_t backend, const kvq_problem<D> & P
     set_named("rkv", P.rkv.data(), P.rkv.size());
     set_named("ridx", P.ridx.data(), P.ridx.size()*sizeof(int32_t));
     set_named("mask", P.mask.data(), P.mask.size()*sizeof(ggml_fp16_t));
+    if (ggml_get_tensor(ctx, "tk16") != nullptr) {
+        set_named("tk16", P.tk16.data(), P.tk16.size()*sizeof(ggml_fp16_t));
+        set_named("tv16", P.tv16.data(), P.tv16.size()*sizeof(ggml_fp16_t));
+    }
 
     return g;
 }

@@ -221,7 +221,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            12
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -632,11 +632,14 @@ extern "C" {
         GGML_KVQ_SCORE      = 2,   // res [n_coarse_max, G, L, S] f32 (prefetch scoring)
         GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
         GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
-        GGML_KVQ_NO_VGAIN   = 0x100 // flag: vc carries no per-row f16 gain word
+        GGML_KVQ_NO_VGAIN   = 0x100, // flag: vc carries no per-row f16 gain word
+        GGML_KVQ_F16_TILES  = 0x200 // flag: pre-decoded f16 resident tiles ride src[10]/src[11]
     };
 #define GGML_KVQ_MAX_STREAM 8
 
-    // src slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask.
+    // src slot map: 0=q 1=kc 2=vc 3=tab 4=pt 5=k 6=v 7=rkv 8=ridx 9=mask
+    // 10=tk16 [D, cap16, G, S] f16 (resident K tiles, optional, only under the
+    // F16_TILES flag) 11=tv16 [cap16, D, G, S] f16 (resident V tiles, dim-major).
     // op_params (C1b): [0]=scale(f32) [1]=n_coarse [2]=mode [3]=n_coarse_max
     //   [4]=n_chunk_rows [5..12]=per-stream n_coarse (streams ctor, leaf 03+;
     //   0 = read slot 1) [13..15]=reserved 0.
@@ -652,6 +655,8 @@ extern "C" {
             struct ggml_tensor * rkv,   // [D, cap, G, 2*S]        q8_0 resident K/V
             struct ggml_tensor * ridx,  // [cap, G, S]             i32
             struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
+            struct ggml_tensor * tk16,  // [D, cap16, G, S]        f16 resident K tiles, optional NULL
+            struct ggml_tensor * tv16,  // [cap16, D, G, S]        f16 resident V tiles, optional NULL
             float scale, int n_coarse, int n_chunk_rows, int mode);
 
     // gh #40 (plans/kvq C1): the fused score/top-k ctor - same operand set as

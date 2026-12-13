@@ -599,6 +599,13 @@ llama_build_and_test(test-kvq-codec.cpp ../src/llama-kvq-codec.cpp
 target_include_directories(test-kvq-codec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set_source_files_properties(test-kvq-codec.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
 
+# kvq issue #67 round 3: f16 resident tiles - tile write (WMMA fragment-cell map),
+# feed emulation vs plain dot, fallback/dense identity (CPU-only cells)
+llama_build_and_test(test-kvq-f16tiles.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-f16tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+set_source_files_properties(test-kvq-f16tiles.cpp PROPERTIES COMPILE_OPTIONS "-Wno-strict-overflow")
+
 # kvq leaf 00T fidelity harness (dump/compare/self-test + simulated-kvq mode)
 # kvq-ref.h defers to the production codec (leaf 01), so the codec TU rides
 # the link line until the orchestrator appends it to LLAMA_CORE_SOURCES (CA-4).

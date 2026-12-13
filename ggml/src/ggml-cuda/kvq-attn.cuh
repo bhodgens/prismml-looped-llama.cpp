@@ -28,6 +28,19 @@
     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
+// issue #67 round 3: the WMMA resident-tile scan (kvq-attn-wmma.cu). HIP + gfx12 only:
+// the tile builtin is __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12 (RDNA4, CA-12: the
+// RDNA3 builtin fails to compile for gfx1201, ifdef pairs are load-bearing). The gate
+// stays false until the tile kernel passes its nmse cells per gfx target (C3b doctrine).
+[[maybe_unused]] static bool kvq_attn_tile_wmma_ready_cc(const int cc) {
+#if defined(GGML_USE_HIP) && defined(KVQ_HIP_F16_TILES_PROVEN)
+    return GGML_CUDA_CC_IS_RDNA4(cc);
+#else
+    GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
 // the cc arm of the op gate, split out of ggml_cuda_kvq_attn_supported (CA-29 item 2): what the
 // device architecture allows, independent of the tensor shapes (kvq_attn_shape_ok).
 static bool kvq_attn_supported_cc(const int cc) {
@@ -62,3 +75,9 @@ void ggml_cuda_op_kvq_attn_sm70(ggml_backend_cuda_context & ctx, ggml_tensor * d
 // (CA-29 item 1: hoisted here from ggml-cuda.cu, beside the seam decl above).
 bool ggml_cuda_kvq_attn_supported_sm70(int device, const ggml_tensor * op);
 bool ggml_cuda_kvq_attn_sm70_ready(int device);
+
+// issue #67 round 3: the HIP WMMA resident-tile scan seam, implemented in kvq-attn-wmma.cu.
+// One flag drives both the op gate and the launcher policy selection: a tile-ready device
+// with the flag and tiles attached runs the WMMA resident scan, everything else stays on
+// the proven path of its own cc arm.
+extern bool ggml_cuda_kvq_tile_wmma_enabled();

@@ -58,6 +58,15 @@ struct kvq_args {
     const half  * mask; int64_t mask_nb1;           // in elements
     bool          mask_tail_only;
 
+    // issue #67 round 3: pre-decoded f16 resident tiles (null = the q8_0 resident scan).
+    // tk16 row-major [D, cap16] + the gain words of V at tile row cap16, tv16 dim-major
+    // [cap16, D]; the strides are in elements.
+    const void * tk16 = nullptr;
+    const void * tv16 = nullptr;
+    int64_t      tk_nb1 = 0, tk_nb2 = 0;
+    int64_t      tv_nb2 = 0;
+    int          tk_cap = 0, tv_cap = 0;
+
     float    * qtf;   // [n_chunk*G][N][D] qt in f32
     float    * kmax;  // [n_chunk*G][D/32][N] max |qt| per slice of 32 components
     float    * kmu;   // [n_chunk*G][N] q . mu
@@ -226,6 +235,12 @@ static __device__ __forceinline__ T kvq_shfl_xor_full(const T x, const int offse
     return __shfl_xor_sync(0xFFFFFFFF, x, offset);
 #endif // defined(GGML_USE_HIP)
 }
+
+// issue #67 round 3: the optional WMMA tile resident scan (kvq-attn-wmma.cu). The
+// launcher policy hands in the kernel (or null for the proven SIMT resident scan);
+// everything downstream of the partials is shared.
+template <int KVQ_D, int N, bool MS>
+using kvq_res_scan = void (*)(const kvq_args, const ggml_fp16_t *, const ggml_fp16_t *, const int, const int);
 
 // max over the rows of a tile per column of this lane, written to s_red [WARPS][N] by lanes 0..3
 // NS: row stride of s_red (columns of the block)
@@ -1207,6 +1222,19 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.ridx = (const int32_t *) ridx->data;
         a.ridx_nb1 = ridx->nb[1]/sizeof(int32_t);
         a.ridx_nb2 = ridx->nb[2]/sizeof(int32_t);
+        // issue #67 round 3: the pre-decoded f16 resident tiles (src 10/11, HIP WMMA
+        // resident scan); null = the proven q8_0 resident scan, no behavior change
+        const ggml_tensor * tk16 = dst->src[10];
+        const ggml_tensor * tv16 = dst->src[11];
+        if (tk16 && tv16) {
+            a.tk16 = tk16->data;
+            a.tv16 = tv16->data;
+            a.tk_nb1 = tk16->nb[0]/sizeof(ggml_fp16_t);             // D f16 per tile row
+            a.tk_nb2 = tk16->nb[2]/sizeof(ggml_fp16_t);             // per kv head
+            a.tv_nb2 = tv16->nb[2]/sizeof(ggml_fp16_t);
+            a.tk_cap = (int) (tk16->nb[1]/tk16->nb[0]);             // cap16 (incl. the V gain row)
+            a.tv_cap = (int) tv16->ne[0];
+        }
     }
     if (mask) {
         a.mask = (const half *) mask->data;

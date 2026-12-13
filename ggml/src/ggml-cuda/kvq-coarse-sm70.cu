@@ -727,7 +727,8 @@ static bool kvq_simt_timing_enabled() {
 
 template <int KVQ_D, int N, bool MS>
 static void kvq_launch_simt(const kvq_args & a, const bool attn, const bool score, const bool topk, const int n_top, const int stripe_chunks,
-        const kvq_src & src_res, const kvq_src & src_tail, ggml_cuda_pool & pool, float * dst_d, cudaStream_t stream, cudaStream_t side) {
+        const kvq_src & src_res, const kvq_src & src_tail, ggml_cuda_pool & pool, float * dst_d, cudaStream_t stream, cudaStream_t side,
+        kvq_res_scan<KVQ_D, N, MS> res_scan_wmma = nullptr) {
     static cudaEvent_t ev_fork[GGML_CUDA_MAX_DEVICES] = { nullptr };
     static cudaEvent_t ev_join[GGML_CUDA_MAX_DEVICES] = { nullptr };
     static cudaEvent_t ev_tc0[GGML_CUDA_MAX_DEVICES]  = { nullptr };
@@ -759,9 +760,16 @@ static void kvq_launch_simt(const kvq_args & a, const bool attn, const bool scor
         CUDA_CHECK(cudaEventRecord(ev_tp0[id], side));
     }
     if (attn) {
-        // the resident slots in 256-row blocks (the kvq_precise_m shape, one online pass per block)
+        // the resident slots in 256-row blocks (the kvq_precise_m shape, one online pass per block).
+        // issue #67 round 3: a tile-carrying call swaps the scan to the WMMA tile kernel
+        // (identical partial slots); every other source stays SIMT.
         if (a.n_rblk > 0) {
-            kvq_launch_precise_simt<KVQ_D, N, true, true, MS>(a, src_res, a.n_cblk, a.n_rblk, KVQ_RROWS, side);
+            if (res_scan_wmma != nullptr && a.tk16 != nullptr) {
+                res_scan_wmma<<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS, 0, side>>>(
+                        a, (const ggml_fp16_t *) a.tk16, (const ggml_fp16_t *) a.tv16, a.n_cblk, KVQ_RROWS);
+            } else {
+                kvq_launch_precise_simt<KVQ_D, N, true, true, MS>(a, src_res, a.n_cblk, a.n_rblk, KVQ_RROWS, side);
+            }
         }
         kvq_launch_precise_simt<KVQ_D, N, true, false, MS>(a, src_tail, a.n_cblk + a.n_rblk, a.n_tblk, KVQ_PROWS, side);
     } else {
@@ -905,8 +913,31 @@ static bool kvq_attn_simt_ready_cc(const int cc) {
 // shape/alignment requirements (D, G, L, word counts, q8_0 rows, strides - the uint2 precise
 // staging needs the same 16/8B alignment the vendor gate already bounds); the old mirror is gone.
 
+// issue #67 round 3: the one-flag opt-in of the WMMA resident-tile scan (HIP gfx12;
+// kvq-attn-wmma.cu). Default OFF until the tile nmse cells go green per gfx target on
+// borg (C3b decline doctrine, exactly like GGML_HIP_KVQ_SIMT_PROVEN above). When on,
+// only a call that carries tiles takes the WMMA resident scan; all other calls and all
+// other paths run the proven SIMT kernels.
+#ifndef KVQ_HIP_F16_TILES_PROVEN
+// #define KVQ_HIP_F16_TILES_PROVEN
+#endif
+
+bool ggml_cuda_kvq_tile_wmma_enabled() {
+#if defined(KVQ_HIP_F16_TILES_PROVEN)
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool ggml_cuda_kvq_attn_supported_sm70(int device, const ggml_tensor * op) {
-    return kvq_attn_simt_ready_cc(ggml_cuda_info().devices[device].cc) && kvq_attn_shape_ok(op);
+    if (kvq_attn_simt_ready_cc(ggml_cuda_info().devices[device].cc)) {
+        return kvq_attn_shape_ok(op);
+    }
+    if (kvq_attn_tile_wmma_ready_cc(ggml_cuda_info().devices[device].cc) && ggml_cuda_kvq_tile_wmma_enabled()) {
+        return kvq_attn_shape_ok(op);
+    }
+    return false;
 }
 
 bool ggml_cuda_kvq_attn_sm70_ready(int device) {
@@ -919,14 +950,25 @@ void ggml_cuda_op_kvq_attn_sm70(ggml_backend_cuda_context & ctx, ggml_tensor * d
     // C3b audit: unreachable when supports_op gated - both arms of the gate (kvq_attn_supported_cc:
     // NVIDIA cc>=700 only; kvq_attn_simt_ready_cc: Volta-Turing / proven RDNA3/4) decline every cc
     // this abort fires on; only a graph-forced node the gate refused can reach it
-    if (!kvq_attn_simt_ready_cc(ggml_cuda_info().devices[ctx.device].cc)) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!kvq_attn_simt_ready_cc(cc) && !kvq_attn_tile_wmma_ready_cc(cc)) {
         GGML_ABORT("kvq_attn: no SIMT kernel enabled for this device (HIP: awaiting leaf 06 F9 proof)");
     }
+    // issue #67 round 3: on a tile-ready HIP device with tiles attached, the launcher
+    // policy is the WMMA tile one (the resident scan only); null-tile calls and every
+    // other device run the SIMT policy unchanged
+    const bool tile_call = kvq_attn_tile_wmma_ready_cc(cc) && dst->src[10] != nullptr;
     // C3b audit: unreachable when supports_op gated (kvq_attn_shape_ok bounds D to 128/256);
     // only a graph-forced node with an unsupported head dim can abort here
     switch (dst->src[0]->ne[0]) {
-        case 128: kvq_op_body<128, kvq_launcher_simt>(ctx, dst); break;
-        case 256: kvq_op_body<256, kvq_launcher_simt>(ctx, dst); break;
+        case 128:
+            if (tile_call) { kvq_op_body<128, kvq_launcher_tile_wmma>(ctx, dst); }
+            else           { kvq_op_body<128, kvq_launcher_simt>     (ctx, dst); }
+            break;
+        case 256:
+            if (tile_call) { kvq_op_body<256, kvq_launcher_tile_wmma>(ctx, dst); }
+            else           { kvq_op_body<256, kvq_launcher_simt>     (ctx, dst); }
+            break;
         default: GGML_ABORT("unsupported head dimension in kvq_attn");
     }
 }
