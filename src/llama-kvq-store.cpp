@@ -499,6 +499,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     const int32_t n_pg = n_chunk + n_sq - 1;
 
     layers.resize(ids.size());
+    ggml_backend_dev_t dev_kvq = nullptr; // the one physical device every layer must sit on (gh #97)
     for (size_t i = 0; i < ids.size(); ++i) {
         layer & l = layers[i];
         l.il      = (int32_t) ids[i];
@@ -512,10 +513,20 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
             throw std::runtime_error("packed two-tier mode needs a q8_0 V cache");
         }
         const ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(l.k_cache->buffer);
-        if (buft != nullptr && b != buft) {
+        // gh #97: the fit is by physical device, not buffer-type identity - a single-device run can
+        // present different buffer types per layer (multi-buffer wrappers, extra bufts); true
+        // multi-device still refuses
+        ggml_backend_dev_t b_dev = ggml_backend_buft_get_device(b);
+        if (dev_kvq != nullptr && b_dev != dev_kvq) {
             throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
         }
+        if (buft != nullptr && b != buft) {
+            LLAMA_LOG_WARN("%s: kvq: layer %d cache buffer type %s (%s) differs from %s, same device - accepted\n",
+                    __func__, l.il, ggml_backend_buft_name(b),
+                    b_dev ? ggml_backend_dev_name(b_dev) : "?", ggml_backend_buft_name(buft));
+        }
         buft = b;
+        dev_kvq = b_dev;
         layer_of_il[l.il] = i;
     }
     // ascending registered-layer list, built once: the pf anchor picks the next
@@ -529,6 +540,9 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
         throw std::runtime_error("packed two-tier mode needs the attention cache on a GPU");
+    }
+    if (dev_kvq != nullptr && dev != dev_kvq) {
+        throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
     }
     buft_host = ggml_backend_dev_host_buffer_type(dev);
     if (buft_host == nullptr) {
