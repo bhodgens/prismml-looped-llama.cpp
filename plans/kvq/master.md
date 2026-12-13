@@ -842,6 +842,24 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   fund the pre-decode architecture or close #67 as no-go-at-gate with the
   layout + methodology banked.
 
+- CA-68 (STEP-9 EXECUTED, 2026-12-12, job 115, borg R9700 gfx1201, build a64fcf0a8
+  (merged main incl. #71/#109 fixes), LCB n=20 screening -> 8 saturated excluded, 12
+  selected and graded, interleaved pairing, filler measured 126315 tokens in band,
+  artifacts ~/git/kvq-fix-eval-clone/step9-out3/, report data in step9-summary.txt +
+  results.tsv + requests/*.json): RESULT kvq 12/12 pass == q8 12/12 pass, delta 0 -
+  PARITY-OR-BETTER on every graded problem (acceptance was 'kvq >= q8 - 1').
+  ACTIVATION PROOFS per problem: kvq store enabled tier=host pages=16 pinned=9843 MiB,
+  15 chunks published per arm, prompt measured 126315-127074 tokens (in band), zero
+  '3'-burst in any kvq reasoning channel (12/12 clean, the post-#71 fix holding at
+  126K+ on R9700). VERDICT: integration step 9 = CLOSED (graded cells executed,
+  executed-tests-only grading via embedded lcb_runner, band REPORT applies as
+  informational per gate-suite s4.2). CAVEATS: (1) n=12 < 20 -> INFO-ONLY, cannot
+  pass/fail a band by itself; (2) kvq tok/s 0.4-0.6 vs q8 1.4-3.6 - the tier-2 depth
+  cost is real and is the #66/#67 decision; (3) the burst-free result at 126K on
+  R9700 confirms fd93867fd holds at depth on AMD. QUALITY SUMMARY: at 126K on R9700,
+  kvq tier-2 quality == dense q8 quality on 12/12 executed-test problems; the only
+  cost is speed.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
