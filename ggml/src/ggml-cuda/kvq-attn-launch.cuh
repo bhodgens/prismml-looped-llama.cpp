@@ -1145,7 +1145,10 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int  mode_raw = ggml_get_op_params_i32(dst, 2);
     const bool no_vgain = (mode_raw & GGML_KVQ_NO_VGAIN) != 0;
-    const int  mode     = mode_raw & ~GGML_KVQ_NO_VGAIN;
+    // F16_TILES (gh #67 r3) is an orthogonal flag on the ATTN mode: strip it (and
+    // NO_VGAIN) before the base-mode decode, or the tile-carrying ATTN node decodes
+    // to no base mode and trips the attn!=score assert
+    const int  mode     = mode_raw & ~(GGML_KVQ_NO_VGAIN | GGML_KVQ_F16_TILES);
     const bool lse   = mode == GGML_KVQ_ATTN_LSE;
     const bool attn  = mode == GGML_KVQ_ATTN || lse;
     const bool topk  = mode == GGML_KVQ_SCORE_TOPK;
