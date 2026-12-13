@@ -26,6 +26,7 @@
 
 #include "kvq-attn.cuh"        // the C6 per-cc capability gate
 #include "kvq-attn-launch.cuh" // the 02a seam: kvq_args, decode + softmax helpers, arch-neutral kernels and launchers
+#include "kvq-attn-wmma.cuh"   // gh #67 r3: the WMMA resident-tile kernel + tile launcher policy (textual include; uses this TU's kvq_launch_simt)
 #include "top-k.cuh"           // ggml_cuda_top_k_f32 (the SCORE_TOPK path, same as the 02a launcher)
 
 #include <cstdlib>
