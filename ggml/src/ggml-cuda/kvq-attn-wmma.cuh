@@ -88,7 +88,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
     constexpr int KVQ_NGRP  = KVQ_NTHREADS/32; // warps = column groups of 16
     constexpr int KVQ_PITCH = 17;              // LDS pitch of the 16x16 P tile (bank spread)
     constexpr int KVQ_MI    = KVQ_D/16;        // chained mma per tile
-    static_assert(N % 16 == 0, "the tile scan runs one warp per 16 columns");
+
     static_assert(KVQ_D % 16 == 0, "the tile scan chains D/16 mma");
 
     const int bx   = blockIdx.x;
@@ -246,6 +246,13 @@ struct kvq_launcher_tile_wmma {
             const int stripe_chunks, const kvq_src & src_res, const kvq_src & src_tail,
             ggml_cuda_pool & pool, float * dst_d, cudaStream_t stream, cudaStream_t side) {
 #if KVQ_TILE_WMMA_AVAILABLE
+        if constexpr (N % 16 != 0) {
+            // the resident wmma kernel needs one warp per 16 columns; odd column
+            // counts (the D=128 arm instantiates N=8) stay on the plain SIMT scan
+            kvq_launch_simt<KVQ_D, N, MS>(a, attn, score, topk, n_top, stripe_chunks,
+                    src_res, src_tail, pool, dst_d, stream, side, nullptr);
+            return;
+        }
         kvq_launch_simt<KVQ_D, N, MS>(a, attn, score, topk, n_top, stripe_chunks,
                 src_res, src_tail, pool, dst_d, stream, side,
                 a.tk16 != nullptr ? &kvq_resident_wmma<KVQ_D, N, MS> : nullptr);
