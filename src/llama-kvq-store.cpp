@@ -1029,7 +1029,7 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
                 l.t.tv16 = tv16_all;
             }
             LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only) tk16ptr %p\n",
-                    __func__, cap16, tiles_b/1048576.0, (void*)tk16_all.get());
+                    __func__, cap16, tiles_b/1048576.0, (void*)tk16_all);
         }
         }
     }
