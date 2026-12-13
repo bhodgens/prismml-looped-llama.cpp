@@ -341,9 +341,13 @@ llama_context::llama_context(
 
     // kvq (plans/kvq C4): mirror the public scalars into the internal params.
     // loop_passes stays 1 here; the looped graph ctor overwrites it per build.
+    // auto (issue #83): kvq_bits_k = -1 is the auto sentinel from common (the
+    // C API has no bool); the store then sizes the codes at the auto cap and
+    // the fit bits move at publish time.
     cparams.kvq.enabled      = params.kvq_enabled != 0;
     cparams.kvq.tier         = params.kvq_tier;
-    cparams.kvq.bits_k       = params.kvq_bits_k;
+    cparams.kvq.auto_bits    = params.kvq_bits_k < 0;
+    cparams.kvq.bits_k       = params.kvq_bits_k > 0 ? params.kvq_bits_k : 2;
     cparams.kvq.bits_v       = params.kvq_bits_v;
     cparams.kvq.chunk_rows   = params.kvq_chunk_rows;
     cparams.kvq.resident_cap = params.kvq_resident_cap;
@@ -2749,6 +2753,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
+
+            // kvq auto bits (issue #83): the (b) output margin proxy on the raw
+            // logits path (no backend samplers), same fold as the sampled path
+            if (kvq_store && kvq_store->auto_bits_on()) {
+                kvq_store->observe_margin(llama_kvq_auto_margin_row(
+                        logits_out + (size_t) (n_outputs - 1)*n_vocab, n_vocab));
+            }
         }
 
         // extract embeddings
@@ -2850,6 +2861,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+
+            // kvq auto bits (issue #83): the (b) output margin proxy - top1 -
+            // top2 of the sampled logits of the last output row of this ubatch,
+            // folded into the controller's EWMA (read in llama_kvq_store::
+            // finish_publish at the next publish event). Auto only, one row.
+            if (kvq_store && kvq_store->auto_bits_on() && sampling.logits.has_data() && n_outputs > 0) {
+                const int64_t cnt = (int64_t) sampling.logits_count[std::min<size_t>(n_outputs_prev + n_outputs - 1, sampling.logits_count.size() - 1)];
+                if (cnt >= 2) {
+                    kvq_store->observe_margin(llama_kvq_auto_margin_row(
+                            sampling.logits.data + (size_t) (n_outputs_prev + n_outputs - 1)*stride, cnt));
+                }
+            }
         }
 
         n_outputs_prev += n_outputs;

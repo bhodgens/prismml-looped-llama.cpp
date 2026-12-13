@@ -25,6 +25,7 @@
 // (ties by slot order), so placement does not depend on the top-k order.
 
 #include "llama-kvq-codec.h"
+#include "llama-kvq-autobits.h"
 #include "llama-kvq-params.h"
 #include "llama-kvq-pool.h"
 
@@ -112,6 +113,29 @@ public:
     // gh #40: KIND_PREFETCH anchors placed by build_decode_graph (graph-build proof;
     // a placement only fires the callback where the device runs the score/topk node)
     int64_t n_pf_placed() const { return stat_pf_placed; }
+
+    // kvq auto bits (issue #83): the quality-at-budget controller. The fit
+    // bits move only at publish events; the context feeds the decode margin
+    // proxy per decode and the store folds it at the next publish. auto_on is
+    // false unless --kvq-bits auto: explicit bits never touch any of this.
+    bool    auto_bits_on() const { return auto_on; }
+    int32_t auto_fit_k()   const { return fit_k; }
+    int32_t auto_fit_v()   const { return fit_v; }
+    int64_t n_auto_obs()   const { return stat_auto_obs; }
+    void observe_margin(double margin) {
+        if (auto_on && std::isfinite(margin)) {
+            auto_st.margin = auto_st.margin_seen ? (1 - auto_cfg.ewma_a)*auto_st.margin + auto_cfg.ewma_a*(float) margin
+                                                 : (float) margin;
+            auto_st.margin_seen = true;
+        }
+    }
+    void observe_gap(double gap) {
+        if (auto_on && std::isfinite(gap)) {
+            auto_st.gap = auto_st.gap_seen ? (1 - auto_cfg.ewma_a)*auto_st.gap + auto_cfg.ewma_a*(float) gap
+                                           : (float) gap;
+            auto_st.gap_seen = true;
+        }
+    }
 
     // the pure state arithmetic behind fetch_state, shared with the unit cells
     static int32_t kvq_test_fetch_state(int32_t n_coarse, int32_t n_pub) {
@@ -316,7 +340,8 @@ public:
     static bool kvq_test_fit_unit(const uint8_t * rows, int32_t head, int32_t is_v,
             int32_t C, int32_t D, size_t ROW,
             int32_t nwk, int32_t nwv_row, float avg_bits,
-            uint8_t * tab_row, uint8_t * codes_head, double * phases) {
+            uint8_t * tab_row, uint8_t * codes_head, double * phases,
+            double * frob_out = nullptr) {
         auto now = []() {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
@@ -414,12 +439,46 @@ public:
         const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
         y.resize((size_t) D);
         std::vector<int8_t> codes_scratch((size_t) D);
-        for (int32_t r = 0; r < C; ++r) {
-            float gain = 1.0f;
-            int32_t * words = (int32_t *) (codes_head + (size_t) r*row_b);
-            std::fill(words, words + (is_v ? nwv_row : nwk), 0);
-            kvq_test_encode_row_prep(t_, x.data() + (size_t) r*D, words, t_.is_v ? &gain : nullptr,
-                    perm.data(), n_words, y.data(), codes_scratch.data());
+        float gain = 1.0f;
+        int32_t * words = (int32_t *) (codes_head + (size_t) (C - 1)*row_b);
+        std::fill(words, words + (is_v ? nwv_row : nwk), 0);
+        kvq_test_encode_row_prep(t_, x.data() + (size_t) (C - 1)*D, words, t_.is_v ? &gain : nullptr,
+                perm.data(), n_words, y.data(), codes_scratch.data());
+        // issue #83 frob probe (auto bits): roundtrip the last encoded row
+        // through the full host table (fwd/inv/step alive here). The decode is
+        // the kernel formula: x = mu + sum_c (u_c - 2^(b-1) + 0.5)*step*inv_c.
+        if (frob_out) {
+            std::vector<float> dec((size_t) D);
+            for (int32_t i = 0; i < D; i++) {
+                dec[i] = t_.mu[i];
+            }
+            // decode straight from the packed words, perm order (the kernels)
+            int32_t o = 0;
+            for (int32_t j = 0; j < D; j++) {
+                const int32_t c = perm[j];
+                const int32_t b = t_.bits[c];
+                if (b == 0) {
+                    continue;
+                }
+                uint32_t u = (uint32_t) words[o/32] >> (o % 32);
+                if (o % 32 + b > 32) {
+                    u |= (uint32_t) words[o/32 + 1] << (32 - o % 32);
+                }
+                u &= (1u << b) - 1;
+                const float val = ((float) u - (float) (1 << (b - 1)) + 0.5f)*t_.step[c]*(t_.is_v ? gain : 1.0f);
+                const float * inv_c = t_.inv.data() + (size_t) c*D;
+                for (int32_t i2 = 0; i2 < D; i2++) {
+                    dec[i2] += val*inv_c[i2];
+                }
+                o += b;
+            }
+            double err = 0, mag = 0;
+            for (int32_t i = 0; i < D; i++) {
+                const double dd = (double) x[(size_t) (C - 1)*D + i] - dec[i];
+                err += dd*dd;
+                mag += (double) x[(size_t) (C - 1)*D + i]*x[(size_t) (C - 1)*D + i];
+            }
+            *frob_out = mag > 0 ? std::sqrt(err/mag) : 0.0;
         }
         lap(pe, t);
         if (phases) {
@@ -777,6 +836,18 @@ private:
     int64_t stat_rows = 0; // rows fetched into the resident slots by prefetch
     int64_t stat_fit  = 0; // chunks whose codes/tables were fitted + published
     int64_t stat_pf_placed = 0; // gh #40: KIND_PREFETCH anchors built into graphs
+
+    // kvq auto bits (issue #83): the controller state and the allocation cap
+    // it moves within; off unless --kvq-bits auto. bits_cap_k/v are the device
+    // code widths (nwk/nwv were sized at them), fit bits move in [floor, cap].
+    bool              auto_on = false;
+    llama_kvq_auto_cfg    auto_cfg;
+    llama_kvq_auto_state  auto_st;
+    int32_t           bits_cap_k = 0, bits_cap_v = 0;
+    int32_t           fit_k = 0, fit_v = 0; // the bits the next publish fits with
+    int64_t           stat_auto_obs = 0;    // publish events the controller saw
+    double            frob_acc = 0.0;       // frob mean accumulator of the event
+    int64_t           frob_n = 0;
 
     llama_kvq_params params;
 

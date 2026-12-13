@@ -77,7 +77,9 @@ static void test_tile_write() {
         llama_kvq_store::kvq_test_dequant_row(vq.data() + (size_t) r*ROW, D, vf.data() + (size_t) r*D);
     }
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
+    // tk holds 2*cap16 rows: slots [0, cap16) for K and the V-pass mirror at
+    // [cap16, 2*cap16) (the write helper writes its tk16 arg at slot*D)
+    std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16, ggml_fp32_to_fp16(0.0f));
     std::vector<ggml_fp16_t> tv((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kf.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
@@ -115,7 +117,8 @@ static void test_tile_wmma_feeds() {
     for (auto & x : vd) x = nd(rng);
     for (auto & x : qd) x = nd(rng);
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16), tv((size_t) D*cap16);
+    // tk holds 2*cap16 rows: the V-pass mirror rides [cap16, 2*cap16)
+    std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16), tv((size_t) D*cap16);
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kd.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
         llama_kvq_store::kvq_test_write_tile_row(vd.data() + (size_t) r*D, D, r, cap16, tk.data() + (size_t) cap16*D, tv.data());

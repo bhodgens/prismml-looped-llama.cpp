@@ -17,8 +17,9 @@ enum llama_kvq_tier {
 
 struct llama_kvq_params {
     bool     enabled = false;               // --kvq (default OFF; opt-in only)
+    bool     auto_bits = false;             // --kvq-bits auto (issue #83 L3; default OFF)
     int32_t  tier = LLAMA_KVQ_TIER_HOST;    // VRAM-only mode is the stage-1 bring-up (03)
-    int32_t  bits_k = 2, bits_v = 1;
+    int32_t  bits_k = 2, bits_v = 1;        // explicit = exact fixed bits; auto = the CAP
     int32_t  chunk_rows = 8192;             // frozen by 01 from C2
     int32_t  resident_cap = 4096;           // --kvq-resident-cap
     int32_t  n_sink = 4;                    // pinned attention sinks

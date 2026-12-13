@@ -418,7 +418,7 @@ extern "C" {
         // struct: fields arrive as scalars until the host tier (04) needs more.
         int32_t kvq_enabled;      // 0 = off (default), nonzero = --kvq
         int32_t kvq_tier;         // llama_kvq_tier value (default 2 = host)
-        int32_t kvq_bits_k;       // average K bits (default 2)
+        int32_t kvq_bits_k;       // average K bits (default 2); -1 = auto controller (issue #83)
         int32_t kvq_bits_v;       // average V bits (default 1)
         int32_t kvq_chunk_rows;   // rows per chunk (default 8192)
         int32_t kvq_resident_cap; // resident LRU rows (default 4096)
