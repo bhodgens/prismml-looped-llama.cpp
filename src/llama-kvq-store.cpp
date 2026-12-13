@@ -1009,7 +1009,13 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     // one device buffer per stream carries K, V and the gains of every layer.
     // Allocation failure degrades to the packed path (G9), never fatal: the op runs
     // the proven packed resident scan without the tiles.
+    // C3b gate: the tile write path has a known out-of-bounds (V rows past the
+    // tk16 plane end, gh #67 round 3 NO-GO), so the tiles stay OFF unless
+    // explicitly proven with LLAMA_KVQ_F16_TILES=1.
     cap16 = cap_tot + 1;
+    if (getenv("LLAMA_KVQ_F16_TILES") == nullptr) {
+        cap16 = 0;
+    }
     {
         const size_t n_lay = layers.size();
         ggml_init_params ip_t = { 2*ggml_tensor_overhead(), nullptr, true };
