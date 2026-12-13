@@ -164,6 +164,22 @@ distribution fits inside the anchor's step/inv basis to within the flip budget,
 the 0.263 table tax per delta plane collapses and thin deltas reach 1.031 b/v.
 This is a phase-4 measurement, not a phase-3 claim.
 
+Phase-4 measurement (32K, harness --resid-tab, /Users/caimlas/kvq-audit/
+loopres-phase4.md): STRICT reuse (anchor widths, zero new table bits) is
+rejected - the anchor's water-filling widths mis-size the rotated delta rows
+(top-1 0.9568, below the 0.97 absolute floor, and WORSE bits than the basis-
+reuse variant because payload rides the anchor allocation). The usable option
+is anchor-BASIS reuse with bits/step refit at the delta's own avg_bits: later
+planes land at 1.0361 b/v (the 1.031 row + a 0.005 refit-rows charge), T=3 sum
+3.8662 vs 4.3818 with per-plane tables. So the doc's 1.031 row becomes 1.036
+and the table is amended below.
+
+The bms-basis delta question (phase-3 gate) resolved the same way: with resid
+coding the anchor's per-block offsets are shared by the later planes and cancel
+in the difference, so they are stored once anchor-side (BMS cost halves for the
+looped group) and the G4-shape cell clears the F2-32K bar strictly (0.9813/612
+vs 0.9803/647); the 128K replay decides the ship claim.
+
 ### 4.4 Gating on #89 (why no impl leaf ships from this doc yet)
 
 - If #89 kills or defers the tier-2 host path (sync-staging / prefetch-inert
@@ -188,6 +204,13 @@ This is a phase-4 measurement, not a phase-3 claim.
 | G3 alias (1b/1b deltas), tables   | 4.382   | 1.461   | phase-3 cells decide |
 | G3 alias + anchor-table reuse     | 3.856   | 1.285   | phase-4 candidate  |
 | R3 alias + anchor-table reuse     | 4.856   | 1.619   | phase-4 candidate  |
+
+Phase-4 amendment (32K measured): anchor-table reuse ships as anchor-BASIS
+reuse with refit widths (0.005 b/v charge), so the reuse rows read 3.8662/1.2887
+(measured, P4T1 cell) - and the strict anchor-widths reading of the option is
+rejected (0.9568 top-1, below the floor). The bms-basis delta composes with no
+per-pass offset bits; the G4-shape bms cell measured 5.4106/1.8035 at 32K
+strict-clearing the F2-32K bar (0.9813/612).
 
 Bandwidth to Option-B-class fidelity at depth: 6-12x cheaper per looped plane if
 and only if the phase-3 depth cells hold. That is the flagship capacity-axis
