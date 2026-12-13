@@ -860,6 +860,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   kvq tier-2 quality == dense q8 quality on 12/12 executed-test problems; the only
   cost is speed.
 
+- CA-69 (step-9 run COMPLETE + final artifacts, 2026-12-12, step9-out3 on borg):
+  all 12 selected problems graded BOTH arms to completion (kvq 12/12 pass, q8 12/12
+  pass, delta 0, executed-tests grading, finish=stop on every problem, zero '3'-bursts
+  in 12/12 kvq reasoning channels at 126K). Band REPORT emitted per protocol:
+  parity-or-better within the one-problem band, INFO-ONLY at n=12 (< 20, gate-suite
+  s4.2) - reported with the shortfall, not padded. NOTE: the summary's PASS-RATE
+  line prints "0/20-format" because the harness divides by the 20-problem target at
+  n<20; the per-problem verdicts in requests/*.json are the real data (12/12 kvq,
+  12/12 q8). Integration step 9 CLOSED - the campaign's last unrun integration step
+  is now executed with artifacts.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
