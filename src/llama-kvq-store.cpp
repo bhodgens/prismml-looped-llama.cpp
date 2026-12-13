@@ -1582,7 +1582,6 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
     const bool    cut   = pf_scores(n_top, L);
 
     const uint32_t now = ++q.stamp;
-    const size_t   f0  = l.fetch.size();
 
     q.pf_stamp = now;
     for (int32_t g = 0; g < G; ++g) {
