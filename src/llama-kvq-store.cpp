@@ -1171,8 +1171,10 @@ void llama_kvq_store::reset_base() {
 // carries the write for all of them.
 void llama_kvq_store::refresh_tiles_from_ring(int32_t seq, int32_t p0, int32_t p1) {
     if (!tk16_all || p1 <= p0) {
+        LLAMA_LOG_INFO("%s: kvq tile refresh skip: tk %d p0 %d p1 %d\n", __func__, (int)(tk16_all!=nullptr), p0, p1);
         return;
     }
+    LLAMA_LOG_INFO("%s: kvq tile refresh [%d,%d)\n", __func__, p0, p1);
     layer & l = layers[0];
     layer_seq & q = ls(seq, l);
     const size_t nb1  = (size_t) G*ROW;
@@ -1740,6 +1742,8 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
             // join of the residency epoch: sinks + the resident rows published so
             // far; then every join refreshes the tail rows the ubatch just wrote.
             if (tk16_all) {
+                LLAMA_LOG_INFO("%s: kvq join tile block: layer idx %d, ub_hi %d, tk %d\n", __func__,
+                        (int) it->second.first, (int) ub_hi[0], (int)(tk16_all != nullptr));
                 layer_seq & ql = ls(ub_seq[0], l);
                 if (!ql.tiles_ok) {
                     std::vector<std::array<int32_t, 3>> rows;
