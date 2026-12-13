@@ -871,6 +871,26 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   12/12 q8). Integration step 9 CLOSED - the campaign's last unrun integration step
   is now executed with artifacts.
 
+- CA-70 (F16 TILES IMPLEMENTED + MERGED TO MAIN, 2026-12-12, commit 19ecb31a5,
+  14 files +881/-35, report .scratch/f16-tiles-report.md, design doc
+  .scratch/predecode-design.md, owner decision ask posted on #67 comment
+  7667048905): pre-decoded f16 resident tiles LANDED. Write path: tk16/tv16
+  shared tensors [D,cap16,G,n_layers] / [cap16,D,G,n_layers] written from the
+  pinned mirror in the measured WMMA fragment layout at fetch-join, sink
+  refresh, and issue_base; allocation failure degrades to packed (G9 rule).
+  Consumer: kvq-attn-wmma.cu (HIP/RDNA4-only) - WMMA replaces ONLY the resident
+  scan using the rev-2 validated feeds (A transposed, B direct, D=A*B, global
+  running max); coarse/tail/score stay proven SIMT; kvq_final untouched.
+  Dispatch: tile-carrying ATTN on a tile-ready HIP device swaps the resident
+  launch only; ships OFF behind KVQ_HIP_F16_TILES_PROVEN + tile-validity gate
+  until the R9700 e2e cell. CUDA/sm_70/dense paths untouched (bit-identity
+  contract). Tests: new test-kvq-f16tiles (tile-write 0/2048 mismatches, feed
+  emulation nmse 0.0, tile-call bitwise-identical to tile-free on CPU); kvq
+  ctest 8/8 on the merged tree (the quality-band gate was updated to main's
+  newer explicit-thresholds harness contract - branch-point drift, not a bug).
+  MEMORY: 256.6 MiB fixed at ship shape. The e2e GPU cell (gate flip + nmse
+  cell + clean-card timing) is the remaining GO proof for the port.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
