@@ -765,6 +765,8 @@ llama_kvq_store::~llama_kvq_store() {
             __func__, (long long) stat_pf_placed, (long long) stat_pf,
             (long long) stat_rows, (long long) stat_fit,
             (long long) stat_tile_rows, (long long) stat_tile_stale);
+    LLAMA_LOG_INFO("%s: adaptive stats: chunks_refitted=%lld bms_gate_on=%lld bms_gate_off=%lld\n",
+            __func__, (long long) stat_refit, (long long) stat_bms_on, (long long) stat_bms_off);
     // shutdown order (CA-16): worker joined before the pool thread, then the
     // copy/base streams synchronize, then the buffers release in declaration order
     work.reset();
@@ -1999,6 +2001,7 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     const bool prof = getenv("LLAMA_KVQ_FIT_PROFILE") != nullptr; // gh #64 phase histogram
     const int32_t c0 = q.n_coarse/n_crow, c1 = bound/n_crow;
     pub_pages.assign(q.page_tab.begin() + c0, q.page_tab.begin() + c1);
+    pub_c0 = c0;
     pub_seq = seq;
 
     for (auto & l : layers) {
@@ -2055,10 +2058,22 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
 // its own tab slot + code rows, so the fan is bit-exact against the serial order
 // (unit cell T17); n_coarse - the bound the graphs read - only moves in
 // finish_publish, after every section of the page is on the device.
+// adaptive bits (issues #81/#82): the schedule rate is a pure function of the
+// chunk index (sink / window / aged), the re-fit decision of the unit's own
+// frob + the atomic budget - no wall-clock input, so the codes stay a function
+// of the cache contents only (same input, same codes, any thread count).
 void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof, std::atomic<bool> & fit_ok) {
     const int32_t n_work = (int32_t) layers.size()*G*2;
+    const kvq_adaptive_cfg ad = kvq_adaptive_cfg_parse();
+    std::atomic<int32_t> refit_left{ ad.refit_budget }; // the publish re-fit budget
+    std::atomic<int32_t> n_refit{ 0 };
+    std::atomic<int32_t> n_bms_on{ 0 };
+    std::atomic<int32_t> n_bms_off{ 0 };
     for (size_t ci = 0; ci < pub_pages.size(); ++ci) {
         const int32_t page = pub_pages[ci];
+        const int32_t chunk_ci = (int32_t) ci + pub_c0;
+        const int32_t cls = ad.on ? kvq_adaptive_class(chunk_ci, pub_c0, pub_c0 + (int32_t) pub_pages.size(), ad) : 2;
+        const float rate  = ad.on ? kvq_adaptive_rate(cls, ad) : 1.0f;
         kvq_test_fan_units(n_work, std::max(nth, 1), [&](int32_t w) {
             const int32_t g    = (w/2) % G;
             const int32_t is_v = w % 2;
@@ -2069,11 +2084,43 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             uint8_t * dst = (is_v ? pages->vc_ptr(page, (int32_t) l.li) : pages->kc_ptr(page, (int32_t) l.li))
                 + (size_t) g*n_crow*row_b;
             double local[6];
+            float frob = 0.0f;
+            // the re-fit decision (issue #82): only sub-base-rate units can
+            // re-fit (the re-fit climbs back to the base bits); the budget slot
+            // is reserved before the fit and consumed only on a trigger
+            const bool want_gate = ad.on && ad.frob_thresh > 0.0f && rate < 1.0f;
+            float   thr = 0.0f;
+            int32_t pre = 0;
+            if (want_gate) {
+                pre = refit_left.load(std::memory_order_relaxed);
+                while (pre > 0 &&
+                       !refit_left.compare_exchange_weak(pre, pre - 1, std::memory_order_relaxed)) {}
+                thr = pre > 0 ? ad.frob_thresh : 0.0f;
+            }
             if (!kvq_test_fit_unit(rows, g, is_v, n_crow, (int32_t) D, ROW,
                         nwk, nwv_row, is_v ? (float) params.bits_v : (float) params.bits_k,
-                        tab_row, dst, prof ? local : nullptr)) {
+                        tab_row, dst, prof ? local : nullptr, rate, thr, &frob)) {
+                if (thr > 0.0f) {
+                    refit_left.fetch_add(1, std::memory_order_relaxed); // slot back
+                }
                 fit_ok = false;
                 return;
+            }
+            if (thr > 0.0f) {
+                if (frob <= ad.frob_thresh) {
+                    refit_left.fetch_add(1, std::memory_order_relaxed); // no trigger: slot back
+                } else {
+                    n_refit.fetch_add(1, std::memory_order_relaxed);
+                    LLAMA_LOG_INFO("kvq: adaptive re-fit chunk %d (%s, g %d, %s): frob %.4f > %.4f, refit at base bits\n",
+                            chunk_ci, cls == 0 ? "sink" : (cls == 1 ? "window" : "aged"), g,
+                            is_v ? "V" : "K", frob, ad.frob_thresh);
+                }
+            }
+            if (ad.on && ad.bms_gate) {
+                // BMS gating (issue #82 item 2): K-only, skip when the fit is
+                // fine (the V1 gain split covers V means; the +0.254 b/v cost
+                // only pays where the frob says the coder needs the mean)
+                (is_v == 0 && frob > ad.frob_thresh ? n_bms_on : n_bms_off).fetch_add(1, std::memory_order_relaxed);
             }
             if (prof) {
                 for (int i = 0; i < 6; i++) {
@@ -2094,6 +2141,14 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
             ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
         }
+    }
+    if (ad.on) {
+        stat_refit  += n_refit.load(std::memory_order_relaxed);
+        stat_bms_on += n_bms_on.load(std::memory_order_relaxed);
+        stat_bms_off+= n_bms_off.load(std::memory_order_relaxed);
+        LLAMA_LOG_INFO("kvq: adaptive: %d chunk(s), schedule sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, re-fits %d, budget left %d\n",
+                (int32_t) pub_pages.size(), ad.sink_rate, ad.window_rate, ad.aged_rate, ad.window_chunks,
+                ad.frob_thresh, n_refit.load(std::memory_order_relaxed), refit_left.load(std::memory_order_relaxed));
     }
 }
 
