@@ -19,6 +19,7 @@
 // CUDA never compiles the device bodies (NO_DEVICE_CODE stubs); the sm_70 and Ampere
 // paths are untouched.
 
+#pragma once
 // kvq-attn-wmma.cuh - HIP/RDMA4 WMMA resident-tile kernel + the tile launcher policy
 // for the kvq packed attention (issue #67 round 3). Textually included by
 // kvq-coarse-sm70.cu after kvq-attn-launch.cuh (the shared op body and kvq_args live
@@ -26,7 +27,6 @@
 // WMMA kernel compiles to stubs and the tile policy aborts if ever dispatched.
 #ifndef KVQ_ATTN_WMMA_CUH
 #define KVQ_ATTN_WMMA_CUH
-
 #include "kvq-attn.cuh"
 #include "kvq-attn-launch.cuh"
 

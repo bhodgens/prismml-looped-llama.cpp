@@ -1014,7 +1014,13 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     // one device buffer per stream carries K, V and the gains of every layer.
     // Allocation failure degrades to the packed path (G9), never fatal: the op runs
     // the proven packed resident scan without the tiles.
+    // C3b gate: the tile write path has a known out-of-bounds (V rows past the
+    // tk16 plane end, gh #67 round 3 NO-GO), so the tiles stay OFF unless
+    // explicitly proven with LLAMA_KVQ_F16_TILES=1.
     cap16 = cap_tot + 1;
+    if (getenv("LLAMA_KVQ_F16_TILES") == nullptr) {
+        cap16 = 0;
+    }
     {
         const size_t n_lay = layers.size();
         ggml_init_params ip_t = { 2*ggml_tensor_overhead(), nullptr, true };
@@ -2322,12 +2328,20 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         const auto it_t = il_t >= 0 ? layer_of_il.find(il_t) : layer_of_il.end();
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
             layer & lt = layers[it_t->second];
-            // gh #109: an anchor emitted in an earlier graph whose callback was
-            // dropped by a graph rebuild leaves l.pending set (the join copy
-            // callback never ran). Re-emitting while pending trips the ONE
-            // in-flight assert in the KIND_PREFETCH callback, so join first.
+            // gh #109/#100: an anchor emitted in an earlier graph whose callback
+            // was dropped by a graph rebuild leaves lt pending AND its plan
+            // committed (place() ran at callback time). wait() alone clears
+            // pending but leaves the fetched rows in ridx/res, so the re-placed
+            // anchor double-holds them. Complete the prefetch host-side (the
+            // drop() contract) before re-placing.
             if (lt.pending) {
                 wait(lt);
+                work->mark_joined(lt);
+                work->wait_mirror(lt);
+                for (const auto & f : lt.fetch) {
+                    layer::forget(ls(ub_seq[f.st], lt), f.g, f.slot, cap_tot, n_bmw);
+                }
+                lt.fetch.clear();
             }
             layer_tensors & tt = lt.t;
             // the node is built in THIS call's ctx; the anchor gates on the local
