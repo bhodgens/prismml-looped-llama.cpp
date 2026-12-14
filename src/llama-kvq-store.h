@@ -1026,6 +1026,15 @@ private:
     // or declined allocation (the tile path degrades to the packed path, G9)
     ggml_context_ptr        ctx_tiles;
     ggml_backend_buffer_ptr buf_tiles;
+    // CPU-side staging copy of [tk16_all; tv16_all], uploaded with tensor_set after
+    // each publish tile decode (direct pinned-host writes fault on the R9700)
+    std::unique_ptr<uint8_t[]> tiles_stage;
+
+    // staging slice bases (null while the tiles are off): the CPU tile writers
+    // decode into these, then tile_upload layers the staging copy to the device
+    ggml_fp16_t * stage_tk()  const { return tiles_stage ? (ggml_fp16_t *) tiles_stage.get() : nullptr; }
+    ggml_fp16_t * stage_tv()  const { return tiles_stage ? (ggml_fp16_t *) (tiles_stage.get() + ggml_nbytes(tk16_all)) : nullptr; }
+    const ggml_backend_buffer_t tiles_dev() const { return buf_tiles.get(); }
     ggml_tensor *           tk16_all = nullptr; // f16 [D, cap16, G, n_layers]
     ggml_tensor *           tv16_all = nullptr; // f16 [cap16, D, G, n_layers]
     int32_t                 cap16    = 0;       // tile rows of tk16 (cap_tot + 1: the V gain row)
@@ -1179,6 +1188,8 @@ private:
     // issue #67 round 3: the f16 tiles of the resident rows (publish) and of the
     // freshly fetched rows (join); rows lists the slot/row pairs to write
     void write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh);
+    // upload one layer's staging tile slices to the device tiles (gh #67 round 3)
+    void tile_upload(layer & l);
     // ring-mode JOIN: decode the just-written ring rows [p0, p1) into the tiles
     // (their mirror cells are refreshed first, the dequant source of the tiles)
     void refresh_tiles_from_ring(int32_t seq, int32_t p0, int32_t p1);
