@@ -138,21 +138,25 @@ public:
     // one decoded row (x, f32, D values) into the K tile (row-major) and the V tile
     // (dim-major) of the same slot. The layouts are the WMMA feed layouts of
     // ggml/src/ggml-cuda/kvq-attn-wmma.cu. cap16 is the tile row count of tk16
-    // (cap_tot + 1: the V gain words live at row cap16).
+    // (cap_tot + 1: cap_tot K rows + the V gain row at cap16 - 1). tk16 may be
+    // null: V rows live only in the dim-major tile (the kernel reads V from tv16).
     static void kvq_test_write_tile_row(const float * x, int32_t D, int32_t slot,
             int32_t cap16, ggml_fp16_t * tk16, ggml_fp16_t * tv16) {
-        ggml_fp16_t * rk = tk16 + (size_t) slot*D;
-        for (int32_t i = 0; i < D; i++) {
-            rk[i] = ggml_fp32_to_fp16(x[i]);
+        if (tk16) {
+            ggml_fp16_t * rk = tk16 + (size_t) slot*D;
+            for (int32_t i = 0; i < D; i++) {
+                rk[i] = ggml_fp32_to_fp16(x[i]);
+            }
         }
         for (int32_t i = 0; i < D; i++) {
-            tv16[(size_t) i*cap16 + slot] = rk[i]; // same value, dim-major
+            tv16[(size_t) i*cap16 + slot] = ggml_fp32_to_fp16(x[i]); // dim-major
         }
     }
 
-    // the V gain word of one slot (the publish writes it from the V row scale)
+    // the V gain word of one slot (the publish writes it from the V row scale);
+    // the gain row is the last tile row of the tk16 plane (index cap16 - 1)
     static void kvq_test_write_tile_gain(int32_t D, float gain, int32_t slot, int32_t cap16, ggml_fp16_t * tk16) {
-        tk16[(size_t) cap16*D + slot] = ggml_fp32_to_fp16(gain);
+        tk16[(size_t) (cap16 - 1)*D + slot] = ggml_fp32_to_fp16(gain);
     }
 
     // one resident row pair (K then V q8_0, the mirror layout) into the tiles of
@@ -164,7 +168,9 @@ public:
         kvq_test_dequant_row(mk, D, x);
         kvq_test_write_tile_row(x, D, slot, cap16, tk16, tv16);
         kvq_test_dequant_row(mv, D, x);
-        kvq_test_write_tile_row(x, D, slot, cap16, tk16 + (size_t) cap16*D, tv16);
+        // the V row lands only in the dim-major tv16 tile (tk16 holds the K rows
+        // and the single gain row; a K-side V write here overruns the slice, gh #67)
+        kvq_test_write_tile_row(x, D, slot, cap16, nullptr, tv16);
         // the V gain word: the f16 d of the first q8_0 block of the V row
         const float gain = ggml_fp16_to_fp32(*(const ggml_fp16_t *) mv);
         kvq_test_write_tile_gain(D, gain, slot, cap16, tk16);
