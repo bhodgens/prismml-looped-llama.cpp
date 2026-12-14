@@ -431,7 +431,8 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
         int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
         size_t host_max_bytes, size_t host_keep_bytes,
-        const std::vector<int32_t> & layer_order) :
+        const std::vector<int32_t> & layer_order,
+        int32_t loopres_planes, int32_t loopres_bits_k, int32_t loopres_bits_v) :
     n_rows_(n_rows), n_crow(n_chunk_rows),
     D(head_dim), ROW((size_t) (head_dim/32)*34), TAB_SLOT((size_t) head_dim*head_dim + (size_t) 3*head_dim*sizeof(float)) {
     if (D != 128 && D != 256) {
@@ -462,6 +463,18 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
+    // #68 loopres: clamp the delta bits into the anchor grid (the alloc_bits
+    // max_bits cap keeps a delta row inside the anchor word budget); 0 = off
+    if (loopres_planes < 0 || loopres_bits_k < 1 || loopres_bits_v < 1) {
+        loopres_planes = 0;
+    }
+    if (loopres_planes > 0) {
+        n_delta = loopres_planes;
+        lrk     = loopres_bits_k;
+        lrv     = loopres_bits_v;
+        nwdk    = (loopres_bits_k*(int32_t) D + 31)/32;
+        nwvd    = (loopres_bits_v*(int32_t) D + 31)/32; // +1 gain word per V row below
+    }
     cap       = resident_cap;
     cap_tot   = n_sink + cap + 1;
     n_bmw     = (n_rows + 63)/64;
@@ -647,6 +660,12 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         pl.vc_row    = layers[0].t.vc->nb[1];
         pl.tab_slot  = layers[0].t.tab->nb[1];
         GGML_ASSERT(pl.tab_slot == TAB_SLOT && TAB_SLOT % sizeof(float) == 0);
+        if (n_delta > 0) { // #68 loopres delta sections of the page
+            pl.n_delta    = n_delta;
+            pl.dk_row     = (size_t) nwdk*sizeof(int32_t);
+            pl.dv_row     = (size_t) (nwvd + 1)*sizeof(int32_t); // + the f16 gain word
+            pl.refit_slot = (size_t) D*sizeof(float) + (size_t) D; // step f32[D] + bits byte[D]
+        }
         pages.reset(new llama_kvq_pool(buft_host, pl, n_pg, false, host_max_bytes, host_keep_bytes));
         for (auto & q : seqs) {
             q.page_tab.assign(n_chunk, -1);
@@ -1963,6 +1982,38 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
         LLAMA_LOG_INFO("kvq: fit phase thread-us (all units): dequant %.0f cov %.0f eigh-fit %.0f vshape %.0f bits %.0f encode %.0f\n",
                 tot[0], tot[1], tot[2], tot[3], tot[4], tot[5]);
     }
+}
+
+// #68 loopres: the later-pass delta plane of one unit of one page chunk (the
+// anchor bytes were published first; the refit + pack here is bit-exact against
+// the CPU oracle cells, same inline encode as the anchor publish).
+bool llama_kvq_store::publish_loopres_plane(int32_t seq, int32_t il, int32_t g, bool is_v,
+        int32_t p, int32_t c, const float * x, const llama_kvq_table & anchor_t) {
+    if (!is_enabled || n_delta <= 0 || p >= n_delta) {
+        return false;
+    }
+    const auto it = layer_of_il.find(il);
+    if (it == layer_of_il.end() || c < 0 || c >= n_chunk) {
+        return false;
+    }
+    const int32_t pg = seqs[seq].page_tab[c];
+    if (pg < 0) {
+        return false; // no page of the chunk: the anchor is not published
+    }
+    const size_t li = it->second;
+    // L3 anchor rows: decode of the anchor's packed rows through the anchor
+    // table (the decoder-visible reconstruction: anchor_hat = dequant(anchor)).
+    const int32_t C = pages->rows(pg);
+    std::vector<float> hat((size_t) C*D);
+    const int32_t naw = is_v ? nwv_row : nwk;
+    for (int32_t r = 0; r < C; r++) {
+        const int32_t * w = (const int32_t *) hcode_ptr(seq, li, is_v, g, c*n_crow + r);
+        kvq_test_decode_row(anchor_t, w, is_v ? naw - 1 : naw, hat.data() + (size_t) r*D);
+    }
+    uint8_t * dst  = dcode_ptr(seq, li, is_v, p, g, c*n_crow); // row 0 of the chunk (shared row index)
+    uint8_t * refit = pages->dtab_ptr(pg, (int32_t) li) + ((size_t) (2*g + is_v)*n_delta + p)*pages->get_layout().refit_slot;
+    return kvq_test_fit_delta_plane(anchor_t, x, hat.data(), C, (int32_t) D, is_v,
+            is_v ? (float) lrv : (float) lrk, is_v ? nwvd : nwdk, dst, refit, nullptr);
 }
 
 // decode thread: wait for the worker's publish and apply it

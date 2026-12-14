@@ -48,6 +48,13 @@ LLAMA_API bool llama_kvq_fit_cov(llama_kvq_table & t, const float * mu, const do
 // bits (reverse water-filling of sigma^2) and step from sigma
 LLAMA_API void llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits);
 
+// #68 phase 4 anchor-BASIS reuse (loopres delta planes): t takes base's mu/fwd/inv
+// (the fit basis), its bits/step are refit at the delta rows' own variances and
+// avg_bits; is_v rows get the two-pass gain split on the reused basis. Mirrors the
+// sim kvq_ref_fit_reuse; x is n_tok rows of n floats (the delta rows).
+LLAMA_API bool llama_kvq_fit_reuse(llama_kvq_table & t, const llama_kvq_table & base, const float * x,
+                                   int64_t n_tok, float avg_bits, bool is_v);
+
 // perm[c] = codec component at packed position c: bits descending, ties by codec component
 LLAMA_API std::vector<int32_t> llama_kvq_pack_perm(const llama_kvq_table & t);
 

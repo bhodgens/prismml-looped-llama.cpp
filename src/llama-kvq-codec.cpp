@@ -599,6 +599,71 @@ void llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits) {
     }
 }
 
+// #68 phase 4: the anchor-BASIS reuse fit of the loopres delta planes (see header)
+bool llama_kvq_fit_reuse(llama_kvq_table & t, const llama_kvq_table & base, const float * x,
+        int64_t n_tok, float avg_bits, bool is_v) {
+    if (n_tok < 1 || base.n < 1 || (size_t) base.n*base.n != base.fwd.size()) {
+        return false;
+    }
+    const int n = base.n;
+    t     = base;
+    t.is_v = is_v;
+    std::vector<float> y((size_t) n_tok*n);
+    for (int64_t r = 0; r < n_tok; r++) {
+        const float * xr = x + (size_t) r*n;
+        float *       yr = y.data() + (size_t) r*n;
+        for (int c = 0; c < n; c++) {
+            yr[c] = 0.0f;
+        }
+        for (int i = 0; i < n; i++) {
+            const double xi = (double) xr[i] - base.mu[i];
+            for (int c = 0; c < n; c++) {
+                yr[c] += (float) (xi*base.fwd[(size_t) i*n + c]);
+            }
+        }
+    }
+    std::vector<double> var(n, 0.0);
+    if (is_v) {
+        // gain split on the reused basis, same two-pass shape as the sim refit
+        double den = 0.0;
+        for (int c = 0; c < n; c++) {
+            den += (double) base.sigma[c]*base.sigma[c];
+        }
+        for (int64_t r = 0; r < n_tok; r++) {
+            const float * yr = y.data() + (size_t) r*n;
+            double ss = 0.0;
+            for (int c = 0; c < n; c++) {
+                ss += (double) yr[c]*yr[c];
+            }
+            const float g = (float) std::sqrt(ss/den) + 1e-8f;
+            for (int c = 0; c < n; c++) {
+                const float v = yr[c]/g;
+                var[c] += (double) v*v;
+            }
+        }
+        t.gain_den = (float) den;
+        for (int c = 0; c < n; c++) {
+            var[c] /= (double) n_tok;
+        }
+    } else {
+        for (int64_t r = 0; r < n_tok; r++) {
+            const float * yr = y.data() + (size_t) r*n;
+            for (int c = 0; c < n; c++) {
+                var[c] += (double) yr[c]*yr[c];
+            }
+        }
+        for (int c = 0; c < n; c++) {
+            var[c] /= (double) n_tok;
+        }
+    }
+    t.bits = llama_kvq_alloc_bits(var, avg_bits);
+    t.step.resize(n);
+    for (int c = 0; c < n; c++) {
+        t.step[c] = kvq_gauss_step[t.bits[c]]*(float) std::sqrt(std::max(var[c], 1e-30));
+    }
+    return true;
+}
+
 // ---- pack functions (llama-kvq-pack.h contract; the vendor snapshot ships
 // ---- the header only, the bodies follow the documented C2 layout) ----
 

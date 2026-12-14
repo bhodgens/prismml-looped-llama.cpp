@@ -351,6 +351,9 @@ llama_context::llama_context(
     cparams.kvq.lead         = params.kvq_lead;
     cparams.kvq.prefetch_n   = params.kvq_prefetch_n;
     cparams.kvq.max_batch    = params.kvq_max_batch;
+    cparams.kvq.loopres_planes = params.kvq_loopres_planes;
+    cparams.kvq.loopres_bits_k = params.kvq_loopres_bits_k;
+    cparams.kvq.loopres_bits_v = params.kvq_loopres_bits_v;
 
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
@@ -841,10 +844,13 @@ void llama_context::kvq_store_init() {
     }
 
     const int32_t D = model.hparams.n_embd_head_k();
+    // #68 loopres: LLAMA_KVQ_LOOPRES=0 and unset flag both mean planes = 0
+    const int32_t lr_planes = llama_kvq_loopres_active(cparams.kvq);
     try {
         kvq_store.reset(new llama_kvq_store(*kv, D, (int32_t) kv->get_size(),
                 cparams.kvq.chunk_rows, cparams.kvq.bits_k, cparams.kvq.bits_v,
-                cparams.kvq.resident_cap, cparams.kvq.n_sink, -1));
+                cparams.kvq.resident_cap, cparams.kvq.n_sink, -1,
+                0, 0, {}, lr_planes, cparams.kvq.loopres_bits_k, cparams.kvq.loopres_bits_v));
     } catch (const std::exception & e) {
         LLAMA_LOG_WARN("%s: kvq: store refused: %s, staying dense\n", __func__, e.what());
         kvq_store.reset();
@@ -4762,6 +4768,9 @@ llama_context_params llama_context_default_params() {
         /*.kvq_lead                    =*/ 2,
         /*.kvq_prefetch_n              =*/ 1024,
         /*.kvq_max_batch               =*/ 8,
+        /*.kvq_loopres_planes          =*/ 0,   // #68 loopres: default OFF
+        /*.kvq_loopres_bits_k          =*/ 0,
+        /*.kvq_loopres_bits_v          =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

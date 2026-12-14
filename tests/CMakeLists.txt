@@ -497,7 +497,7 @@ set_source_files_properties(test-kvq-fidelity.cpp PROPERTIES COMPILE_OPTIONS "-W
 # line until the orchestrator appends llama-kvq-store.cpp/llama-kvq-pool.cpp to
 # LLAMA_CORE_SOURCES (CA-4; store.cpp needs a GPU ring cache, so only the pool
 # TU links here).
-llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp
+llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp ../src/llama-kvq-codec.cpp
     LABEL kvq LINK llama-common)
 target_include_directories(test-kvq-store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
