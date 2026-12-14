@@ -1341,10 +1341,7 @@ void llama_kvq_store::tile_upload(layer & l) {
     if (!tiles_stage || !buf_tiles) {
         return;
     }
-    const size_t slice = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
-    const size_t off   = (size_t) l.li*slice;
-    ggml_backend_tensor_set(l.t.tk16, tiles_stage.get() + off,              off, slice);
-    ggml_backend_tensor_set(l.t.tv16, tiles_stage.get() + ggml_nbytes(tk16_all) + off, off, slice);
+    kvq_test_tile_upload(l.t.tk16, l.t.tv16, tiles_stage.get(), l.li, G, cap16, D);
 }
 
 void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t bu) {

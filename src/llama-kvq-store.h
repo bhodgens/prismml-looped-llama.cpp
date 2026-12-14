@@ -232,6 +232,18 @@ public:
         return n;
     }
 
+    // one layer's staging tile slices -> the device tiles; the copy tile_upload
+    // runs, static so the CPU test compiles the exact arithmetic (no drift)
+    static void kvq_test_tile_upload(ggml_tensor * tk16, ggml_tensor * tv16,
+            const uint8_t * stage, int32_t li, int32_t G, int32_t cap16, int64_t D) {
+        const size_t slice = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+        const size_t off   = (size_t) li*slice;
+        GGML_ASSERT(off + slice <= ggml_nbytes(tk16));
+        GGML_ASSERT(off + slice <= ggml_nbytes(tv16));
+        ggml_backend_tensor_set(tk16, stage + off, off, slice);
+        ggml_backend_tensor_set(tv16, stage + ggml_nbytes(tk16) + off, off, slice);
+    }
+
     // T=1 residency unit-test hooks, static inline: the CPU test binary and the
     // publish pass compile the SAME code, no drift. encode_row is one f32 row
     // into C2 packed words (+ the f16 gain word for V); fit_encode is the whole

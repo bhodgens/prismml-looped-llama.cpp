@@ -436,6 +436,80 @@ static void test_fallback_equivalence() {
     ggml_backend_free(cpu);
 }
 
+// ---- cell 4: store-level tile invariants (the R9700 tv16 bug class) ----
+// (1) the ctx allocator must place the tile tensors inside their buffer
+// allocation (gh #67 round 3: tv16 landed one byte past the mapping end),
+// (2) the staging -> device upload (tile_upload) copies the exact staging
+// bytes of the layer slice, nothing else.
+static void test_store_tile_invariants() {
+    printf("T23: store tile invariants (buffer bounds + staging upload)\n");
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(cpu != nullptr, "cpu backend");
+
+    const int32_t D = 256, C = 8, G = 2, NL = 3, cap16 = C + 1;
+    const size_t tk_b  = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+    const size_t tk_nb = (size_t) NL*tk_b;
+
+    // the same allocation shape the store's enable() runs: two tile tensors
+    // over one ctx, one buffer from the ctx allocator
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    CHECK(ctx != nullptr, "tiles ctx");
+    ggml_tensor * tk16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap16, G, NL);
+    ggml_tensor * tv16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, cap16, D, G, NL);
+    ggml_set_name(tk16, "kvq_tk16");
+    ggml_set_name(tv16, "kvq_tv16");
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_get_default_buffer_type(cpu));
+    CHECK(buf != nullptr, "tile buffer");
+
+    // (1) every tile data pointer + its full extent inside the buffer
+    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
+    const size_t size    = ggml_backend_buffer_get_size(buf);
+    for (const ggml_tensor * t : { tk16, tv16 }) {
+        const uint8_t * d = (const uint8_t *) t->data;
+        printf("  %s: extent [%p, %p) of buffer %p + %zu\n", ggml_get_name(t),
+                (const void *) d, (const void *) (d + ggml_nbytes(t)), (const void *) base, size);
+        CHECK(d >= base && d + ggml_nbytes(t) <= base + size,
+                "%s data extent inside its buffer allocation (tv16 OOB bug class)", ggml_get_name(t));
+    }
+    CHECK(ggml_nbytes(tk16) == tk_nb, "tk16 plane bytes");
+
+    // (2) the tile_upload copy: zero the device tensors, poison one layer's
+    // staging slices, upload, read back - exact bytes inside the slice,
+    // zeros outside it (the upload touches only that layer's window)
+    const std::vector<uint8_t> zeros(tk_nb, 0);
+    ggml_backend_tensor_set(tk16, zeros.data(), 0, tk_nb);
+    ggml_backend_tensor_set(tv16, zeros.data(), 0, tk_nb);
+
+    std::vector<uint8_t> stage(2*tk_nb, 0);
+    std::mt19937 rng(2367);
+    std::vector<uint8_t> kslice(tk_b), vslice(tk_b);
+    for (auto & b : kslice) b = (uint8_t) (rng() % 256);
+    for (auto & b : vslice) b = (uint8_t) (rng() % 256);
+    const int32_t li = 1;
+    const size_t off = (size_t) li*tk_b;
+    memcpy(stage.data() + off, kslice.data(), tk_b);
+    memcpy(stage.data() + tk_nb + off, vslice.data(), tk_b);
+
+    llama_kvq_store::kvq_test_tile_upload(tk16, tv16, stage.data(), li, G, cap16, D);
+
+    std::vector<uint8_t> got_k(ggml_nbytes(tk16), 0), got_v(ggml_nbytes(tv16), 0);
+    ggml_backend_tensor_get(tk16, got_k.data(), 0, got_k.size());
+    ggml_backend_tensor_get(tv16, got_v.data(), 0, got_v.size());
+    CHECK(memcmp(got_k.data() + off, kslice.data(), tk_b) == 0,
+            "tk16 layer slice equals the staging K bytes");
+    CHECK(memcmp(got_v.data() + off, vslice.data(), tk_b) == 0,
+            "tv16 layer slice equals the staging V bytes");
+    int stray = 0;
+    for (size_t i = 0; i < got_k.size(); ++i) stray += (i < off || i >= off + tk_b) && got_k[i] != 0;
+    for (size_t i = 0; i < got_v.size(); ++i) stray += (i < off || i >= off + tk_b) && got_v[i] != 0;
+    CHECK(stray == 0, "the upload touches only the layer slice");
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+}
+
 int main() {
     printf("== kvq f16 resident tiles (issue #67 round 3) ==\n");
     test_tile_write();
@@ -443,6 +517,7 @@ int main() {
     test_tile_publish_write();
     test_tile_wmma_feeds();
     test_fallback_equivalence();
+    test_store_tile_invariants();
     if (g_fail > 0) {
         printf("== %d checks failed ==\n", g_fail);
         return 1;
