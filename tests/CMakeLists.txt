@@ -488,6 +488,9 @@ if (Python3_Interpreter_FOUND)
         "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}")
     add_dependencies(test-looped-lora looped-lora-fixtures)
 
+    # gh88: graph-node dump tool (not a test; run manually with LLAMA_DOT_DUMP)
+    llama_build(test-gh88-dump.cpp)
+
     # issue #21: staged-hidden MTP draft on the looped graph
     llama_build_and_test(test-looped-mtp.cpp LABEL behavior ARGS "${LOOPMTP}")
     add_dependencies(test-looped-mtp looped-lora-fixtures)
