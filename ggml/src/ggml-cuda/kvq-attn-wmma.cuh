@@ -30,7 +30,9 @@
 #include "kvq-attn-launch.cuh"
 
 // RDNA4 w32 only (CA-12: the RDNA3 builtin fails to compile for gfx1201)
-#if defined(GGML_USE_HIP) && defined(RDNA4)
+// gfx1201 (R9700) is RDNA4: the compiler defines __gfx1201__ for that target.
+// (the old `defined(RDNA4)` gate never fired - nothing defines RDNA4 in this build.)
+#if defined(GGML_USE_HIP) && defined(__gfx1201__)
 #define KVQ_TILE_WMMA_AVAILABLE 1
 #else
 #define KVQ_TILE_WMMA_AVAILABLE 0
