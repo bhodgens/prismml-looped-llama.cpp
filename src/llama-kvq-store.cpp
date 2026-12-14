@@ -520,6 +520,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         ids = keep;
         loopres_span  = span;
         loopres_nphys = geom.n_phys;
+        loopres_start = geom.start;
     }
 
     const auto & cells = kv.get_cells(0);
@@ -2009,8 +2010,10 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
         if (!fit_ok) {
             return;
         }
-        // one upload per layer of the whole page: kc, vc, tab (blocking set:
-        // the same call poll made; stream-free, no race with join paths)
+        // one upload per layer of the whole page: kc, vc, tab + the loopres
+        // delta sections when the mode is on (blocking set: the same call poll
+        // made; stream-free, no race with join paths). n_coarse moves only in
+        // finish_publish, so no graph reads a half-uploaded page.
         for (auto & l : layers) {
             const size_t kc_b  = (size_t) G*n_crow*nwk*sizeof(int32_t);
             const size_t vc_b  = (size_t) G*n_crow*nwv_row*sizeof(int32_t);
@@ -2018,6 +2021,16 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             ggml_backend_tensor_set(l.t.kc,  pages->kc_ptr(page, (int32_t) l.li),  (size_t) page*kc_b,  kc_b);
             ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
             ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
+            if (n_delta > 0) {
+                const size_t dkc_b = (size_t) G*n_crow*nwdk*sizeof(int32_t);
+                const size_t dvc_b = (size_t) G*n_crow*(nwvd + 1)*sizeof(int32_t);
+                for (int32_t p = 0; p < n_delta; ++p) {
+                    ggml_backend_tensor_set(l.t.dkc[p], pages->dk_ptr(page, (int32_t) l.li, p), (size_t) page*dkc_b, dkc_b);
+                    ggml_backend_tensor_set(l.t.dvc[p], pages->dv_ptr(page, (int32_t) l.li, p), (size_t) page*dvc_b, dvc_b);
+                }
+                const size_t dtab_b = (size_t) 2*G*n_delta*pages->get_layout().refit_slot;
+                ggml_backend_tensor_set(l.t.dtab, pages->dtab_ptr(page, (int32_t) l.li), (size_t) page*dtab_b, dtab_b);
+            }
         }
     }
 }
@@ -2189,8 +2202,27 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
     ggml_tensor * pt    = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
 
+    // #68 loopres (design 4.3): a virtual pass slot il in [n_phys, n_phys +
+    // span*planes) maps to its anchor's layer tensors + the delta plane p; the
+    // node reads anchor codes + delta_p codes and reconstructs the row in-kernel
+    ggml_tensor * dk_p = nullptr;
+    ggml_tensor * dv_p = nullptr;
+    int lr_mode = GGML_KVQ_ATTN;
+    if (n_delta > 0 && il >= loopres_nphys && il < loopres_nphys + loopres_span*n_delta) {
+        const int32_t rel = il - loopres_nphys;
+        const int32_t plane = rel/loopres_span; // 0-based delta appendix
+        layer & la = layers[layer_of_il.at(loopres_start + rel%loopres_span)];
+        dk_p = la.t.dkc[plane]; // [nwdk, n_crow, G, n_pg] as built
+        dv_p = la.t.dvc[plane]; // [nwvd + 1, n_crow, G, n_pg] (f16 gain word last)
+        lr_mode = GGML_KVQ_ATTN | GGML_KVQ_LOOPRES | (plane << 10);
+        out.attn = ggml_kvq_attn(ctx, in.q, la.t.kc, la.t.vc, la.t.tab, pt, ktail, vtail, la.t.rkv, ridx, in.kq_mask,
+                in.scale, (int) n_coarse_cur, n_crow, lr_mode, dk_p, dv_p, la.t.dtab);
+        ggml_format_name(out.attn, "kvq_attn-%d-p%d", il, plane);
+        return out;
+    }
+
     out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
-            in.scale, (int) n_coarse_cur, n_crow, GGML_KVQ_ATTN);
+            in.scale, (int) n_coarse_cur, n_crow, lr_mode, nullptr, nullptr, nullptr);
     ggml_format_name(out.attn, "kvq_attn-%d", il);
     return out;
 }

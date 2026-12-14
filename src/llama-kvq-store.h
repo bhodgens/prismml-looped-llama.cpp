@@ -952,6 +952,7 @@ private:
     // loopres_nphys + p*loopres_span + (il - core_start), il in the core span
     int32_t loopres_span  = 0;
     int32_t loopres_nphys = 0;
+    int32_t loopres_start = 0; // the looped core's first physical slot (geom.start)
     int32_t cap       = 0; // evictable slots
     int32_t n_sink    = 0;
     int32_t cap_tot   = 0;

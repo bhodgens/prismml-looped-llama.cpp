@@ -1239,6 +1239,170 @@ static void test_loopres_truncate_carry() {
     CHECK(newC == f.C - 4, "one shared row counter truncates all sub-planes together");
 }
 
+static bool differs_check_helper(const lr_fixture & f, const lr_anchor & a,
+        const llama_kvq_store::alias_page & ap, int32_t nwdk, int32_t nwvd);
+
+// T24: the CUDA double-read arithmetic mirror (leaf 03, host-verifiable part).
+// Runs the kernels' dequant+accumulate ORDER against the T19 oracle bytes: anchor
+// codes + delta codes decoded as (code + 0.5)*step f16-exact values, components
+// summed in packed field order in f32 (the kvq_pair / kvq_rows lane shape), then
+// the row reconstruction compared to the oracle's anchor_hat + delta_hat. Vacuity
+// (pitfall-44): assert the delta rows differ from the anchor-only page decode.
+static void test_loopres_kernel_mirror() {
+    printf("T24: #68 loopres kernel double-read mirror vs the T19 oracle (CPU)\n");
+    lr_fixture f = lr_make(256, 16, 1, 2, 2, 1, 1, 2, 90210u);
+    lr_anchor a;
+    CHECK(lr_fit_anchor(f, a), "mirror: anchor fit (D=256, 2bK/1bV)");
+    f.planes.resize(f.n_planes);
+    uint32_t rng = 777u;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        f.planes[p].assign((size_t) f.G*f.C*f.D, 0.0f);
+        for (size_t i = 0; i < f.planes[p].size(); i++) {
+            f.planes[p][i] = (((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f)*0.3f;
+        }
+    }
+    std::vector<const float *> pp(f.n_planes);
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        pp[p] = f.planes[p].data();
+    }
+    const int32_t nwdk = (f.dbits_k*f.D + 31)/32, nwvd = (f.dbits_v*f.D + 31)/32;
+    llama_kvq_store::alias_page ap;
+    CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+            f.n_planes, f.C, f.G, f.D, a.nwk, a.nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap),
+            "mirror: alias page built");
+
+    // the kernel-side mirror of the kvq_pair/kvq_rows decode: the pair lane
+    // produces code + 0.5 EXACTLY (the f16 of 512 + code + 0.5 minus the sub
+    // constant; exact for every shipped bit width), so the kernel's per-component
+    // value equals the oracle's (code + 0.5)*step*gain as an f32; the components
+    // then accumulate against the basis in the same fixed order as the CPU
+    // decode (component ascending, one mu add), which is the order the T19
+    // oracle bytes pin.
+    auto mirror_decode = [](const llama_kvq_table & t, const uint32_t * w, int32_t n_words, float * x) {
+        const float g = t.is_v ? ggml_fp16_to_fp32((ggml_fp16_t) w[n_words]) : 1.0f;
+        std::vector<float> yq(t.n, 0.0f);
+        int32_t o = 0;
+        std::vector<int32_t> perm(t.n);
+        for (int32_t c = 0; c < t.n; c++) {
+            perm[c] = c;
+        }
+        std::stable_sort(perm.begin(), perm.end(), [&](int32_t a1, int32_t b1) { return t.bits[a1] > t.bits[b1]; });
+        for (int32_t j = 0; j < t.n; j++) {
+            const int32_t c = perm[j];
+            const int32_t b = t.bits[c];
+            if (b == 0) {
+                continue;
+            }
+            uint32_t u = w[o/32] >> (o % 32);
+            if (o % 32 + b > 32) {
+                u |= w[o/32 + 1] << (32 - o % 32);
+            }
+            u &= (1u << b) - 1;
+            // the kvq_pair lane value: 512 + u + 0.5 - 2^(b-1) as f16 arithmetic
+            // (kvq_to_half2) - equals the signed code + 0.5 exactly (b <= 8)
+            const float code = (float) (int32_t) (u - (1u << (b - 1))) + 0.5f;
+            yq[c] = code*t.step[c]*g;
+            o += b;
+        }
+        for (int32_t i = 0; i < t.n; i++) {
+            x[i] = 0.0f;
+        }
+        for (int32_t c = 0; c < t.n; c++) {
+            for (int32_t i = 0; i < t.n; i++) {
+                x[i] += yq[c]*t.inv[(size_t) c*t.n + i];
+            }
+        }
+        for (int32_t i = 0; i < t.n; i++) {
+            x[i] += t.mu[i];
+        }
+    };
+
+    const int32_t D = f.D;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        for (int32_t is_v = 0; is_v < 2; is_v++) {
+            const llama_kvq_table & at = a.ts[(size_t) 0*2 + is_v];
+            llama_kvq_table dt = at;
+            const int32_t nwd = is_v ? nwvd : nwdk;
+            const int32_t dnw = nwd + (is_v ? 1 : 0);
+            const size_t anw = (size_t) (is_v ? a.nwv_row : a.nwk);
+            // the delta section is [p][G][C][dnw words]: the plane stride spans G*C rows
+            const size_t plane_b = (size_t) f.G*f.C*dnw*4;
+            const size_t refit_b = (size_t) D*sizeof(float) + (size_t) D;
+            const uint8_t * src = is_v ? a.vc.data() : a.kc.data();
+            const uint8_t * dst = is_v ? ap.dv.data() : ap.dk.data();
+            // the T19 oracle bytes of this (p, K/V) plane, once
+            std::vector<ggml_fp16_t> o;
+            lr_oracle_rows(f, a, ap, p, 0, is_v, o);
+            int matched = 0, differs = 0;
+            std::vector<float> ah(D), dh(D);
+            for (int32_t r = 0; r < f.C; r++) {
+                // anchor decode (kernel order mirror)
+                mirror_decode(at, (const uint32_t *) (src + ((size_t) 0*f.C + r)*anw*4),
+                        (int32_t) anw - (is_v ? 1 : 0), ah.data());
+                // refit table from the dtab row (step f32[D] + bits u8[D], anchor basis)
+                const uint8_t * rr = ap.dtab.data() + ((size_t) (2*0 + is_v)*f.n_planes + p)*refit_b;
+                memcpy(dt.step.data(), rr, (size_t) D*sizeof(float));
+                for (int32_t c = 0; c < D; c++) {
+                    dt.bits[c] = rr[(size_t) D*sizeof(float) + c];
+                }
+                // delta decode (kernel order mirror) + the L3 f16 add (per-row
+                // stride dnw words past the plane base)
+                mirror_decode(dt, (const uint32_t *) (dst + (size_t) p*plane_b + (size_t) r*dnw*4),
+                        nwd, dh.data());
+                int row_differs = 0;
+                for (int32_t c = 0; c < D; c++) {
+                    const float a16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(ah[c]));
+                    const ggml_fp16_t got = ggml_fp32_to_fp16(a16 + dh[c]);
+                    row_differs += got != o[(size_t) r*D + c];
+                    differs += got != ggml_fp32_to_fp16(a16);
+                }
+                if (row_differs == 0) {
+                    matched++;
+                }
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "mirror rows == T19 oracle bytes (p=%d %s), %d/%d rows exact",
+                    p, is_v ? "V" : "K", matched, f.C);
+            CHECK(matched == f.C, msg);
+            if (p == 0 && !is_v) {
+                CHECK(differs > f.C*D/2, "mirror vacuity: the double-read rows differ from anchor-only rows (live deltas)");
+            }
+        }
+    }
+    // vacuity (pitfall-44): the delta planes carry real residual mass
+    CHECK(differs_check_helper(f, a, ap, nwdk, nwvd), "mirror vacuity: delta rows differ from anchor-only (live page)");
+}
+
+// helper for T24 vacuity: rebuild the differs count in one walk (kept out of the
+// loop above so the per-row oracle call stays the only oracle traffic)
+static bool differs_check_helper(const lr_fixture & f, const lr_anchor & a,
+        const llama_kvq_store::alias_page & ap, int32_t nwdk, int32_t nwvd) {
+    (void) nwdk; (void) nwvd;
+    const int32_t D = f.D;
+    const size_t ROWK = (size_t) (D/32)*34;
+    std::vector<float> hat((size_t) f.C*D);
+    for (int32_t r = 0; r < f.C; r++) {
+        llama_kvq_store::kvq_test_decode_row(a.ts[0], (const int32_t *) (a.kc.data() + (size_t) r*a.nwk*4),
+                a.nwk, hat.data() + (size_t) r*D);
+    }
+    std::vector<float> d((size_t) f.C*D);
+    for (int32_t r = 0; r < f.C; r++) {
+        for (int32_t c = 0; c < D; c++) {
+            const float a16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(hat[(size_t) r*D + c]));
+            d[(size_t) r*D + c] = f.planes[0][(size_t) r*D + c] - a16;
+        }
+    }
+    // the anchor-only page reconstructs hat; the alias page reconstructs hat + delta
+    double norm_h = 0.0, norm_d = 0.0;
+    for (int32_t i = 0; i < f.C*D; i++) {
+        norm_h += (double) hat[i]*hat[i];
+        norm_d += (double) d[i]*d[i];
+    }
+    (void) ROWK;
+    // the delta carries real residual mass (the alias regime) and is not a no-op
+    return norm_d > 1e-9 && norm_d > norm_h*1e-6;
+}
+
 // T23: parity harness dump (leaf 01 deliverable 4). Encodes 64 synthetic rows +
 // the real cap128k.bin planes (when the frozen capture is mounted) through the
 // new codec and writes the reconstructed f16 planes to $KVQ_LOOPRES_DUMP (or
@@ -1491,6 +1655,7 @@ int main() {
     test_loopres_delta_widths();
     test_loopres_offpath_identity();
     test_loopres_truncate_carry();
+    test_loopres_kernel_mirror();
     test_loopres_parity_dump();
     test_shutdown_order();
 

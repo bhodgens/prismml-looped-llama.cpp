@@ -11887,13 +11887,18 @@ static void ggml_kvq_attn_f32(
     const ggml_tensor * rkv  = dst->src[7];
     const ggml_tensor * ridx = dst->src[8];
     const ggml_tensor * mask = dst->src[9];
+    const ggml_tensor * dk   = dst->src[10];
+    const ggml_tensor * dv   = dst->src[11];
+    const ggml_tensor * dtb  = dst->src[12];
 
     const float scale       = ggml_get_op_params_f32(dst, 0);
     const int   n_coarse    = ggml_get_op_params_i32(dst, 1);
     const int   mode        = ggml_get_op_params_i32(dst, 2);
     const int   n_chunk_rows= ggml_get_op_params_i32(dst, 4);
+    const int   lr_plane    = ggml_get_op_params_i32(dst, 15);
 
     GGML_ASSERT((mode & 0xff) == GGML_KVQ_ATTN); // SCORE/LSE/TOPK are leaf 03+ modes
+    GGML_ASSERT(!(mode & GGML_KVQ_LOOPRES) || (dk && dv && dtb));
 
     const int64_t D  = q->ne[0];
     const int64_t H  = q->ne[1]; // n_head
@@ -11906,8 +11911,8 @@ static void ggml_kvq_attn_f32(
 
     GGML_ASSERT(dst->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
 
-    // per-thread scratch: one decoded row
-    std::vector<float> krow(D), vrow(D);
+    // per-thread scratch: one decoded row (+ the loopres delta row)
+    std::vector<float> krow(D), vrow(D), drow(D);
 
     // rows [D, n_head, L, S]; stream s slices the last dim of every tensor
     for (int64_t s = 0; s < S; s++) {
@@ -11928,6 +11933,7 @@ static void ggml_kvq_attn_f32(
                 std::vector<float> wsum;
 
                 // coarse K rows: row r of the coarse region = row r % n_chunk_rows of page pt[r / n_chunk_rows]
+                const bool loopres = (mode & GGML_KVQ_LOOPRES) != 0;
                 if (kc) {
                     for (int64_t r = 0; r < n_coarse; r++) {
                         const int64_t chunk = r/n_chunk_rows;
@@ -11941,6 +11947,19 @@ static void ggml_kvq_attn_f32(
                         float dot = 0.0f;
                         for (int64_t i = 0; i < D; i++) {
                             dot += qrowp[i]*krow[i];
+                        }
+                        // #68 loopres (design 4.3): the pass-p delta K dot, the
+                        // T19 oracle order - anchor dot then delta dot, one add.
+                        // dtab carries full C2 pack-layout slots (anchor basis
+                        // refit); the plane's K slot of head g is 2*g*n_planes + plane
+                        if (loopres) {
+                            const int64_t n_planes = dtb->ne[1]/(2*G);
+                            const int64_t dslot = (((2*g + 0)*n_planes + lr_plane)*dtb->nb[1] + page*dtb->nb[2])/dtb->nb[1];
+                            const int32_t * dwords = (const int32_t *) ((const char *) dk->data + rrow*dk->nb[1] + g*dk->nb[2] + page*dk->nb[3]);
+                            ggml_kvq_attn_decode_row(dtb, dslot, dwords, (int32_t) dk->ne[0], 1.0f, D, drow.data());
+                            for (int64_t i = 0; i < D; i++) {
+                                dot += qrowp[i]*drow[i];
+                            }
                         }
                         float m = mask ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ((const char *) mask->data
                             + r*mask->nb[0] + l*mask->nb[1] + s*mask->nb[3])) : 0.0f;
@@ -12024,6 +12043,19 @@ static void ggml_kvq_attn_f32(
                         const float w = wsum[r]/den;
                         for (int64_t i = 0; i < D; i++) {
                             out[i] += w*vrow[i];
+                        }
+                        // #68 loopres: the pass-p delta V dot, the T19 oracle
+                        // order - the anchor V sum then the delta V sum into out
+                        if (loopres) {
+                            const int64_t n_planes = dtb->ne[1]/(2*G);
+                            const int64_t dvslot = (((2*g + 1)*n_planes + lr_plane)*dtb->nb[1] + page*dtb->nb[2])/dtb->nb[1];
+                            const int32_t * dvwords = (const int32_t *) ((const char *) dv->data + rrow*dv->nb[1] + g*dv->nb[2] + page*dv->nb[3]);
+                            const int32_t dnw = (int32_t) dv->ne[0] - 1; // - the f16 gain word
+                            const float dgain = ggml_fp16_to_fp32((ggml_fp16_t) (dvwords[dnw] & 0xffff));
+                            ggml_kvq_attn_decode_row(dtb, dvslot, dvwords, dnw, dgain, D, drow.data());
+                            for (int64_t i = 0; i < D; i++) {
+                                out[i] += w*drow[i];
+                            }
                         }
                     }
                 }

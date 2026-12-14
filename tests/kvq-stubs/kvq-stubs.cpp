@@ -42,10 +42,14 @@ extern "C" struct ggml_tensor * ggml_kvq_attn(
         struct ggml_tensor * rkv,
         struct ggml_tensor * ridx,
         struct ggml_tensor * mask,
-        float scale, int n_coarse, int n_chunk_rows, int mode) {
+        float scale, int n_coarse, int n_chunk_rows, int mode,
+        struct ggml_tensor * loopres_plane_k,
+        struct ggml_tensor * loopres_plane_v,
+        struct ggml_tensor * loopres_dtab) {
     (void) ctx; (void) q; (void) kc; (void) vc; (void) tab; (void) pt;
     (void) k; (void) v; (void) rkv; (void) ridx; (void) mask;
     (void) scale; (void) n_coarse; (void) n_chunk_rows; (void) mode;
+    (void) loopres_plane_k; (void) loopres_plane_v; (void) loopres_dtab;
     kvq_stub_note();
     return nullptr;
 }
