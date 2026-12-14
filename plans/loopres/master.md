@@ -55,7 +55,8 @@ W3  04-gate-cells           engine-path band re-run at 128K (criterion 3, sim
 
 | leaf | state | commit | review |
 |---|---|---|---|
-| 01-store-page-format | PENDING | - | - |
-| 02-cache-surface | PENDING (after 01) | - | - |
-| 03-kernel-double-read | PENDING (after 01) | - | - |
-| 04-gate-cells | PENDING (after 02+03) | - | - |
+| 01-store-page-format | COMPLETE | e9003ae8c (+audit e9003ae8c docs) | parent re-ran test-kvq-store 287/287 + ctest 5/5; T19 vacuity live (523927/524288 differ) |
+| 00-engine-surface-audit | COMPLETE | e9003ae8c | 429 lines, 14 assumption sites, R1-R5 risks; R4 (missing #92 guards) FIXED by parent: cherry-picks 69cae9382 (ws53) + 4ab082a34 (#92), 9/9 kvq|posmask green |
+| 02-cache-surface | IN_PROGRESS (wave 2) | - | dispatch deleg_7c20aa67 task-0 |
+| 03-kernel-double-read | IN_PROGRESS (wave 2) | - | dispatch deleg_7c20aa67 task-1; sm_70 compile + t/s A/B staged to parent (no CUDA toolkit on Mac) |
+| 04-gate-cells | PENDING (after 02+03) | - | needs jobd lease (parent): V100 band re-run + LCB engine arm >= 15/20 |
