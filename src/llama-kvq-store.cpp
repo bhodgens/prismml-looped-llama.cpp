@@ -1011,24 +1011,31 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         tv16_all = ggml_new_tensor_4d(ctx_tiles.get(), GGML_TYPE_F16, cap16, D, G, n_lay);
         ggml_set_name(tk16_all, "kvq_tk16");
         ggml_set_name(tv16_all, "kvq_tv16");
-        const size_t tiles_b = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_tiles.get(), buft);
         // the tiles are written by the CPU (the publish fit decode) and read by the
         // HIP kernel: they must live in a host-accessible pinned buffer. buft on a
         // ROCm dGPU is device memory - a host store there faults (gh #67 round 3).
-        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft_host));
+        // ONE BUFFER PER TENSOR: a shared tile buffer placed tv16 at the buffer end
+        // on the R9700 (publish write to its first word faulted, gh #67 round 3).
+        const size_t tk_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+        const size_t tv_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+        buf_tiles.reset(ggml_backend_buft_alloc_buffer(buft_host, tk_b + tv_b));
         if (buf_tiles && !ggml_backend_buffer_is_host(buf_tiles.get())) {
             LLAMA_LOG_WARN("%s: kvq f16 tiles: the tile buffer is not host-accessible, the packed resident scan stays\n", __func__);
             buf_tiles.reset();
         }
         if (!buf_tiles) {
             LLAMA_LOG_WARN("%s: kvq f16 tiles: allocation failed (%.1f MiB), the packed resident scan stays\n",
-                    __func__, tiles_b/1048576.0);
+                    __func__, (tk_b + tv_b)/1048576.0);
             tk16_all = nullptr;
             tv16_all = nullptr;
             ctx_tiles.reset();
         } else {
             ggml_backend_buffer_clear(buf_tiles.get(), 0);
             ggml_backend_buffer_set_usage(buf_tiles.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            // hand out exact slices: the ctx allocator's per-tensor placement put
+            // tv16 at the buffer end on the R9700 (first publish write faulted)
+            tk16_all->data = ggml_backend_buffer_get_base(buf_tiles.get());
+            tv16_all->data = (char *) ggml_backend_buffer_get_base(buf_tiles.get()) + tk_b;
             tk16_nb2 = tk16_all->nb[2];
             tv16_nb2 = tv16_all->nb[2];
             for (auto & l : layers) {
@@ -1036,7 +1043,7 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
                 l.t.tv16 = tv16_all;
             }
             LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only) tk16ptr %p\n",
-                    __func__, cap16, tiles_b/1048576.0, (void*)tk16_all);
+                    __func__, cap16, (tk_b + tv_b)/1048576.0, (void*)tk16_all);
         }
         }
     }
