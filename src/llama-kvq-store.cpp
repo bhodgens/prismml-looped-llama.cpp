@@ -1,4 +1,5 @@
 #include "llama-kvq-store.h"
+#include "llama-kvq-autobits.h"
 
 #include "llama-batch.h"
 #include "llama-impl.h"
@@ -449,6 +450,9 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     if (bits_k < 1 || bits_k > 4 || bits_v < 1 || bits_v > 4 || resident_cap <= 0) {
         throw std::runtime_error("packed two-tier mode: bad bits or resident capacity");
     }
+    // kvq auto bits (issue #83): the ctor still refuses explicit bits outside
+    // [1, 4]; in auto mode the caller passes the CAP bits and the fit moves in
+    // [floor 2bK/1bV, cap] at publish time. The floor is never violated.
 
     this->n_sink = n_sink;
     {
@@ -465,6 +469,14 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
+    // kvq auto bits (issue #83): bits_k/v arrive as the CAP (the enable() path
+    // resolves auto before this point for the real CLI; direct callers pass
+    // explicit bits and keep them). nwk/nwv/fit all start at the same numbers,
+    // so auto=false leaves every allocation byte-identical.
+    bits_cap_k = bits_k;
+    bits_cap_v = bits_v;
+    fit_k      = bits_k;
+    fit_v      = bits_v;
     cap       = resident_cap;
     cap_tot   = n_sink + cap + 1;
     n_bmw     = (n_rows + 63)/64;
@@ -770,6 +782,13 @@ llama_kvq_store::~llama_kvq_store() {
             (long long) stat_tile_rows, (long long) stat_tile_stale);
     LLAMA_LOG_INFO("%s: adaptive stats: chunks_refitted=%lld bms_gate_on=%lld bms_gate_off=%lld\n",
             __func__, (long long) stat_refit, (long long) stat_bms_on, (long long) stat_bms_off);
+    // kvq auto bits (issue #83): the controller schedule of the session, one line
+    if (auto_on) {
+        LLAMA_LOG_INFO("%s: auto-bits stats: obs=%lld raises=%lld lowers=%lld holds=%lld final K=%d V=%d (cap K%d/V%d)\n",
+                __func__, (long long) stat_auto_obs, (long long) auto_st.raises,
+                (long long) auto_st.lowers, (long long) auto_st.holds,
+                fit_k, fit_v, bits_cap_k, bits_cap_v);
+    }
     // shutdown order (CA-16): worker joined before the pool thread, then the
     // copy/base streams synchronize, then the buffers release in declaration order
     work.reset();
@@ -918,6 +937,28 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     }
 
     params = p;
+
+    // kvq auto bits (issue #83): resolve the controller config once. The fit
+    // starts at the floor and the cap is the explicit bits (clamped so the
+    // floor is reachable and the allocation never exceeds the [1, 4] table);
+    // every publish then moves fit_k/fit_v inside [floor, cap] only.
+    auto_on = p.auto_bits;
+    if (auto_on) {
+        auto_cfg      = llama_kvq_auto_cfg_from_env(p);
+        auto_cfg.cap_k   = std::clamp(p.bits_k, auto_cfg.base_k, 4);
+        auto_cfg.cap_v   = std::clamp(p.bits_v, auto_cfg.base_v, 4);
+        auto_cfg.floor_k = auto_cfg.base_k;
+        auto_cfg.floor_v = auto_cfg.base_v;
+        auto_st  = llama_kvq_auto_state{};
+        fit_k    = auto_cfg.base_k;
+        fit_v    = auto_cfg.base_v;
+        // the device codes were sized at the ctor bits (the cap); refit below
+        // never exceeds them because llama_kvq_alloc_bits clamps at max_bits 8
+        // and the fit targets sum(bits) == round(avg*n) <= cap* n words.
+        char buf[256];
+        llama_kvq_auto_format_on(buf, sizeof(buf), auto_cfg);
+        LLAMA_LOG_INFO("%s\n", buf);
+    }
 
     // pinned host buffers, for the largest request of these parameters
     ggml_backend_synchronize(backend_cp.get());
@@ -1912,6 +1953,28 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
         }
         l.pending = true;
         stat_pf++; // gh #40: a real selection readback was handed to the worker
+        // kvq auto bits (issue #83): the (c) selection-confidence proxy - the
+        // mean relative gap of top1 vs runner-up over the readback, folded into
+        // the controller EWMA. h_val is populated only when the request was cut
+        // (pf_scores); otherwise the gap stays not-live for the session.
+        if (auto_on && pf_scores(n_top, L)) {
+            double gacc = 0.0;
+            int64_t gn = 0;
+            for (int64_t p = 0; p < L; ++p) {
+                for (int32_t s = 0; s < ub_n; ++s) {
+                    const int64_t o = (0 + G*(p + L*s))*n_top; // head 0 slice: same shape as cut_request
+                    const float v0 = l.h_val[o];
+                    const float v1 = l.h_val[o + 1];
+                    if (v0 > 0.0f && v1 > 0.0f) {
+                        gacc += (double) (v0 - v1)/(double) v0;
+                        gn++;
+                    }
+                }
+            }
+            if (gn > 0) {
+                observe_gap(gacc/gn);
+            }
+        }
         work->submit(l);
         return true;
     }
@@ -2152,6 +2215,7 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                 + (size_t) g*n_crow*row_b;
             double local[6];
             float frob = 0.0f;
+            double frob_dd = 0.0; // adaptive est readout (fit_unit takes double*)
             // the re-fit decision (issue #82): only sub-base-rate units can
             // re-fit (the re-fit climbs back to the base bits); the budget slot
             // is reserved before the fit and consumed only on a trigger
@@ -2164,15 +2228,24 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                        !refit_left.compare_exchange_weak(pre, pre - 1, std::memory_order_relaxed)) {}
                 thr = pre > 0 ? ad.frob_thresh : 0.0f;
             }
+            // kvq auto bits (issue #83): the per-unit frob proxy, collected only
+            // when the controller runs
+            double frob_local = -1.0;
             if (!kvq_test_fit_unit(rows, g, is_v, n_crow, (int32_t) D, ROW,
                         nwk, nwv_row, is_v ? (float) params.bits_v : (float) params.bits_k,
-                        tab_row, dst, prof ? local : nullptr, rate, thr, &frob)) {
+                        tab_row, dst, prof ? local : nullptr, rate, thr, &frob_dd,
+                        auto_on ? &frob_local : nullptr)) {
                 if (thr > 0.0f) {
                     refit_left.fetch_add(1, std::memory_order_relaxed); // slot back
                 }
                 fit_ok = false;
                 return;
             }
+            if (auto_on && frob_local >= 0.0) {
+                frob_acc += frob_local;
+                frob_n++;
+            }
+            frob = (float) frob_dd;
             if (thr > 0.0f) {
                 if (frob <= ad.frob_thresh) {
                     refit_left.fetch_add(1, std::memory_order_relaxed); // no trigger: slot back
@@ -2252,7 +2325,7 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
     residency = true;
     LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
             n_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
-            (double) (params.bits_k + params.bits_v)*D/8.0, nth);
+            (double) (auto_on ? fit_k + fit_v : params.bits_k + params.bits_v)*D/8.0, nth);
     if (tk16_all) {
         LLAMA_LOG_INFO("kvq: tile refresh [%d, %d): f16 tile rows decoded at publish\n",
                 pub_c0*n_crow, bound);
@@ -2266,6 +2339,22 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
         }
         LLAMA_LOG_INFO("kvq: fit phase thread-us (all units): dequant %.0f cov %.0f eigh-fit %.0f vshape %.0f bits %.0f encode %.0f\n",
                 tot[0], tot[1], tot[2], tot[3], tot[4], tot[5]);
+    }
+    // kvq auto bits (issue #83): one controller decision per publish event,
+    // off the frob mean of the event's fit units. The bits decided here apply
+    // to the SUBSEQUENT chunks (the event's chunks were fitted already).
+    if (auto_on) {
+        stat_auto_obs++;
+        const double frob = frob_n > 0 ? frob_acc/frob_n : -1.0;
+        frob_acc = 0.0;
+        frob_n   = 0;
+        const llama_kvq_auto_dec d = llama_kvq_auto_decide(auto_cfg, auto_st, frob,
+                auto_st.margin, auto_st.gap, auto_st.margin_seen, auto_st.gap_seen);
+        fit_k = d.k;
+        fit_v = d.v;
+        char buf[256];
+        llama_kvq_auto_format(buf, sizeof(buf), d, auto_st, frob, bound/n_crow);
+        LLAMA_LOG_INFO("%s\n", buf);
     }
 }
 

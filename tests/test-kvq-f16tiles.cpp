@@ -293,7 +293,8 @@ static void test_tile_wmma_feeds() {
     for (auto & x : vd) x = nd(rng);
     for (auto & x : qd) x = nd(rng);
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16), tv((size_t) D*cap16);
+    // tk holds 2*cap16 rows: the V-pass mirror rides [cap16, 2*cap16)
+    std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16), tv((size_t) D*cap16);
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kd.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
         llama_kvq_store::kvq_test_write_tile_row(vd.data() + (size_t) r*D, D, r, cap16, nullptr, tv.data());

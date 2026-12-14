@@ -626,6 +626,18 @@ llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp
     LABEL kvq LINK llama-common)
 target_include_directories(test-kvq-store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# issue #83: the auto-bits quality-at-budget controller - policy unit tests on
+# injected stat sequences; CPU-only, header-only under test
+llama_build_and_test(test-kvq-autobits.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-autobits PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
+# issue #83: the CPU e2e cell - the real publish-fit path (kvq_test_fit_unit)
+# with the frob probe live, 3 publish events, decision lines captured
+llama_build_and_test(test-kvq-autobits-e2e.cpp ../src/llama-kvq-pool.cpp
+    LABEL kvq LINK llama-common)
+target_include_directories(test-kvq-autobits-e2e PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)

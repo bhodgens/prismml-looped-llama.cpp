@@ -1833,10 +1833,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
-    // kvq (plans/kvq C4): flags land in cparams; eligibility runs at graph build
+    // kvq (plans/kvq C4): flags land in cparams; eligibility runs at graph build.
+    // auto (issue #83): the C API carries it as the kvq_bits_k = -1 sentinel
+    // (documented in llama.h); explicit bits stay 1-8 = exact fixed bits.
     cparams.kvq_enabled      = params.kvq.enabled ? 1 : 0;
     cparams.kvq_tier         = params.kvq.tier;
-    cparams.kvq_bits_k       = params.kvq.bits_k;
+    cparams.kvq_bits_k       = params.kvq.auto_bits ? -1 : params.kvq.bits_k;
     cparams.kvq_bits_v       = params.kvq.bits_v;
     cparams.kvq_chunk_rows   = params.kvq.chunk_rows;
     cparams.kvq_resident_cap = params.kvq.resident_cap;

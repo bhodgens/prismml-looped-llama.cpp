@@ -2559,23 +2559,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KVQ_RESIDENT_CAP"));
     add_opt(common_arg(
-        {"--kvq-bits-k"}, "N",
-        string_format("kvq average bits per key component (default: %d)", params.kvq.bits_k),
-        [](common_params & params, int value) {
-            if (value < 0 || value > 8) {
+        {"--kvq-bits-k"}, "N|auto",
+        string_format("kvq average bits per key component, or 'auto' for the quality-at-budget controller (issue #83; default: %d)", params.kvq.bits_k),
+        [](common_params & params, const std::string & value) {
+            if (common_arg_utils::is_autoy(value)) {
+                params.kvq.auto_bits = true;
+                return;
+            }
+            const int value_i = std::stoi(value);
+            if (value_i < 0 || value_i > 8) {
                 throw std::invalid_argument("invalid --kvq-bits-k value");
             }
-            params.kvq.bits_k = value;
+            params.kvq.bits_k = value_i;
         }
     ).set_env("LLAMA_ARG_KVQ_BITS_K"));
     add_opt(common_arg(
-        {"--kvq-bits-v"}, "N",
-        string_format("kvq average bits per value component (default: %d)", params.kvq.bits_v),
-        [](common_params & params, int value) {
-            if (value < 0 || value > 8) {
+        {"--kvq-bits-v"}, "N|auto",
+        string_format("kvq average bits per value component, or 'auto' for the quality-at-budget controller (issue #83; default: %d)", params.kvq.bits_v),
+        [](common_params & params, const std::string & value) {
+            if (common_arg_utils::is_autoy(value)) {
+                params.kvq.auto_bits = true;
+                return;
+            }
+            const int value_i = std::stoi(value);
+            if (value_i < 0 || value_i > 8) {
                 throw std::invalid_argument("invalid --kvq-bits-v value");
             }
-            params.kvq.bits_v = value;
+            params.kvq.bits_v = value_i;
         }
     ).set_env("LLAMA_ARG_KVQ_BITS_V"));
     add_opt(common_arg(

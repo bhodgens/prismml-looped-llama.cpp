@@ -1148,7 +1148,7 @@ static void test_adaptive_bits() {
         }
     }
 
-    auto fit = [&](int32_t page, float rate, float thr, float * frob) {
+    auto fit = [&](int32_t page, float rate, float thr, double * frob) {
         const int32_t g = 0, is_v = 0;
         uint8_t * tab_row = pool.tab_ptr(page, 0);
         const size_t row_b = (size_t) nwk*sizeof(int32_t);
@@ -1184,11 +1184,11 @@ static void test_adaptive_bits() {
 
     // c) L2: with the rate-0.5 frob in hand, a threshold below it re-fits ONCE
     //    and restores the base bits budget; a threshold above it does not
-    float frob = 0.0f;
+    double frob = 0.0;
     CHECK(fit(1, 0.5f, 0.0f, &frob), "scheduled fit with frob readout runs");
     CHECK(frob > 0.0f, "frob readout positive");
     {
-        float fr2 = 0.0f;
+        double fr2 = 0.0;
         CHECK(fit(2, 0.5f, frob*0.5f, &fr2), "re-fit fit runs");
         CHECK(fr2 <= frob, "re-fit frob at or below the scheduled frob");
         const float * aux = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
