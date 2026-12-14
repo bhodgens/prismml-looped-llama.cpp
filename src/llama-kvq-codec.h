@@ -48,6 +48,11 @@ LLAMA_API bool llama_kvq_fit_cov(llama_kvq_table & t, const float * mu, const do
 // bits (reverse water-filling of sigma^2) and step from sigma
 LLAMA_API void llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits);
 
+// expected roundtrip frob (rel) of the fitted bits: per component the Gaussian
+// uniform-quantizer MSE (step^2/12), a 0-bit component costs its full variance;
+// normalized by the total variance. The L2 re-fit trigger signal (issue #82).
+LLAMA_API float llama_kvq_frob_est(const llama_kvq_table & t);
+
 // perm[c] = codec component at packed position c: bits descending, ties by codec component
 LLAMA_API std::vector<int32_t> llama_kvq_pack_perm(const llama_kvq_table & t);
 

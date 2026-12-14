@@ -599,6 +599,23 @@ void llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits) {
     }
 }
 
+// expected roundtrip frob (rel): per component step^2/12 is the Gaussian
+// uniform-quantizer MSE, 0 bits loses the full variance; sum over the total
+float llama_kvq_frob_est(const llama_kvq_table & t) {
+    double err = 0.0, mag = 0.0;
+    for (int c = 0; c < t.n; c++) {
+        const double var = (double) t.sigma[c]*t.sigma[c];
+        mag += var;
+        if (t.bits[c] == 0) {
+            err += var;
+            continue;
+        }
+        const double s = kvq_gauss_step[t.bits[c]]*t.sigma[c];
+        err += s*s/12.0;
+    }
+    return mag > 0.0 ? (float) std::sqrt(err/mag) : 0.0f;
+}
+
 // ---- pack functions (llama-kvq-pack.h contract; the vendor snapshot ships
 // ---- the header only, the bodies follow the documented C2 layout) ----
 

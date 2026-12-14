@@ -356,10 +356,15 @@ public:
     // section is [G][C][2*ROW], the unit writes only its disjoint tab slot + code
     // rows, so any fan-out across units is order-independent and bit-exact.
     // phases[6] = dequant, mu+cov, fit_cov, vshape, fit_bits, pack+encode (us, null = off)
+    // adaptive bits (issues #81/#82, fit-loop only): rate <= 0 or >= 1 = the base
+    // avg_bits (the default-off path is bit-identical); frob_out (optional) gets
+    // the estimated roundtrip frob of the first fit; when it exceeds the knob the
+    // unit re-fits ONCE at the base bits, bounded by the word capacity.
     static bool kvq_test_fit_unit(const uint8_t * rows, int32_t head, int32_t is_v,
             int32_t C, int32_t D, size_t ROW,
             int32_t nwk, int32_t nwv_row, float avg_bits,
-            uint8_t * tab_row, uint8_t * codes_head, double * phases) {
+            uint8_t * tab_row, uint8_t * codes_head, double * phases,
+            float sched_rate = 0.0f, float frob_thresh = 0.0f, float * frob_out = nullptr) {
         auto now = []() {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
@@ -446,7 +451,29 @@ public:
             }
         }
         lap(pv, t);
-        llama_kvq_fit_bits(t_, avg_bits);
+        // the schedule rate of the position class (issue #81); the default-off
+        // values (0 or >= 1) land exactly on avg_bits, so the codes below are the
+        // pre-change codes to the byte
+        const float rate   = (sched_rate > 0.0f && sched_rate < 1.0f) ? sched_rate : 1.0f;
+        float       frob   = 0.0f;
+        bool        refit  = false;
+        llama_kvq_fit_bits(t_, avg_bits*rate);
+        if (frob_thresh > 0.0f || frob_out != nullptr) {
+            frob = llama_kvq_frob_est(t_);
+            if (frob_out != nullptr) {
+                *frob_out = frob;
+            }
+            // issue #82: one re-fit at the base bits when the scheduled fit is
+            // too lossy; the capacity clamp below keeps the codes in bounds
+            refit = frob_thresh > 0.0f && frob > frob_thresh && rate < 1.0f;
+        }
+        if (refit) {
+            llama_kvq_fit_bits(t_, avg_bits);
+            frob = llama_kvq_frob_est(t_);
+            if (frob_out != nullptr) {
+                *frob_out = frob;
+            }
+        }
         lap(pb, t);
         // table into the page tab section, same slot map as the op
         llama_kvq_pack_table(t_, (int8_t *) tab_row, (float *) (tab_row + (size_t) D*D));
@@ -454,6 +481,7 @@ public:
         // row loop (gh #64: the per-row rebuild dominated the old publish pass)
         const std::vector<int32_t> perm = llama_kvq_pack_perm(t_);
         const int32_t n_words = llama_kvq_pack_words(t_);
+        GGML_ASSERT(n_words <= (is_v ? nwv_row : nwk) && "kvq: adaptive bits exceeded the word capacity");
         const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
         y.resize((size_t) D);
         std::vector<int8_t> codes_scratch((size_t) D);
@@ -511,6 +539,76 @@ public:
             }
         }
         return std::min(n, n_work);
+    }
+
+    // ---- adaptive bits, fit-loop-only (issues #81 L1 + #82 L2; default OFF,
+    // byte-identical codes when the knobs are unset) ----
+
+    // static knobs from the env, read once per store; off = all zeros
+    struct kvq_adaptive_cfg {
+        bool on = false;
+        // L1 (#81): per-chunk position class rates, fractions of the base bits
+        // (class of a chunk: 0 = sink chunk (chunk 0, holds the pinned rows),
+        // 1 = sliding window (the newest chunks), 2 = aged). Rates >= 1 or a
+        // missing knob leave that class at the base rate.
+        float sink_rate   = 1.0f; // LLAMA_KVQ_BITS_SINK   (e.g. 1.0 = base)
+        float window_rate = 1.0f; // LLAMA_KVQ_BITS_WINDOW (e.g. 1.0 = base)
+        float aged_rate   = 1.0f; // LLAMA_KVQ_BITS_AGED   (e.g. 0.5 = fewer)
+        int32_t window_chunks = 2; // LLAMA_KVQ_BITS_WINDOW_N (newest chunks = window)
+        // L2 (#82): frob-triggered per-chunk re-fit, one at most, at base bits
+        float frob_thresh = 0.0f; // LLAMA_KVQ_FROB_RE-fit threshold (0 = off)
+        int32_t refit_budget = 0; // LLAMA_KVQ_FROB_BUDGET: max re-fits per publish
+        bool    bms_gate = false; // LLAMA_KVQ_BMS_GATE: BMS on K only when frob ok
+        // counters
+        int64_t n_refit  = 0;
+        int64_t n_bms_on = 0;
+        int64_t n_bms_off = 0;
+    };
+
+    static float kvq_env_float(const char * name, float dflt) {
+        const char * env = getenv(name);
+        return env && *env ? (float) atof(env) : dflt;
+    }
+
+    static int32_t kvq_env_int(const char * name, int32_t dflt) {
+        const char * env = getenv(name);
+        return env && *env ? (int32_t) atoi(env) : dflt;
+    }
+
+    // knob parse, shared by the fit path and the tests
+    static kvq_adaptive_cfg kvq_adaptive_cfg_parse() {
+        kvq_adaptive_cfg c;
+        if (getenv("LLAMA_KVQ_ADAPTIVE") == nullptr) {
+            return c; // default OFF: identical rates, no re-fit
+        }
+        c.on            = true;
+        c.sink_rate     = kvq_env_float("LLAMA_KVQ_BITS_SINK", 1.0f);
+        c.window_rate   = kvq_env_float("LLAMA_KVQ_BITS_WINDOW", 1.0f);
+        c.aged_rate     = kvq_env_float("LLAMA_KVQ_BITS_AGED", 1.0f);
+        c.window_chunks = kvq_env_int("LLAMA_KVQ_BITS_WINDOW_N", 2);
+        c.frob_thresh   = kvq_env_float("LLAMA_KVQ_FROB_THRESH", 0.0f);
+        c.refit_budget  = kvq_env_int("LLAMA_KVQ_FROB_BUDGET", 0);
+        c.bms_gate      = getenv("LLAMA_KVQ_BMS_GATE") != nullptr;
+        return c;
+    }
+
+    // LLAMA_KVQ_FROB_THRESH: re-fit at base bits, one at most, budget-capped
+    static bool kvq_adaptive_refit(float frob, const kvq_adaptive_cfg & cfg, int32_t n_refit_done) {
+        return cfg.frob_thresh > 0.0f && frob > cfg.frob_thresh && n_refit_done < cfg.refit_budget;
+    }
+
+    // position class of chunk ci in a publish of [c0, c1): 0 = sink chunk
+    // (the chunk holding positions [0, n_sink)), 1 = window (the newest
+    // window_chunks chunks of the publish), 2 = aged
+    static int32_t kvq_adaptive_class(int32_t ci, int32_t c0, int32_t c1, const kvq_adaptive_cfg & cfg) {
+        if (ci == 0) {
+            return 0; // the sinks live in chunk 0
+        }
+        return ci >= c1 - std::max(1, cfg.window_chunks) ? 1 : 2;
+    }
+
+    static float kvq_adaptive_rate(int32_t cls, const kvq_adaptive_cfg & cfg) {
+        return cls == 0 ? cfg.sink_rate : (cls == 1 ? cfg.window_rate : cfg.aged_rate);
     }
 
     // the LRU core of place(), one kv head, static inline so the CPU unit
@@ -821,6 +919,10 @@ private:
     int64_t stat_rows = 0; // rows fetched into the resident slots by prefetch
     int64_t stat_fit  = 0; // chunks whose codes/tables were fitted + published
     int64_t stat_pf_placed = 0; // gh #40: KIND_PREFETCH anchors built into graphs
+    // adaptive bits counters (issues #81/#82, report)
+    int64_t stat_refit   = 0; // frob-triggered per-chunk re-fits, at most 1 per unit
+    int64_t stat_bms_on  = 0; // units the BMS gate would leave ON (K frob > thresh)
+    int64_t stat_bms_off = 0; // units the BMS gate skips (the 0.254 b/v saving)
 
     llama_kvq_params params;
 
@@ -950,6 +1052,7 @@ private:
     std::mutex           pub_m;
     std::condition_variable pub_cv;
     std::vector<int32_t> pub_pages; // pages of the chunks of this publish
+    int32_t              pub_c0   = 0; // first chunk index of this publish
     std::atomic<bool>    pub_fit_ok{ true };
     int32_t              pub_seq   = 0;
     int32_t              pub_c0    = 0; // first chunk of this publish (page ci covers [ (pub_c0+ci)*n_crow ... ])

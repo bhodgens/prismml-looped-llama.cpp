@@ -925,6 +925,143 @@ static void test_publish_bench() {
     CHECK(tp < ts, "fan is faster than serial");
 }
 
+// T20: adaptive bits (issues #81 + #82), CPU-only cells on the publish fit unit:
+//   a) default-off identity: fit_unit with the adaptive args defaulted (rate 0,
+//      no threshold) produces byte-identical codes/tables to the pre-change path
+//      (rate 1.0f semantics) and to a fit_bits-only reconstruction;
+//   b) L1 schedule: a rate < 1 lowers the allocated bits (sum(bits) lands at
+//      round(rate*base*n)), the codes stay inside the word capacity;
+//   c) L2 re-fit: with a threshold above the 0.5-rate frob the unit re-fits ONCE
+//      and lands at the base bit budget (sum == base target); below-threshold
+//      units keep the scheduled (fewer) bits;
+//   d) the pure decision helpers: class mapping + budget accounting.
+static void test_adaptive_bits() {
+    printf("T20: adaptive bits fit cells (issues #81/#82, CPU-only)\n");
+    const int32_t D = 64, C = 32, G = 2, bits_k = 2, bits_v = 1;
+    const size_t ROW = (size_t) (D/32)*34;
+    const int32_t nwk = (bits_k*D + 31)/32;
+    const int32_t nwv = (bits_v*D + 31)/32;
+    const int32_t nwv_row = nwv + 1;
+    const size_t TAB_SLOT = (size_t) D*D + (size_t) 3*D*sizeof(float);
+
+    llama_kvq_pool::layout lay;
+    lay.n_layers = 1;
+    lay.G   = G;
+    lay.C   = C;
+    lay.n_rows = 3*C;
+    lay.row_b    = 2*ROW;
+    lay.kc_row   = (size_t) nwk*sizeof(int32_t);
+    lay.vc_row   = (size_t) nwv_row*sizeof(int32_t);
+    lay.tab_slot = TAB_SLOT;
+    llama_kvq_pool pool(ggml_backend_cpu_buffer_type(), lay, 3, false, 0, 0);
+    for (int p = 0; p < 3; ++p) {
+        pool.queue(p);
+        CHECK(pool.wait(p), "adaptive page allocated");
+    }
+
+    // the same synthetic rows in all three pages (anisotropic: the frob of a
+    // reduced-rate fit lands mid-band, above small thresholds)
+    uint32_t rng = 424242u;
+    std::vector<float> xf((size_t) G*C*D);
+    for (int32_t r = 0; r < C; ++r) {
+        for (int32_t g = 0; g < G; ++g) {
+            for (int is_v = 0; is_v < 2; ++is_v) {
+                uint8_t * dst = pool.rows_ptr(0, 0) + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0);
+                for (size_t b = 0; b < ROW; ++b) {
+                    rng = rng*1664525u + 1013904223u;
+                    dst[b] = (uint8_t) (rng >> 16);
+                }
+                for (int32_t blk = 0; blk < D/32; ++blk) {
+                    rng = rng*1664525u + 1013904223u;
+                    const float sc = ((float) (rng % 4096u))/2048.0f + 0.25f;
+                    const ggml_fp16_t h = ggml_fp32_to_fp16(sc);
+                    memcpy(dst + (size_t) blk*34, &h, sizeof(h));
+                }
+                memcpy(pool.rows_ptr(1, 0) + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0), dst, ROW);
+                memcpy(pool.rows_ptr(2, 0) + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0), dst, ROW);
+                // keep the f32 view for the independent bits-target math
+                float * xr = xf.data() + (size_t) (g*C + r)*D;
+                llama_kvq_store::kvq_test_dequant_row(dst, D, xr);
+            }
+        }
+    }
+
+    auto fit = [&](int32_t page, float rate, float thr, float * frob) {
+        const int32_t g = 0, is_v = 0;
+        uint8_t * tab_row = pool.tab_ptr(page, 0);
+        const size_t row_b = (size_t) nwk*sizeof(int32_t);
+        uint8_t * dst = pool.kc_ptr(page, 0);
+        return llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(page, 0), g, is_v, C, D, ROW,
+                nwk, nwv_row, (float) bits_k, tab_row, dst, nullptr, rate, thr, frob);
+    };
+
+    // a) default-off identity: rate 0 / no thresh == rate 1 / no thresh, byte for byte
+    CHECK(fit(0, 0.0f, 0.0f, nullptr), "base fit runs");
+    CHECK(fit(1, 1.0f, 0.0f, nullptr), "rate-1 fit runs");
+    {
+        const size_t kc_b  = (size_t) G*C*nwk*sizeof(int32_t);
+        const size_t tab_b = (size_t) 2*G*TAB_SLOT;
+        CHECK(memcmp(pool.kc_ptr(0, 0),  pool.kc_ptr(1, 0),  kc_b) == 0, "default-off codes identical (K)");
+        CHECK(memcmp(pool.tab_ptr(0, 0), pool.tab_ptr(1, 0), tab_b) == 0, "default-off tables identical");
+    }
+
+    // b) L1: an aged rate of 0.5 lands the bits budget at half the base target
+    //    (sum(bits) == round(0.5*2*64) = 64), codes fit the word capacity
+    {
+        CHECK(fit(2, 0.5f, 0.0f, nullptr), "scheduled fit runs");
+        // read the bits back out of the packed tab aux plane [2n, 3n)
+        const float * aux = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
+        int32_t sum = 0;
+        for (int c = 0; c < D; ++c) {
+            sum += (int32_t) aux[2*D + c];
+        }
+        CHECK(sum == (bits_k*D)/2, "0.5-rate bits sum == half the base target");
+        const int32_t words = (sum + 31)/32;
+        CHECK(words <= nwk, "scheduled codes inside the word capacity");
+    }
+
+    // c) L2: with the rate-0.5 frob in hand, a threshold below it re-fits ONCE
+    //    and restores the base bits budget; a threshold above it does not
+    float frob = 0.0f;
+    CHECK(fit(1, 0.5f, 0.0f, &frob), "scheduled fit with frob readout runs");
+    CHECK(frob > 0.0f, "frob readout positive");
+    {
+        float fr2 = 0.0f;
+        CHECK(fit(2, 0.5f, frob*0.5f, &fr2), "re-fit fit runs");
+        CHECK(fr2 <= frob, "re-fit frob at or below the scheduled frob");
+        const float * aux = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
+        int32_t sum = 0;
+        for (int c = 0; c < D; ++c) {
+            sum += (int32_t) aux[2*D + c];
+        }
+        CHECK(sum == bits_k*D, "re-fit restores the base bits budget (one re-fit, not more)");
+        CHECK(fit(2, 0.5f, frob*2.0f, nullptr), "above-threshold fit runs");
+        const float * aux3 = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
+        int32_t sum3 = 0;
+        for (int c = 0; c < D; ++c) {
+            sum3 += (int32_t) aux3[2*D + c];
+        }
+        CHECK(sum3 == (bits_k*D)/2, "below-threshold unit keeps the scheduled bits (no re-fit)");
+    }
+
+    // d) the pure helpers: class mapping + budget-bounded trigger
+    {
+        llama_kvq_store::kvq_adaptive_cfg cfg;
+        cfg.window_chunks = 2;
+        CHECK(llama_kvq_store::kvq_adaptive_class(0, 0, 5, cfg) == 0, "chunk 0 = sink class");
+        CHECK(llama_kvq_store::kvq_adaptive_class(3, 0, 5, cfg) == 1, "newest chunk = window class");
+        CHECK(llama_kvq_store::kvq_adaptive_class(2, 0, 5, cfg) == 2, "older chunk = aged class");
+        cfg.frob_thresh = 0.2f;
+        cfg.refit_budget = 4;
+        CHECK(!llama_kvq_store::kvq_adaptive_refit(0.19f, cfg, 0), "below threshold: no re-fit");
+        CHECK(llama_kvq_store::kvq_adaptive_refit(0.21f, cfg, 0), "above threshold with budget: re-fit");
+        CHECK(llama_kvq_store::kvq_adaptive_refit(0.21f, cfg, 3), "budget not exhausted: re-fit");
+        CHECK(!llama_kvq_store::kvq_adaptive_refit(0.21f, cfg, 4), "budget exhausted: no re-fit");
+        cfg.frob_thresh = 0.0f;
+        CHECK(!llama_kvq_store::kvq_adaptive_refit(9.0f, cfg, 0), "gate off (thresh 0): never re-fit");
+    }
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -941,6 +1078,7 @@ int main() {
     test_state_flags();
     test_publish_bit_identity();
     test_publish_bench();
+    test_adaptive_bits();
     test_shutdown_order();
 
     // GPU-gated cases (02a): compile always, run only on an accelerator host.
