@@ -30,9 +30,11 @@
 #include "kvq-attn-launch.cuh"
 
 // RDNA4 w32 only (CA-12: the RDNA3 builtin fails to compile for gfx1201)
-// gfx1201 (R9700) is RDNA4: the compiler defines __gfx1201__ for that target.
-// (the old `defined(RDNA4)` gate never fired - nothing defines RDNA4 in this build.)
-#if defined(GGML_USE_HIP) && defined(__gfx1201__)
+// HIP build: the policy + kernel are compiled on gfx1201 targets (the builtin is
+// gfx12-only); the kernel body self-guards on __gfx1201__ so non-RDNA4 HIP targets
+// (gfx1151 Strix) get a trap instead of wrong code. The dispatcher additionally
+// checks cc via kvq_attn_tile_wmma_ready_cc at runtime.
+#if defined(GGML_USE_HIP)
 #define KVQ_TILE_WMMA_AVAILABLE 1
 #else
 #define KVQ_TILE_WMMA_AVAILABLE 0
@@ -86,7 +88,7 @@ static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_b(const _Float16 * 
 template <int KVQ_D, int N, bool MS>
 static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const kvq_args a0,
         const ggml_fp16_t * tk16, const ggml_fp16_t * tv16, const int part0, const int rows_blk) {
-#if KVQ_TILE_WMMA_AVAILABLE
+#if KVQ_TILE_WMMA_AVAILABLE && defined(__gfx1201__)
     constexpr int KVQ_NGRP  = KVQ_NTHREADS/32; // warps = column groups of 16
     constexpr int KVQ_PITCH = 17;              // LDS pitch of the 16x16 P tile (bank spread)
     constexpr int KVQ_MI    = KVQ_D/16;        // chained mma per tile
@@ -235,7 +237,8 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
     }
 #else
     GGML_UNUSED_VARS(a0, tk16, tv16, part0, rows_blk);
-    NO_DEVICE_CODE;
+    // compiled for a non-gfx1201 HIP target: trap rather than compute garbage
+    GGML_ABORT("kvq_attn: WMMA resident kernel requires gfx1201");
 #endif // KVQ_TILE_WMMA_AVAILABLE
 }
 
