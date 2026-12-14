@@ -674,3 +674,91 @@ stop-recommendation on top-1 < 0.90 at 128K), `scripts/kvq-perf.sh` (matrix + ba
 (step 9: identical ~126K filler preamble both arms + per-request activation proof +
 saturation screening, CA-17 item 3) run from the same evidence dirs under
 ~/git/kvq-eval/ on the hosts.
+
+### 7.7 Dials reference + shipped config + sweep plan (issue #79)
+
+Every knob that changes kvq behavior, one row per dial. "Ship status" labels:
+**proven** (default-off identity + band or parity evidence on the ruling config),
+**band-re-arm-required** (works, but any ship claim needs the C5b band re-run for
+that config first - owner gate), **research** (no ship path, evidence sim-only or
+placeholder thresholds).
+
+#### 7.7.1 Dial table
+
+| dial | CLI / env | values | default | measured effect | interactions | ship status |
+|---|---|---|---|---|---|---|
+| mode enable | `--kvq` / `LLAMA_ARG_KVQ` | flag | OFF | default-off doctrine: absent flag = zero kvq nodes, byte-identical (parity cell P4) | implies `-ctk q8_0 -ctv q8_0` and `-fa on` (arg.cpp:2498-2511) | proven (identity) |
+| tier | `--kvq-tier N` / `LLAMA_ARG_KVQ_TIER` | 1 (VRAM) / 2 (host) | 2 | tier-1 = capacity mode: q8 parity at shallow-mid ctx + VRAM win; tier-2 depth cost is the #66/#67/#110 line | tier-1 never engages below ~131K on 12 GB cards (gh80: 4096 resident slots < 8192-row chunks, chunks_fit=0, dense no-op at 31K/65K); Strix host tier is same-LPDDR5x (downgraded, leaf 06) | tier-1 proven (capacity); tier-2 band-re-arm-required |
+| K bits | `--kvq-bits-k N\|auto` / `LLAMA_ARG_KVQ_BITS_K` | 1..8, or `auto` (#83 branch) | 2 | THE quality lever at fixed kernels: sealkv A/B + #71 re-gate show 2/1 fails band + adversarial-text degeneration, 4/4 generates clean; effective bits per chunk-8192 b/v: base 1.794, +BMS 2.048, +sink 2.548 (tables 0.263 = biggest single lever) | in auto mode the explicit value is the CAP (floor 2bK/1bV); interacts with resident-cap (bigger tables = more VRAM per resident row) | band-re-arm-required |
+| V bits | `--kvq-bits-v N\|auto` / `LLAMA_ARG_KVQ_BITS_V` | 1..8, or `auto` (#83 branch) | 1 | see K bits; V rides the same effective-bits accounting | in auto mode the explicit value is the CAP (floor 1bV) | band-re-arm-required |
+| resident cap | `--kvq-resident-cap N` / `LLAMA_ARG_KVQ_RESIDENT_CAP` | rows | 4096 | more q8 rows in VRAM = less coarse-scan load = faster AND closer to q8, VRAM linear; ALSO the engagement floor: cap < 8192 means no chunk ever fits resident (gh80 dense no-op) | gates tier-1 engagement at shallow ctx on 12 GB cards; trades against bits (table VRAM per row) | proven (mechanism); swept value pending #67/#110 |
+| lookahead | `--kvq-lead N` / `LLAMA_ARG_KVQ_LEAD` | chunks | 2 | N-2 lookahead; lead window = recall vs state-machine cost | T=1 assumption; lead=1 halves the window but recall cliff unproven (leaf 05 trigger 4) | proven at 2 (default); other values research |
+| sinks | (no CLI; `kvq_n_sink`) | rows | 4 | pinned attention-sink rows never evicted | sink-exact(128) is a sim-only shaping lever (2.548 b/v effective); live CLI form does not exist | proven at 4; sink-exact research |
+| chunk rows | (no CLI; `kvq_chunk_rows`) | rows | 8192 | frozen by leaf 01 from C2; the engagement granularity | resident-cap must be >= chunk rows for any packed-path engagement | frozen |
+| BMS-K | sim harness only: `--bms 16` (test-kvq-fidelity), `--bms-v 0` to keep V legacy | dim count | off in ship binaries | effective bits 1.794 -> 2.048 b/v; BMS-on-V is net-negative (ruled OFF in every fair cell) | sim shaping lever; interacts with sink/window-exact | research (sim-only) |
+| RHT / window-exact / v-writeback | sim harness only: `--rht`, `--window 256`, `--v-writeback 0/1` | - | off | shaping cell D/E levers (issue #27 sweep); no live CLI | sim-only, pairs with BMS rows | research (sim-only) |
+| kill switch | `LLAMA_KVQ_DISABLE=<any>` | presence | unset | full dense/f16 path, zero kvq nodes; presence-based (`=0` STILL disables) | overrides everything, emergency-only | proven |
+| dense fallback | `LLAMA_KVQ_DENSE_FALLBACK` | presence | unset | restores the old dense numerics of the q8-identical path (llama-graph.cpp:3574-3577) | none at ship defaults | proven |
+| fit threads | `LLAMA_KVQ_FIT_THREADS=N` | 0 = auto | 0 | fit fan width, perf-only, codes unchanged | none (determinism-safe) | proven |
+| N-parallel guard | `LLAMA_KVQ_FORCE_NP=1` | presence | unset | keeps n_parallel=N instead of forcing 1 -> stays dense (OQ4 refusal escape) | multi-seq is hard-refused anyway | proven |
+
+Feature-branch dials (UNMERGED, no ship status until they land + band re-arm):
+
+| dial | branch | CLI / env | values | default | effect | ship status |
+|---|---|---|---|---|---|---|
+| adaptive bits L1 (#81) | feat/kvq-adaptive-bits @ 84da33df9 | `LLAMA_KVQ_ADAPTIVE=<presence>` + per-class rates | rates 0.0..x fractions of base bits | OFF; on = all rates 1.0 (identity) | per-chunk position-class bit schedule: `LLAMA_KVQ_BITS_SINK` (chunk 0), `LLAMA_KVQ_BITS_WINDOW` (newest `LLAMA_KVQ_BITS_WINDOW_N` chunks, default 2), `LLAMA_KVQ_BITS_AGED` (the rest) | band-re-arm-required (default-off identity proven) |
+| adaptive bits L2 (#82) | feat/kvq-adaptive-bits @ 84da33df9 | `LLAMA_KVQ_FROB_THRESH=f`, `LLAMA_KVQ_FROB_BUDGET=n`, `LLAMA_KVQ_BMS_GATE=<presence>` | thresh > 0 arms; budget caps re-fits per publish | 0 / 0 / off | frob-triggered per-chunk re-fit at base bits, one at most, budget-capped; BMS-on-K only when frob ok | band-re-arm-required (default-off identity proven) |
+| autobits (#83) | feat/kvq-autobits @ 1984b0be0 | `--kvq-bits-k auto` / `--kvq-bits-v auto`; explicit N = CAP | floor 2bK/1bV, caps default 4bK/2bV | OFF | quality-at-budget closed loop on frob / margin-EWMA / gap proxies; budget-capped allocation; edge-triggered with hold=8 (deterministic schedule) | band-re-arm-required - thresholds are PLACEHOLDERS until the C5b band re-arm recalibrates them (owner gate, llama-kvq-autobits.h header note); tunable via `LLAMA_KVQ_AUTO_FROB_HI` / `LLAMA_KVQ_AUTO_MARGIN_LO` / `LLAMA_KVQ_AUTO_MARGIN_HI` |
+
+#### 7.7.2 Recommended shipped config (per tier)
+
+Tier-1, capacity mode (the shippable-today AMD config post-#65/#71):
+
+```
+--kvq --kvq-tier 1 -fa on -ctk q8_0 -ctv q8_0 \
+  --kvq-bits-k 4 --kvq-bits-v 4 \
+  --kvq-resident-cap 8192 \
+  LLAMA_ATTN_POS_MASK_DISABLE=1
+```
+
+- bits 4/4 not the 2/1 defaults: 2/1 fails band + adversarial-text degeneration, 4/4
+  generates clean (sealkv A/B + #71 re-gate). Ship status: band-re-arm-required for the
+  exact 4/4 tier-1 cell (one C5b re-run closes it).
+- resident-cap 8192 not 4096: 4096 < one 8192-row chunk = packed path never engages
+  (gh80). This is the documented engagement floor: tier-1 never engages below ~131K ctx
+  on 12 GB cards at any cap that fits VRAM; below that it is a dense no-op by design.
+- Proven facts to cite: q8 parity at 127.5K (20.5 vs 20.4 t/s) + the big VRAM win;
+  C5b owner bars top-1 0.9779@32K / 0.9686@128K hold on the ruling config.
+- Requires posmask OFF (CA-2 ruling, section 7.3).
+
+Tier-2, host mirror (default tier): NO shipped config yet. The depth cost is the
+#66/#67/#110 line; every combination (bits x cap x tier-2) is band-re-arm-required
+and the perf matrix has no recorded e2e tier-2 depth rows. Recommend nothing here
+until the sweep below produces a winner.
+
+Adaptive (L1/L2) and autobits: research. Not recommended in any shipped config:
+both branches need the band re-arm on their own configs before any ship claim, and
+autobits thresholds are placeholders by the branch's own header.
+
+#### 7.7.3 Sweep plan (produces swept defaults once #67/#110 land)
+
+Cells: {bits 2/1, 2/4, 4/4} x {resident-cap 8192, 16384} x {tier 1, 2}, plus the
+autobits arm (auto/auto at default caps) as a fifth bits cell once #83 lands.
+Ctx depths: 32K, 64K, 127.5K, 256K (32K documents the tier-1 dense no-op floor
+per gh80; 127.5K is the #9 bar depth). Bars per cell, same harness as
+scripts/kvq-parity.sh + kvq-perf.sh:
+
+1. t/s ratio kvq/q8 (paired same-session, medians of 3) - the #9 bar >= 1.15 at ctx
+   >= 131072 stays the headline gate.
+2. VRAM + pinned-host footprint per cell (the capacity claim).
+3. Band cell: KLD <= 0.005, top-1 >= frozen C5b bar (0.9779@32K / 0.9686@128K),
+   max pre-flip margin <= 12.0 - one band run per WINNING cell, not per cell in the
+   matrix (cost control).
+4. Adversarial-text degeneration probe on the winning cell (the 2/1 failure mode).
+
+Output: the winning cell per tier becomes the baked default in llama-kvq-params.h +
+server defaults, gets a band cell in section 7.4, and this section's table flips its
+ship status to proven. Until then the recommendation in 7.7.2 stands with its
+band-re-arm-required label. Constraint carried forward: tier-1 never engages below
+~131K on 12 GB cards (gh80) - sweep rows below that depth are no-op-documenting
+cells only, not quality evidence.
