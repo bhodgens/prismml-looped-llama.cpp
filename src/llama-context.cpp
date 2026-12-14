@@ -844,8 +844,18 @@ void llama_context::kvq_store_init() {
     }
 
     const int32_t D = model.hparams.n_embd_head_k();
-    // #68 loopres: LLAMA_KVQ_LOOPRES=0 and unset flag both mean planes = 0
-    const int32_t lr_planes = llama_kvq_loopres_active(cparams.kvq);
+    // #68 loopres: LLAMA_KVQ_LOOPRES=0 and unset flag both mean planes = 0.
+    // planes derive from the loop passes (leaf 01 note: the flag sets a default
+    // of 2; a looped model with T_max != 3 overrides to T_max - 1 so the
+    // build-time eligibility equality holds for the model being served)
+    const int32_t lr_planes = [&]() {
+        int32_t n = llama_kvq_loopres_active(cparams.kvq);
+        if (n > 0 && model.hparams.loop_passes_max > 1) {
+            n = std::min(n, (int32_t) model.hparams.loop_passes_max - 1);
+        }
+        return n;
+    }();
+    cparams.kvq.loopres_planes = lr_planes;
     try {
         kvq_store.reset(new llama_kvq_store(*kv, D, (int32_t) kv->get_size(),
                 cparams.kvq.chunk_rows, cparams.kvq.bits_k, cparams.kvq.bits_v,

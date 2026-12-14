@@ -80,6 +80,12 @@ public:
         ggml_tensor * kc    = nullptr; // i32 [nwk, C, G, n_pages]
         ggml_tensor * vc    = nullptr; // i32 [nwv + 1, C, G, n_pages]
         ggml_tensor * tab   = nullptr; // i8 [TAB_SLOT, 2*G, n_pages]
+        // #68 loopres: device mirror of the pages' delta sections (empty when the
+        // mode is off; dtabk rows are the kernel-layout refit rows, sec 4.3)
+        std::vector<ggml_tensor *> dkc;  // p: i32 [nwdk, C, G, n_pages]
+        std::vector<ggml_tensor *> dvc;  // p: i32 [nwvd + 1, C, G, n_pages]
+        ggml_tensor * dtab  = nullptr;   // i8 [refit_slot, 2*G*n_delta, n_pages] (raw, host-format rows)
+        ggml_tensor * dtabk = nullptr;   // i8 [refit_slot, 2*G*n_delta, n_pages] (kernel-layout rows)
         ggml_tensor * rkv   = nullptr; // q8_0 [D, cap_tot, G, 2], alias of the start of rkv_h
         ggml_tensor * rkv_h = nullptr; // f32 [ROW/4, 2*G*cap_tot + N_TRASH]
         ggml_tensor * ridx  = nullptr; // i32 [cap_tot, G]
@@ -606,12 +612,23 @@ public:
     // built over this sequence, N_TBUF=4 documented unproven at T >= 3).
     // host_max_bytes: cap of the page host memory, 0: none.
     // loopres_planes/bits (#68 phase 4): 0 = off, pages keep the anchor-only layout.
+    // loopres_geom (#68 leaf 02): the looped model's slot layout, only read with
+    // planes > 0. n_phys = the physical block count (m_loop_n_phys), start/end =
+    // the looped core span. With planes on, the store collapses to ONE layer per
+    // physical attention slot: the virtual pass slots [n_phys, n_phys +
+    // (planes)*(end-start)) become the in-page delta appendices of their anchor
+    // (L1 aliasing, design 4.2); each anchor keeps the pass ring mirrors as its
+    // delta sources. No new slot groups are allocated by the store.
+    // (the struct itself is llama_kvq_loopres_geom at file scope in
+    // llama-kvq-params.h: a nested type's default member initializers cannot
+    // feed the ctor default argument, clang EMC1)
     llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, int32_t n_rows,
             int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
             int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
             size_t host_max_bytes = 0, size_t host_keep_bytes = 0,
             const std::vector<int32_t> & layer_order = {},
-            int32_t loopres_planes = 0, int32_t loopres_bits_k = 1, int32_t loopres_bits_v = 2);
+            int32_t loopres_planes = 0, int32_t loopres_bits_k = 1, int32_t loopres_bits_v = 2,
+            const llama_kvq_loopres_geom & geom = {});
     ~llama_kvq_store();
 
     // checks the parameters against the allocation, performs the vendor
@@ -713,6 +730,52 @@ public:
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
     void set_n_coarse(int32_t seq, int32_t n);
     void set_n_host(int32_t seq, int32_t n);
+
+    // #68 loopres lifecycle (criterion 5): the sequence dropped positions above
+    // n_pos (seq_rm / rs_rollback truncate / ctx-clear via n_pos = 0). One call
+    // carries every sub-plane: the coarse + host bounds are the only counters
+    // the delta appendices share with their anchor, whole chunks past the bound
+    // go back to the pool, partial chunks keep their page (rows past the bound
+    // are hidden by the bound). join-first, like set_n_coarse (gh #64 / R2).
+    // true when any bound moved. bumps the epoch: reused graphs baked the old
+    // n_coarse into their tail views.
+    bool seq_bounds(int32_t seq, int32_t n_pos);
+
+    // the pure bound arithmetic behind seq_bounds, shared with the unit cells
+    struct seq_trim {
+        int32_t n_coarse;  // the new coarse bound
+        int32_t n_host;    // the new host bound
+        int32_t c_release; // first chunk fully above n_pos (release_from arg)
+    };
+    static seq_trim kvq_test_seq_trim(int32_t n_coarse, int32_t n_host, int32_t n_page,
+            int32_t n_crow, int32_t n_pos) {
+        seq_trim t;
+        t.n_coarse  = std::min(n_coarse, std::max(n_pos, 0));
+        t.n_host    = std::max(std::min(n_host, std::max(n_pos, 0)), t.n_coarse);
+        // the chunk of the last live row stays; chunks fully above n_pos go
+        const int32_t c_live = (n_pos + n_crow - 1)/n_crow; // chunks holding live rows
+        t.c_release = std::min(std::max(c_live, 0), n_page);
+        return t;
+    }
+
+    // #68 loopres L1: the delta-source ring mirrors of one store layer
+    // (pass p's cache tensors, null when the layer has no pass mirror), set at
+    // ctor + rebind_cache. public for the cache-surface cells.
+    int32_t n_loopres_planes() const { return n_delta; }
+
+    // the layer ids of the collapsed L1 sequence: keep ids[i] when it is a
+    // physical anchor (i < n_phys) or past the pass region (MTP block); static
+    // inline: the ctor and the cache-surface cells compile the SAME filter.
+    static std::vector<int32_t> kvq_test_l1_keep_ids(const std::vector<int32_t> & ids,
+            int32_t n_phys, int32_t span, int32_t planes) {
+        std::vector<int32_t> keep;
+        for (const int32_t il : ids) {
+            if (il < n_phys || il >= n_phys + span*planes) {
+                keep.push_back(il);
+            }
+        }
+        return keep;
+    }
 
     // the resident slots of the sequence start empty (the sinks stay)
     void reset_resident(int32_t seq);
@@ -884,6 +947,11 @@ private:
     int32_t nwvd      = 0; // delta V code words per row (gain word appended on top)
     int32_t lrk       = 0; // delta K/V avg bits (1..4)
     int32_t lrv       = 0;
+    // #68 loopres L1: the looped model's slot layout recorded at ctor (0 = off);
+    // the virtual pass slot of anchor layer il at plane p is
+    // loopres_nphys + p*loopres_span + (il - core_start), il in the core span
+    int32_t loopres_span  = 0;
+    int32_t loopres_nphys = 0;
     int32_t cap       = 0; // evictable slots
     int32_t n_sink    = 0;
     int32_t cap_tot   = 0;
@@ -1039,6 +1107,8 @@ private:
     std::vector<int32_t> pub_pages; // pages of the chunks of this publish
     std::atomic<bool>    pub_fit_ok{ true };
     int32_t              pub_seq   = 0;
+    int32_t              pub_c0    = 0; // first chunk index of pub_pages (#68 loopres delta addressing)
+    std::vector<llama_kvq_table> pub_ts; // anchor tables captured per fit unit (#68 loopres delta refit)
     int32_t              pub_bound = 0;
     int32_t              pub_n     = 0;
     bool                 pub_prof  = false;

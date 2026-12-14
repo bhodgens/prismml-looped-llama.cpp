@@ -49,3 +49,32 @@ inline int32_t llama_kvq_loopres_active(const llama_kvq_params & p) {
     }
     return p.loopres_planes;
 }
+
+// the looped-model slot geometry passed to the store ctor (leaf 02): hoisted to
+// file scope so the ctor default argument can use the NSDMIs (EMC1).
+struct llama_kvq_loopres_geom {
+    int32_t n_phys = 0;
+    int32_t start  = 0;
+    int32_t end    = 0;
+};
+
+// the T-gate of kvq eligibility (gh #78 / #68 loopres): T=1 registers/packs as
+// before (context init runs this with loop_passes == 1; the looped graph ctor
+// mutates it per build and the build gate re-checks). T>=2 packs ONLY when
+// loopres is active and the page planes cover exactly the later passes
+// (planes == T-1): a kill switch, a missing flag, or a LLAMA_LOOPED_PASSES
+// clamp mismatch keeps the gh #78 refusal - byte-identical default path.
+inline bool llama_kvq_loopres_allows_passes(const llama_kvq_params & p, int32_t loop_passes) {
+    if (loop_passes <= 1) {
+        return loop_passes == 1;
+    }
+    return llama_kvq_loopres_active(p) == loop_passes - 1;
+}
+
+// R3 (audit 4.2/4.4, risk 4): RoPE K-shift re-rotates the stored row; under L1
+// aliasing that is linear on the reconstructed row, not on the independently
+// coded planes (R(a)+d != R(a+d)), so the alias cache refuses can_shift and the
+// dense fallback / ctx-shift decline takes over (common.cpp:1505, server 1411)
+inline bool llama_kvq_l1_allows_kshift(int32_t loopres_planes) {
+    return loopres_planes <= 0;
+}
