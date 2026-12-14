@@ -29,19 +29,10 @@
 
 #define KVQ_MAX_STREAM GGML_KVQ_MAX_STREAM
 
-// #68 loopres leaf 03 (design 4.3, audit sec 3): the decode double-read. Mode
-// flag on op_params[2] (the base mode rides mode & 0xff, C1b scheme unchanged).
-// The alias operand set needs src[10..12]; those slots exist only once the
-// graph leaf raises GGML_MAX_SRC to 13 (wiring + blast-radius list:
-// plans/loopres/03-notes.md). Off that tree the whole path compiles to nothing
-// and no flag is ever set: today's behavior, byte-for-byte.
-#define KVQ_MODE_LOOPRES 0x200
-#if GGML_MAX_SRC >= 13
-#define KVQ_ALIAS_SRC 1
-#else
-#define KVQ_ALIAS_SRC 0
-#endif
-
+// #68 loopres leaf 03 (design 4.3, audit sec 3): the decode double-read. The
+// flag + delta-plane bits ride op mode (GGML_KVQ_LOOPRES in ggml.h, plane =
+// op_params[15]); the alias operand set is src[10..12] (GGML_MAX_SRC 13, this
+// tree). today's behavior off the flag: byte-for-byte.
 // Streams (the sequences of a ubatch). The host fields below are the LAYOUT: the largest numbers over the streams, they size the
 // grids and the scratch buffers (one slice of each buffer per stream). Each kernel block works on one stream s = a grid index
 // and first builds its view (kvq_sview): the pointers of the stream, and the LOGICAL numbers of the stream (ncs ... cblk), the
@@ -64,17 +55,17 @@ struct kvq_args {
     const float * q; int64_t q_nb1, q_nb2;          // in elements
     const char  * kc; int64_t kc_nb1, kc_nb2, kc_nb3; // kc_nb3: one page
     const char  * vc; int64_t vc_nb1, vc_nb2, vc_nb3;
-    // #68 loopres (KVQ_MODE_LOOPRES): the pass-p delta rows of the same page/row
+    // #68 loopres (GGML_KVQ_LOOPRES): the pass-p delta rows of the same page/row
     // index space (L1 aliasing), decode: row_hat = dequant(anchor) + dequant(delta_p)
     const char  * dk; int64_t dk_nb1, dk_nb2, dk_nb3; // i32 [nwdk, C, G, n_pages]
     const char  * dv; int64_t dv_nb1, dv_nb2, dv_nb3; // i32 [nwvd + 1, C, G, n_pages] (gain word last)
     const int8_t * dtab;                              // refit_slot [2*G][1] kernel-layout rows: step*scale f32[D] + bits u8[D]
     int64_t dtab_nb1;                                 // in bytes, one (head, K/V) row
     int loopres;                                      // 0: anchor only (today), 1: pass-p double-read
-    int32_t * qtd;   // [n_chunk*G][N][D] qtf * (delta step / anchor step), the delta K fields' qt plane (prep)
-    uint4    * dkpair; // [n_chunk*G][D/2] delta K unpack fields (prep, from the dtab bits)
-    uint2    * dvfld;  // [n_chunk*G][D] delta V unpack fields (prep)
-    float    * dstep;  // [n_chunk*G][2][D] refit step*scale per K/V plane (prep, from dtab)
+    int lr_plane;                                     // 0-based delta plane (op_params[15])
+    int nwdk, nwvd;                                   // delta K words, delta V words (no gain)
+    int n_planes;                                     // delta planes per dtab slot group
+    int nst_dk, nst_dv;                               // stored components of the delta K/V tables
     const int32_t * pt;                             // logical chunk -> physical page of the codes and tables
     const int8_t * tinv; int64_t tinv_nb2, tinv_nb3; // in elements
     const float * taux; int64_t taux_nb2, taux_nb3; // in elements
@@ -1006,10 +997,12 @@ static void kvq_set_smem() {
 }
 
 template <int KVQ_D>
-static size_t kvq_coarse_smem(const int N, const int ld_st, const int L) {
+static size_t kvq_coarse_smem(const int N, const int ld_st, const int L, const bool loopres) {
     constexpr int KVQ_LDT = KVQ_D + 8;
+    // + the loopres delta field LUTs (s_dkp [D/2] uint4, s_dvfld [D] uint2)
     return N*KVQ_LDT*sizeof(half) + N*KVQ_LDP*sizeof(half) + KVQ_D/2*sizeof(uint4) + 2*KVQ_WARPS*N*sizeof(float)
-        + KVQ_NBUF*ld_st*sizeof(uint32_t) + KVQ_NBUF*L*KVQ_T*sizeof(half);
+        + KVQ_NBUF*ld_st*sizeof(uint32_t) + KVQ_NBUF*L*KVQ_T*sizeof(half)
+        + (loopres ? KVQ_D/2*sizeof(uint4) + KVQ_D*sizeof(uint2) : 0);
 }
 
 template <int KVQ_D>
@@ -1151,6 +1144,9 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * rkv  = dst->src[7];
     const ggml_tensor * ridx = dst->src[8];
     const ggml_tensor * mask = dst->src[9];
+    const ggml_tensor * dk   = dst->src[10];
+    const ggml_tensor * dv   = dst->src[11];
+    const ggml_tensor * dtb  = dst->src[12];
 
     const int  mode_raw = ggml_get_op_params_i32(dst, 2);
     const bool no_vgain = (mode_raw & GGML_KVQ_NO_VGAIN) != 0;
@@ -1159,6 +1155,10 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool attn  = mode == GGML_KVQ_ATTN || lse;
     const bool topk  = mode == GGML_KVQ_SCORE_TOPK;
     const bool score = mode == GGML_KVQ_SCORE || topk;
+    // #68 loopres: the delta plane rides op_params[15] (the ctor wrote it); the
+    // delta tensors are on device pages like kc/vc, same strides shape
+    const int lr_plane = ggml_get_op_params_i32(dst, 15);
+    const bool loopres = attn && (mode_raw & GGML_KVQ_LOOPRES) && dk && dv && dtb;
     // C1b reserved slots carry the top-k scalars (the score-topk ctor lands with leaf 03)
     const int  n_top  = topk ? ggml_get_op_params_i32(dst, 13) : 0;
     const int  n_sink = topk ? ggml_get_op_params_i32(dst, 14) : 0;
@@ -1214,6 +1214,11 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     a.nrk      = a.nwk + 2;
     a.nrv      = a.nwv + 2;
     a.scale2   = ggml_get_op_params_f32(dst, 0)*KVQ_LOG2E;
+    a.loopres  = loopres ? 1 : 0;
+    a.lr_plane = lr_plane;
+    a.nwdk     = loopres ? (int) dk->ne[0] : 0;
+    a.nwvd     = loopres ? (int) dv->ne[0] - 1 : 0; // - the f16 gain word
+    a.n_planes = loopres ? (int) (dtb->ne[1]/(2*a.G)) : 0;
 
     a.q     = (const float *) q->data;
     a.q_nb1 = q->nb[1]/sizeof(float);
@@ -1225,6 +1230,15 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a.pt_nb1 = pt->nb[1]/sizeof(int32_t);
         if (attn) {
             a.vc = (const char *) vc->data; a.vc_nb1 = vc->nb[1]; a.vc_nb2 = vc->nb[2]; a.vc_nb3 = vc->nb[3];
+        }
+        if (loopres) {
+            // #68 loopres delta operands: dkc[p] [nwdk, C, G, n_pages] i32,
+            // dvc[p] [nwvd + 1, C, G, n_pages] i32 (f16 gain last), dtab
+            // [refit_slot, 2*G*n_planes, n_pages] i8; the kernels index the
+            // plane p slice at (int64_t) lr_plane*page_plane_bytes (dk_nb3)
+            a.dk = (const char *) dk->data; a.dk_nb1 = dk->nb[1]; a.dk_nb2 = dk->nb[2]; a.dk_nb3 = dk->nb[3];
+            a.dv = (const char *) dv->data; a.dv_nb1 = dv->nb[1]; a.dv_nb2 = dv->nb[2]; a.dv_nb3 = dv->nb[3];
+            a.dtab = (const int8_t *) dtb->data; a.dtab_nb1 = dtb->nb[1];
         }
     }
     if (a.cap > 0) {

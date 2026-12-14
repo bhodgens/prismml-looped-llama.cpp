@@ -221,7 +221,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            13
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -632,7 +632,11 @@ extern "C" {
         GGML_KVQ_SCORE      = 2,   // res [n_coarse_max, G, L, S] f32 (prefetch scoring)
         GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
         GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
-        GGML_KVQ_NO_VGAIN   = 0x100 // flag: vc carries no per-row f16 gain word
+        GGML_KVQ_NO_VGAIN   = 0x100, // flag: vc carries no per-row f16 gain word
+        // #68 loopres (design 4.3): decode double-read flag + delta plane index.
+        // plane = (mode >> 10) & 3 (0-based delta appendix; T=3 -> planes 0..1).
+        // src[10..12] carry dkc/dvc/dtab (needs GGML_MAX_SRC 13).
+        GGML_KVQ_LOOPRES    = 0x200
     };
 #define GGML_KVQ_MAX_STREAM 8
 
@@ -652,7 +656,14 @@ extern "C" {
             struct ggml_tensor * rkv,   // [D, cap, G, 2*S]        q8_0 resident K/V
             struct ggml_tensor * ridx,  // [cap, G, S]             i32
             struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
-            float scale, int n_coarse, int n_chunk_rows, int mode);
+            float scale, int n_coarse, int n_chunk_rows, int mode,
+            // #68 loopres delta operands (src[10..12]), NULL when mode has no
+            // GGML_KVQ_LOOPRES: dkc[p] i32 [nwdk, C, G, n_pages], dvc[p] i32
+            // [nwvd + 1, C, G, n_pages] (f16 gain word last), dtab i8
+            // [refit_slot, 2*G*n_planes, n_pages] (step f32[D] + bits u8[D])
+            struct ggml_tensor * loopres_plane_k,
+            struct ggml_tensor * loopres_plane_v,
+            struct ggml_tensor * loopres_dtab);
 
     // gh #40 (plans/kvq C1): the fused score/top-k ctor - same operand set as
     // ggml_kvq_attn, mode fixed to GGML_KVQ_SCORE_TOPK, res [n_top, G*L*S, 2] f32
@@ -804,7 +815,9 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+#if GGML_MAX_SRC < 13
+        char padding[8]; // consumed by the 13th src slot (the loopres alias set)
+#endif
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);

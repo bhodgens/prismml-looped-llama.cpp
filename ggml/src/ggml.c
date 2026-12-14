@@ -6745,7 +6745,10 @@ struct ggml_tensor * ggml_kvq_attn(
         float                 scale,
         int                   n_coarse,
         int                   n_chunk_rows,
-        int                   mode) {
+        int                   mode,
+        struct ggml_tensor  * loopres_plane_k,
+        struct ggml_tensor  * loopres_plane_v,
+        struct ggml_tensor  * loopres_dtab) {
     GGML_ASSERT(q->type == GGML_TYPE_F32);
     GGML_ASSERT(q->ne[0] == 128 || q->ne[0] == 256); // D in {128, 256}
     GGML_ASSERT(q->ne[3] >= 1 && q->ne[3] <= GGML_KVQ_MAX_STREAM); // S streams
@@ -6755,6 +6758,12 @@ struct ggml_tensor * ggml_kvq_attn(
     GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_SCORE ||
                 base == GGML_KVQ_ATTN_LSE || base == GGML_KVQ_SCORE_TOPK);
     GGML_ASSERT(base == GGML_KVQ_ATTN || base == GGML_KVQ_ATTN_LSE); // SCORE_TOPK has its own ctor (leaf 03)
+
+    // #68 loopres: the alias operand set rides the reserved bits of mode; only
+    // the plain ATTN base carries deltas (the score paths scan anchor codes).
+    const bool loopres = (mode & GGML_KVQ_LOOPRES) != 0;
+    const int32_t lr_plane = loopres ? ((mode >> 10) & 0x3) : -1;
+    GGML_ASSERT(!loopres || (lr_plane >= 0 && loopres_plane_k && loopres_plane_v && loopres_dtab));
 
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
@@ -6774,7 +6783,8 @@ struct ggml_tensor * ggml_kvq_attn(
     ggml_set_op_params_i32(result, 2, mode);
     ggml_set_op_params_i32(result, 3, kc ? (int32_t) (kc->ne[1]*kc->ne[3]) : 0); // n_coarse_max
     ggml_set_op_params_i32(result, 4, n_chunk_rows);
-    // op_params[5..12] (per-stream n_coarse) and [13..15] (reserved) stay 0
+    ggml_set_op_params_i32(result, 15, lr_plane);
+    // op_params[5..12] (per-stream n_coarse) and [13..14] (reserved) stay 0
 
     result->op     = GGML_OP_KVQ_ATTN;
     result->src[0] = q;
@@ -6787,6 +6797,9 @@ struct ggml_tensor * ggml_kvq_attn(
     result->src[7] = rkv;
     result->src[8] = ridx;
     result->src[9] = mask;
+    result->src[10] = loopres_plane_k;
+    result->src[11] = loopres_plane_v;
+    result->src[12] = loopres_dtab;
 
     return result;
 }
@@ -6880,9 +6893,31 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     GGML_ASSERT(pt->ne[0] >= (n_coarse + n_chunk_rows - 1)/n_chunk_rows);
 
     const int32_t kvq_mode = ggml_get_op_params_i32(node, 2);
-    const int i0 = (kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK ? 15 : 13; // topk uses [13]=n_top [14]=n_sink
-    for (int i = i0; i < 16; i++) {
-        GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved
+    if ((kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK) {
+        for (int i = 15; i < 16; i++) {
+            GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved ([13]=n_top [14]=n_sink)
+        }
+        return;
+    }
+    // #68 loopres: the alias operand set must be all-or-nothing and shape-consistent
+    if (kvq_mode & GGML_KVQ_LOOPRES) {
+        const struct ggml_tensor * dk  = node->src[10];
+        const struct ggml_tensor * dv  = node->src[11];
+        const struct ggml_tensor * dtb = node->src[12];
+        GGML_ASSERT(dk && dv && dtb);
+        GGML_ASSERT(dk->type == GGML_TYPE_I32 && dv->type == GGML_TYPE_I32 && dtb->type == GGML_TYPE_I8);
+        GGML_ASSERT(dk->ne[1] == n_chunk_rows && dv->ne[1] == n_chunk_rows);
+        GGML_ASSERT(dk->ne[2] == G && dv->ne[2] == G);
+        GGML_ASSERT(dk->ne[3] == kc->ne[3] && dv->ne[3] == kc->ne[3] && dtb->ne[2] == kc->ne[3]);
+        GGML_ASSERT(dv->ne[0] == dk->ne[0] + 1); // the delta V gain word
+        GGML_ASSERT(dtb->ne[0] == tab->ne[0]);   // one refit row: step f32[D] + bits u8[D]
+        const int32_t lr_plane = ggml_get_op_params_i32(node, 15);
+        GGML_ASSERT(lr_plane >= 0 && lr_plane < dtb->ne[1]/(2*G)); // plane inside the dtab appendix
+    } else {
+        GGML_ASSERT(!node->src[10] && !node->src[11] && !node->src[12]);
+        for (int i = 13; i < 16; i++) {
+            GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved
+        }
     }
 }
 
