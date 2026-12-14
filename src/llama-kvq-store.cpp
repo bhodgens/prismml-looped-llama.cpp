@@ -1012,7 +1012,14 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         ggml_set_name(tk16_all, "kvq_tk16");
         ggml_set_name(tv16_all, "kvq_tv16");
         const size_t tiles_b = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_tiles.get(), buft);
-        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft));
+        // the tiles are written by the CPU (the publish fit decode) and read by the
+        // HIP kernel: they must live in a host-accessible pinned buffer. buft on a
+        // ROCm dGPU is device memory - a host store there faults (gh #67 round 3).
+        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft_host));
+        if (buf_tiles && !ggml_backend_buffer_is_host(buf_tiles.get())) {
+            LLAMA_LOG_WARN("%s: kvq f16 tiles: the tile buffer is not host-accessible, the packed resident scan stays\n", __func__);
+            buf_tiles.reset();
+        }
         if (!buf_tiles) {
             LLAMA_LOG_WARN("%s: kvq f16 tiles: allocation failed (%.1f MiB), the packed resident scan stays\n",
                     __func__, tiles_b/1048576.0);
@@ -1214,7 +1221,9 @@ void llama_kvq_store::write_mirror(layer & l) {
 // issue #67 round 3: the f16 resident tiles of one layer, rows (g, slot, row) fresh
 // (dequant from the pinned mirror) or stale (zero fill, the ridx gate keeps them dead).
 // The tile layout matches the WMMA feeds of ggml/src/ggml-cuda/kvq-attn-wmma.cu:
-// tk16 row-major [D, cap16] (the V gain words at row cap16), tv16 dim-major [cap16, D].
+// tk16 row-major [D, cap16] (the V gain words in the last tile row, cap16 - 1),
+// tv16 dim-major [cap16, D]. V rows go only into tv16: tk16 has no V mirror
+// (the gh #67 round 3 OOB wrote them one row past the per-head plane).
 void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh) {
     if (!tk16_all) {
         return;
