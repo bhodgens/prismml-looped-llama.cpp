@@ -105,10 +105,14 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
         return false;
     }
 
-    // CA-7 surprise 1 / gh #78: T>=2 replay is refused until leaf 05's redesign.
+    // CA-7 surprise 1 / gh #78: T>=2 replay is refused unless the #68 loopres
+    // aliasing covers exactly the later passes (planes == T-1). The refusal
+    // STANDS when loopres is off or mismatched (kill switch, env, no flag,
+    // LLAMA_LOOPED_PASSES clamp): non-loop-residual T!=1 packed was never
+    // valid, so the default path is byte-identical.
     // callers must feed live cparams: the looped graph ctor overwrites
     // loop_passes after store registration (see llm_graph_context::kvq_active).
-    if (cparams.loop_passes != 1) {
+    if (!llama_kvq_loopres_allows_passes(cparams.kvq, cparams.loop_passes)) {
         return false;
     }
 

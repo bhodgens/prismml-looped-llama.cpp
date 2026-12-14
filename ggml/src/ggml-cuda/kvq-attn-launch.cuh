@@ -29,6 +29,19 @@
 
 #define KVQ_MAX_STREAM GGML_KVQ_MAX_STREAM
 
+// #68 loopres leaf 03 (design 4.3, audit sec 3): the decode double-read. Mode
+// flag on op_params[2] (the base mode rides mode & 0xff, C1b scheme unchanged).
+// The alias operand set needs src[10..12]; those slots exist only once the
+// graph leaf raises GGML_MAX_SRC to 13 (wiring + blast-radius list:
+// plans/loopres/03-notes.md). Off that tree the whole path compiles to nothing
+// and no flag is ever set: today's behavior, byte-for-byte.
+#define KVQ_MODE_LOOPRES 0x200
+#if GGML_MAX_SRC >= 13
+#define KVQ_ALIAS_SRC 1
+#else
+#define KVQ_ALIAS_SRC 0
+#endif
+
 // Streams (the sequences of a ubatch). The host fields below are the LAYOUT: the largest numbers over the streams, they size the
 // grids and the scratch buffers (one slice of each buffer per stream). Each kernel block works on one stream s = a grid index
 // and first builds its view (kvq_sview): the pointers of the stream, and the LOGICAL numbers of the stream (ncs ... cblk), the
@@ -51,6 +64,17 @@ struct kvq_args {
     const float * q; int64_t q_nb1, q_nb2;          // in elements
     const char  * kc; int64_t kc_nb1, kc_nb2, kc_nb3; // kc_nb3: one page
     const char  * vc; int64_t vc_nb1, vc_nb2, vc_nb3;
+    // #68 loopres (KVQ_MODE_LOOPRES): the pass-p delta rows of the same page/row
+    // index space (L1 aliasing), decode: row_hat = dequant(anchor) + dequant(delta_p)
+    const char  * dk; int64_t dk_nb1, dk_nb2, dk_nb3; // i32 [nwdk, C, G, n_pages]
+    const char  * dv; int64_t dv_nb1, dv_nb2, dv_nb3; // i32 [nwvd + 1, C, G, n_pages] (gain word last)
+    const int8_t * dtab;                              // refit_slot [2*G][1] kernel-layout rows: step*scale f32[D] + bits u8[D]
+    int64_t dtab_nb1;                                 // in bytes, one (head, K/V) row
+    int loopres;                                      // 0: anchor only (today), 1: pass-p double-read
+    int32_t * qtd;   // [n_chunk*G][N][D] qtf * (delta step / anchor step), the delta K fields' qt plane (prep)
+    uint4    * dkpair; // [n_chunk*G][D/2] delta K unpack fields (prep, from the dtab bits)
+    uint2    * dvfld;  // [n_chunk*G][D] delta V unpack fields (prep)
+    float    * dstep;  // [n_chunk*G][2][D] refit step*scale per K/V plane (prep, from dtab)
     const int32_t * pt;                             // logical chunk -> physical page of the codes and tables
     const int8_t * tinv; int64_t tinv_nb2, tinv_nb3; // in elements
     const float * taux; int64_t taux_nb2, taux_nb3; // in elements
