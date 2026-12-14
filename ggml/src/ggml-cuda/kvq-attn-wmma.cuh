@@ -66,6 +66,19 @@ static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_a(const _Float16 * 
     return *(const kvq_halfx8_t *) t;
 }
 
+// V-stage A feed: dim-major tile X = V [row][dim] with RUNTIME row stride (cap16).
+// Fragment (lane L, elem f) -> A[8*(L/16)+f][L%16] = X[L%16][8*(L/16)+f].
+static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_a_rows(const _Float16 * x, const int ld, const int lane) {
+    _Float16 t[8] __attribute__((aligned(16)));
+    const int i = 8*(lane/16);
+    const int j = lane % 16;
+#pragma unroll
+    for (int f = 0; f < 8; ++f) {
+        t[f] = x[(size_t)(i + f)*ld + j]; // X[j][i + f] = V[row i+f][dim j]
+    }
+    return *(const kvq_halfx8_t *) t;
+}
+
 // fill one B fragment direct ((i,j) <- Y[i][j]) from an image Y [16][LD]
 template <int LD>
 static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_b(const _Float16 * y, const int lane) {
@@ -211,7 +224,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
         // tile X = V ([dim][row], LD = cap16) with the same transposed rule. B = P direct.
         for (int kc = 0; kc < KVQ_MI; ++kc) {
             kvq_floatx8_t o = kvq_tile_mma({},
-                kvq_tile_feed_a<a.tv_cap>(tv + (int64_t) kc*16*a.tv_cap + tr, lane),
+                kvq_tile_feed_a_rows(tv + (int64_t) kc*16*a.tv_cap + tr, a.tv_cap, lane),
                 kvq_tile_feed_b<KVQ_PITCH>(sP[w], lane));
             const float ai = sAl[w][lc];
 #pragma unroll
