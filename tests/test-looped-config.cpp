@@ -18,6 +18,8 @@
 //   rms(v, n) = sqrt((sum_i v_i^2) / n + eps), eps = 1e-6
 //   mixer(out, xf, dk, g, delta, n): out_i = xf_i * (1 + dk_i) + g_i * delta_i
 
+#include "../common/common.h" // issue #90: common_recr_rollback_fits
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -341,6 +343,26 @@ static void test_lora_scale(void) {
     CHECK_F32("scale(0,64,128,a32)", looped_lora_scale(0, 64, 128, 32.0f), 0.0f);
 }
 
+// issue #90: same-seq hybrid reuse gate. hybrid seq_pos_min = max(attn, recr), so the
+// recurrent tail (pos_min == seq_pos_max on the looped arch, n_swa = 0) decides whether the
+// server can rewind state to the cut point: only the last n_rs_seq snapshots survive.
+static void test_recr_rollback_fits(void) {
+    // tail 100, ring 2: cutting [99, end) rewinds 2 states (99, 100) -> fits
+    CHECK_BOOL("fits(100,99,2)",  common_recr_rollback_fits(100, 99, 2),  true);
+    // cutting [98, end) rewinds 3 states -> outside the ring
+    CHECK_BOOL("fits(100,98,2)",  common_recr_rollback_fits(100, 98, 2),  false);
+    // cut past the tail is a no-op
+    CHECK_BOOL("fits(100,101,2)", common_recr_rollback_fits(100, 101, 2), true);
+    // ring 0 (no speculative rollback) never rewinds partially
+    CHECK_BOOL("fits(100,99,0)",  common_recr_rollback_fits(100, 99, 0),  false);
+    // p0 <= 0 is a full removal, always allowed but not a reuse rewind
+    CHECK_BOOL("fits(100,0,8)",   common_recr_rollback_fits(100, 0, 8),   false);
+    CHECK_BOOL("fits(-1,5,8)",    common_recr_rollback_fits(-1, 5, 8),    false);
+    // exactly ring-sized rewind fits; one deeper does not
+    CHECK_BOOL("fits(100,93,8)",  common_recr_rollback_fits(100, 93, 8),  true);
+    CHECK_BOOL("fits(100,92,8)",  common_recr_rollback_fits(100, 92, 8),  false);
+}
+
 int main(int argc, char ** argv) {
     // silence unused warnings; the binary takes no arguments
     (void) argc;
@@ -357,6 +379,7 @@ int main(int argc, char ** argv) {
     test_inv_rms();
     test_ngl_short();
     test_lora_scale();
+    test_recr_rollback_fits();
 
     printf("%d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
