@@ -7,7 +7,7 @@
 - Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
 - Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
   The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
-- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
+- Vendor source snapshot (read-only, fetched 2026-12-04; archived 2026-12-08 to repo home-archive): /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
   inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
   (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
 
@@ -172,7 +172,7 @@ on their model at 32K-384K. Campaign doctrine: no lossy path on the default line
 --kvq is default OFF and the band is a gate, not a license.
 C5b: leaf 00T MUST append to this file's "## Contract Amendments" section:
   KLD_MAX = <f32>, TOP1_MIN = <f32>, MARGIN_MAX = <f32> measured on our qwen35_looped weights through
-  the vendor CPU-reference codec (kvq-survey/tests/kvq-ref.h ported into tests/kvq-ref.h), BEFORE any
+  the vendor CPU-reference codec (kvq-survey/kvq-ref.h ported into tests/kvq-ref.h), BEFORE any
   kernel leaf (02a/02b/06) dispatches. Blocked until recorded. If the band cannot be authored (our model
   diverges beyond any acceptable threshold on vendor stock), tree status = STOPPED-WITH-EVIDENCE (valid
   outcome per #9).
@@ -1216,8 +1216,8 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
   explicit __float2half round sites, NMSE 2e-5 compatible. Risks: register pressure at N=48, uncoalesced
   LDS gather, per-lane serial k-loops, lost cp.async overlap. 02b must add a coarse-vs-precise timing split
   on V100 before freezing launch configs.
-- CA-15 (orchestrator, rebase surface 2026-12-05, /Users/caimlas/kvq-audit/rebase-surface.md): R4 inputs for
-  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts (looped-qwen35 tip is 4 commits ahead of the kvq
+- CA-15 (orchestrator, rebase surface 2026-12-05, rebase-surface.md now archived at /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-audit/rebase-surface.md): R4 inputs for
+  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts AT WRITING (superseded, see the CA-35 correction below; looped-qwen35 tip is 4 commits ahead of the kvq
   base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. CORRECTION
  (CA-35): as of 2026-12-09 tips this predicts 3 trivial conflicts, not 0 - resolutions rehearsed. kvq -> upstream/prism =
   a FULL FORK MERGE (fork is 70 commits ahead, ~25 shared files diverged) - do not attempt as part of this
@@ -1294,10 +1294,10 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
-- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
-- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit; moved from /Users/caimlas/kvq-survey/ in the 2026-12-08 home cleanup)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
   fidelity methodology) - context
-- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc; moved from /Users/caimlas/posmask-survey/) - context
 - bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
 Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
 
