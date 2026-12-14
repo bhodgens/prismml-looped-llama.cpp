@@ -77,7 +77,9 @@ static void test_tile_write() {
         llama_kvq_store::kvq_test_dequant_row(vq.data() + (size_t) r*ROW, D, vf.data() + (size_t) r*D);
     }
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
+    // tk16 carries the K rows AND the V rows the writer contract places at
+    // [cap16, 2*cap16) (the V call passes tk + cap16*D), gains at row cap16
+    std::vector<ggml_fp16_t> tk((size_t) D*2*cap16, ggml_fp32_to_fp16(0.0f));
     std::vector<ggml_fp16_t> tv((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kf.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());

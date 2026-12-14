@@ -1145,7 +1145,9 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int  mode_raw = ggml_get_op_params_i32(dst, 2);
     const bool no_vgain = (mode_raw & GGML_KVQ_NO_VGAIN) != 0;
-    const int  mode     = mode_raw & ~GGML_KVQ_NO_VGAIN;
+    // strip the flag bits (NO_VGAIN, F16_TILES): the mma arm passes F16_TILES
+    // on every tiled attn call and the raw mode would fail the attn/score split
+    const int  mode     = mode_raw & ~(GGML_KVQ_NO_VGAIN | GGML_KVQ_F16_TILES);
     const bool lse   = mode == GGML_KVQ_ATTN_LSE;
     const bool attn  = mode == GGML_KVQ_ATTN || lse;
     const bool topk  = mode == GGML_KVQ_SCORE_TOPK;
