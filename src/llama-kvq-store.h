@@ -194,6 +194,99 @@ public:
         kvq_test_encode_row_prep(t, x, words, gain, perm.data(), n_words, y.data(), codes.data());
     }
 
+    // #68 phase 4 loopres: the publish-side delta fit of one later-pass plane
+    // (issue #68 aliasing design 4.1/4.3). x are the C rows (D f32 each) of the
+    // later pass, anchor_hat the decoder-visible anchor rows (L3: f16-rounded
+    // anchor decode), anchor_t the anchor table. The delta rows x - anchor_hat are
+    // coded on the anchor basis refit at avg_bits (anchor-BASIS reuse, the refit
+    // rows carry bits + step only). Words go to dst at row stride (nwd + is_v)
+    // int32s (V: f16 gain in the last word, like vc), the refit row (step f32[D]
+    // then bits byte[D]) to refit_row; L3 decode: row_hat = anchor_hat + dequant(dt).
+    static bool kvq_test_fit_delta_plane(const llama_kvq_table & anchor_t, const float * x,
+            const float * anchor_hat, int32_t C, int32_t D, bool is_v, float avg_bits,
+            int32_t nwd, uint8_t * dst, uint8_t * refit_row, llama_kvq_table * dt_out) {
+        std::vector<float> d((size_t) C*D);
+        for (int32_t r = 0; r < C; r++) {
+            for (int32_t c = 0; c < D; c++) {
+                // L3: the anchor row is the f16-visible reconstruction on both sides
+                const float a = ggml_fp16_to_fp32(ggml_fp32_to_fp16(anchor_hat[(size_t) r*D + c]));
+                d[(size_t) r*D + c] = x[(size_t) r*D + c] - a;
+            }
+        }
+        llama_kvq_table dt;
+        if (!llama_kvq_fit_reuse(dt, anchor_t, d.data(), C, avg_bits, is_v)) {
+            return false;
+        }
+        const int32_t nw = llama_kvq_pack_words(dt);
+        if (nw > nwd) {
+            return false; // the row budget must hold (max-bit clamp keeps nw <= nwd)
+        }
+        const std::vector<int32_t> perm = llama_kvq_pack_perm(dt);
+        std::vector<float> y((size_t) D);
+        std::vector<int8_t> codes((size_t) D);
+        const int32_t stride = nwd + (is_v ? 1 : 0);
+        std::vector<int32_t> scratch((size_t) stride);
+        for (int32_t r = 0; r < C; r++) {
+            std::fill(scratch.begin(), scratch.end(), 0);
+            float gain = 1.0f;
+            // prep packs nw words and writes the f16 gain word at [nw] (C2 contract)
+            kvq_test_encode_row_prep(dt, d.data() + (size_t) r*D, scratch.data(),
+                    is_v ? &gain : nullptr, perm.data(), nw, y.data(), codes.data());
+            if (is_v && nw != nwd) {
+                scratch[nwd] = scratch[nw]; // the row stride keeps the gain at the last word
+                scratch[nw] = 0;
+            }
+            std::memcpy(dst + (size_t) r*stride*sizeof(int32_t), scratch.data(), (size_t) stride*sizeof(int32_t));
+        }
+        if (refit_row) {
+            std::memcpy(refit_row, dt.step.data(), (size_t) D*sizeof(float)); // step f32[D]
+            std::memcpy(refit_row + (size_t) D*sizeof(float), dt.bits.data(), (size_t) D);
+        }
+        if (dt_out) {
+            *dt_out = dt;
+        }
+        return true;
+    }
+
+    // L3 decode of one packed row of table t: unpack the offset-binary codes from
+    // words, yq = (code+0.5)*step*gain, x = yq*inv + mu, in the float accumulation
+    // order of the tests/kvq-ref.h decoder, so an engine row decoded here equals
+    // the oracle anchor_hat + delta_hat bit-for-bit (criterion 2). words: n_words
+    // code words (+ the f16 gain word at [n_words] for V).
+    static void kvq_test_decode_row(const llama_kvq_table & t, const int32_t * words, int32_t n_words, float * x) {
+        const uint32_t * w = (const uint32_t *) words;
+        const std::vector<int32_t> perm = llama_kvq_pack_perm(t);
+        const float g = t.is_v ? ggml_fp16_to_fp32((ggml_fp16_t) w[n_words]) : 1.0f;
+        std::vector<float> yq(t.n, 0.0f);
+        int32_t o = 0;
+        for (int32_t c = 0; c < t.n; c++) {
+            const int32_t b = t.bits[perm[c]];
+            if (b == 0) {
+                continue;
+            }
+            uint32_t u = w[o/32] >> (o % 32);
+            if (o % 32 + b > 32) {
+                u |= w[o/32 + 1] << (32 - o % 32);
+            }
+            u &= (1u << b) - 1;
+            const int8_t code = (int8_t) (u - (1u << (b - 1)));
+            yq[perm[c]] = (code + 0.5f)*t.step[perm[c]]*g;
+            o += b;
+        }
+        const int32_t n = t.n;
+        for (int i = 0; i < n; i++) {
+            x[i] = 0.0f;
+        }
+        for (int c = 0; c < n; c++) {
+            for (int i = 0; i < n; i++) {
+                x[i] += yq[c]*t.inv[(size_t) c*n + i];
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            x[i] += t.mu[i];
+        }
+    }
+
     // identity metric (the o_proj metric is leaf 07's numeric tier)
     static bool kvq_test_fit_encode(std::vector<llama_kvq_table> & ts, const float * x, int32_t n_rows, int32_t n,
             int32_t n_words, float avg_bits, bool is_v, int32_t * rows, float * gains) {
@@ -287,7 +380,8 @@ public:
     static bool kvq_test_fit_unit(const uint8_t * rows, int32_t head, int32_t is_v,
             int32_t C, int32_t D, size_t ROW,
             int32_t nwk, int32_t nwv_row, float avg_bits,
-            uint8_t * tab_row, uint8_t * codes_head, double * phases) {
+            uint8_t * tab_row, uint8_t * codes_head, double * phases,
+            llama_kvq_table * out_t = nullptr) {
         auto now = []() {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
@@ -393,6 +487,9 @@ public:
                     perm.data(), n_words, y.data(), codes_scratch.data());
         }
         lap(pe, t);
+        if (out_t) {
+            *out_t = t_; // #68 loopres: the raw table for the delta refit + oracle decode
+        }
         if (phases) {
             phases[0] = pd; phases[1] = pc; phases[2] = pf;
             phases[3] = pv; phases[4] = pb; phases[5] = pe;
@@ -508,11 +605,13 @@ public:
     // n_slots, under the looped overlay - fork gap G5: the rotation chains are
     // built over this sequence, N_TBUF=4 documented unproven at T >= 3).
     // host_max_bytes: cap of the page host memory, 0: none.
+    // loopres_planes/bits (#68 phase 4): 0 = off, pages keep the anchor-only layout.
     llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, int32_t n_rows,
             int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
             int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
             size_t host_max_bytes = 0, size_t host_keep_bytes = 0,
-            const std::vector<int32_t> & layer_order = {});
+            const std::vector<int32_t> & layer_order = {},
+            int32_t loopres_planes = 0, int32_t loopres_bits_k = 1, int32_t loopres_bits_v = 2);
     ~llama_kvq_store();
 
     // checks the parameters against the allocation, performs the vendor
@@ -675,6 +774,65 @@ public:
     // the pool of pages
     llama_kvq_pool & get_pool() const { return *pages; }
 
+    // #68 loopres: build one full alias page section set from the anchor's raw
+    // tables, the anchor's packed code rows (for the L3 anchor_hat rows) and the
+    // [p][G][C][D] f32 later-pass planes. static inline: the CPU cells and the
+    // publish path compile the SAME code. dk/dv/dtab receive the plane data at
+    // the page row addressing (anchor row i + delta words at i, L2 co-residency);
+    // nwdk/nwvd are the delta code-word budgets, refit basis = the anchor's
+    // (anchor-BASIS reuse). Returns false if a fit refused.
+    struct alias_page {
+        std::vector<uint8_t> dk;    // [n_planes][G][C][nwdk*4]
+        std::vector<uint8_t> dv;    // [n_planes][G][C][(nwvd+1)*4]
+        std::vector<uint8_t> dtab;  // [2*G][n_planes][D*4 + D] (step f32 + bits byte)
+    };
+    static bool kvq_test_build_alias_page(const std::vector<llama_kvq_table> & anchor_ts, // [G][2]
+            const uint8_t * kc, const uint8_t * vc, // anchor packed rows [G][C][nwk*4] / [G][C][(nwv+1)*4]
+            const float * const * planes,           // [p][G][C*D] later-pass rows
+            int32_t n_planes, int32_t C, int32_t G, int32_t D,
+            int32_t nwk, int32_t nwv_row, int32_t nwdk, int32_t nwvd,
+            float avg_bits_k, float avg_bits_v, alias_page & out) {
+        const size_t dk_b    = (size_t) G*C*nwdk*sizeof(int32_t);
+        const size_t dv_b    = (size_t) G*C*(nwvd + 1)*sizeof(int32_t);
+        const size_t refit_b = (size_t) D*sizeof(float) + (size_t) D;
+        out.dk.assign((size_t) n_planes*dk_b, 0);
+        out.dv.assign((size_t) n_planes*dv_b, 0);
+        out.dtab.assign((size_t) 2*G*n_planes*refit_b, 0);
+        std::vector<float> hat((size_t) C*D);
+        for (int32_t p = 0; p < n_planes; p++) {
+            for (int32_t g = 0; g < G; g++) {
+                for (int is_v = 0; is_v < 2; is_v++) {
+                    const llama_kvq_table & at = anchor_ts[(size_t) g*2 + is_v];
+                    const int32_t naw = is_v ? nwv_row - 1 : nwk;
+                    const uint8_t * src = is_v ? vc : kc;
+                    const size_t src_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+                    for (int32_t r = 0; r < C; r++) { // L3: anchor_hat = dequant(anchor row)
+                        kvq_test_decode_row(at, (const int32_t *) (src + ((size_t) g*C + r)*src_b),
+                                naw, hat.data() + (size_t) r*D);
+                    }
+                    uint8_t * dst = (is_v ? out.dv.data() + (size_t) p*dv_b : out.dk.data() + (size_t) p*dk_b)
+                        + (size_t) g*C*(is_v ? nwvd + 1 : nwdk)*sizeof(int32_t);
+                    uint8_t * refit = out.dtab.data() + ((size_t) (2*g + is_v)*n_planes + p)*refit_b;
+                    if (!kvq_test_fit_delta_plane(at, planes[p] + (size_t) g*C*D, hat.data(),
+                            C, D, is_v != 0, is_v ? avg_bits_v : avg_bits_k,
+                            is_v ? nwvd : nwdk, dst, refit, nullptr)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // #68 loopres: fit + publish one later-pass plane (p = 0..n_delta-1) of one
+    // (layer, kv head, K/V) unit into the page of chunk c (L2 co-residency: the
+    // delta words live beside the anchor's codes, same row index = anchor-BASIS
+    // reuse, L3: delta = x - f16(anchor_hat)). x: [C][D] f32 later-pass rows,
+    // anchor_t: the unit's raw anchor table from the publish fit (out_t of
+    // kvq_test_fit_unit). false if the fit refused.
+    bool publish_loopres_plane(int32_t seq, int32_t il, int32_t g, bool is_v, int32_t p,
+            int32_t c, const float * x, const llama_kvq_table & anchor_t);
+
     // the pinned budget print (review-checklist requirement) and the OOM
     // degrade query: false after a refused enable / failed reserve
     bool enabled() const { return is_enabled; }
@@ -719,6 +877,13 @@ private:
     int32_t nwk       = 0;
     int32_t nwv       = 0;
     int32_t nwv_row   = 0;
+    // #68 loopres: later-pass delta planes appended to the pages (0 = off,
+    // anchor-only page layout, byte-identical to pre-loopres)
+    int32_t n_delta   = 0;
+    int32_t nwdk      = 0; // delta K code words per row (lrk*D, ceil /32)
+    int32_t nwvd      = 0; // delta V code words per row (gain word appended on top)
+    int32_t lrk       = 0; // delta K/V avg bits (1..4)
+    int32_t lrv       = 0;
     int32_t cap       = 0; // evictable slots
     int32_t n_sink    = 0;
     int32_t cap_tot   = 0;
@@ -823,6 +988,24 @@ private:
         GGML_ASSERT(pg >= 0 && "kvq: a row of a chunk without a page");
         const size_t nb = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
         return (is_v ? pages->vc_ptr(pg, (int32_t) li) : pages->kc_ptr(pg, (int32_t) li)) + ((size_t) g*pages->rows(pg) + pos%n_crow)*nb;
+    }
+    // #68 loopres L1 row addressing: pass p's row of position pos is the tuple
+    // (anchor row pos%n_crow, delta words at the same row index of dkc/dvc[p]).
+    // Deltas share the anchor's row index space, so a row-range removal or a
+    // truncate carries every sub-plane with its anchor: a delta orphan is
+    // structurally impossible.
+    uint8_t * dcode_ptr(int32_t s, size_t li, bool is_v, int32_t p, int32_t g, int32_t pos) const {
+        const int32_t pg = seqs[s].page_tab[pos/n_crow];
+        GGML_ASSERT(pg >= 0 && n_delta > 0 && p < n_delta && "kvq loopres: a delta row of a chunk without a page");
+        const size_t nb = (size_t) (is_v ? nwvd + 1 : nwdk)*sizeof(int32_t);
+        return (is_v ? pages->dv_ptr(pg, (int32_t) li, p) : pages->dk_ptr(pg, (int32_t) li, p))
+            + ((size_t) g*pages->rows(pg) + pos%n_crow)*nb;
+    }
+    uint8_t * dtab_ptr(int32_t s, size_t li, int32_t c, int32_t m, int32_t p) const { // m = 2*g + is_v
+        GGML_ASSERT(n_delta > 0 && "kvq loopres: refit rows with the mode off");
+        GGML_ASSERT(seqs[s].page_tab[c] >= 0 && "kvq loopres: the refit rows of a chunk without a page");
+        return pages->dtab_ptr(seqs[s].page_tab[c], (int32_t) li)
+            + ((size_t) m*n_delta + p)*pages->get_layout().refit_slot;
     }
     const int64_t D;
     const size_t  ROW;      // q8_0 row of D values

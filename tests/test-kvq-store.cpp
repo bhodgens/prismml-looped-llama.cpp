@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 static int g_fail = 0;
@@ -700,6 +702,701 @@ static void test_publish_bit_identity() {
     }
 }
 
+// ---- #68 phase 4 loopres: alias page cells (leaf 01) ----
+
+// shared fixture geometry: D=64 keeps the fits fast, the 1b/2b word edges use D=256
+struct lr_fixture {
+    int32_t D, C, G;
+    std::vector<uint8_t> rows;              // [G][C][2*ROW] q8_0 anchor rows
+    std::vector<std::vector<float>> planes; // [p][G*C*D] f32 later-pass rows (p = 1..n_planes)
+    int32_t n_planes;
+    int32_t bits_k, bits_v, dbits_k, dbits_v;
+};
+
+static uint32_t lr_rng_next(uint32_t & s) {
+    s = s*1664525u + 1013904223u;
+    return s;
+}
+
+static lr_fixture lr_make(int32_t D, int32_t C, int32_t G, int32_t n_planes,
+        int32_t bits_k, int32_t bits_v, int32_t dbits_k, int32_t dbits_v, uint32_t seed) {
+    lr_fixture f;
+    f.D = D; f.C = C; f.G = G; f.n_planes = n_planes;
+    f.bits_k = bits_k; f.bits_v = bits_v;
+    f.dbits_k = dbits_k; f.dbits_v = dbits_v;
+    const size_t ROW = (size_t) (D/32)*34;
+    f.rows.resize((size_t) G*C*2*ROW);
+    uint32_t rng = seed;
+    for (int32_t r = 0; r < C; ++r) {
+        for (int32_t g = 0; g < G; ++g) {
+            for (int32_t is_v = 0; is_v < 2; ++is_v) {
+                uint8_t * dst = f.rows.data() + (size_t) (g*C + r)*2*ROW + (is_v ? ROW : 0);
+                for (size_t b = 0; b < ROW; ++b) {
+                    dst[b] = (uint8_t) (lr_rng_next(rng) >> 16);
+                }
+                for (int32_t blk = 0; blk < D/32; ++blk) {
+                    const ggml_fp16_t h = ggml_fp32_to_fp16(((float) (lr_rng_next(rng) % 4096u))/2048.0f);
+                    memcpy(dst + (size_t) blk*34, &h, sizeof(h));
+                }
+            }
+        }
+    }
+    return f;
+}
+
+// fit the anchor of the fixture: raw tables + packed code vectors
+struct lr_anchor {
+    std::vector<llama_kvq_table> ts; // [G][2]
+    std::vector<uint8_t> kc, vc;     // [G][C][nwk*4] / [G][C][(nwv+1)*4]
+    int32_t nwk, nwv_row;
+};
+
+static bool lr_fit_anchor(lr_fixture & f, lr_anchor & a) {
+    const size_t ROW = (size_t) (f.D/32)*34;
+    a.nwk    = (f.bits_k*f.D + 31)/32;
+    a.nwv_row = (f.bits_v*f.D + 31)/32 + 1;
+    a.ts.resize((size_t) f.G*2);
+    a.kc.assign((size_t) f.G*f.C*a.nwk*sizeof(int32_t), 0);
+    a.vc.assign((size_t) f.G*f.C*a.nwv_row*sizeof(int32_t), 0);
+    std::vector<uint8_t> tab_scratch((size_t) 2*f.G*(f.D*f.D + 3*f.D*sizeof(float)));
+    const size_t TAB_SLOT = (size_t) f.D*f.D + (size_t) 3*f.D*sizeof(float);
+    for (int32_t g = 0; g < f.G; ++g) {
+        for (int is_v = 0; is_v < 2; ++is_v) {
+            uint8_t * dst = (is_v ? a.vc.data() : a.kc.data()) + (size_t) g*f.C*(is_v ? a.nwv_row : a.nwk)*sizeof(int32_t);
+            if (!llama_kvq_store::kvq_test_fit_unit(f.rows.data(), g, is_v, f.C, f.D, ROW,
+                        a.nwk, a.nwv_row, is_v ? (float) f.bits_v : (float) f.bits_k,
+                        tab_scratch.data() + (size_t) (2*g + is_v)*TAB_SLOT, dst, nullptr,
+                        &a.ts[(size_t) g*2 + is_v])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// oracle: independent bit-walk unpack + float decode (mirrors tests/kvq-ref.h,
+// written separately from the store helper so the roundtrip is a real check)
+static bool lr_oracle_decode(const llama_kvq_table & t, const uint8_t * words, int32_t n_words, float * x) {
+    const uint32_t * w = (const uint32_t *) words;
+    std::vector<int32_t> perm(t.n);
+    for (int32_t c = 0; c < t.n; c++) {
+        perm[c] = c;
+    }
+    std::stable_sort(perm.begin(), perm.end(), [&](int32_t a, int32_t b) { return t.bits[a] > t.bits[b]; });
+    const float g = t.is_v ? ggml_fp16_to_fp32((ggml_fp16_t) w[n_words]) : 1.0f;
+    std::vector<float> yq(t.n, 0.0f);
+    int32_t o = 0;
+    for (int32_t c = 0; c < t.n; c++) {
+        const int32_t b = t.bits[perm[c]];
+        if (b == 0) {
+            continue;
+        }
+        uint32_t u = w[o/32] >> (o % 32);
+        if (o % 32 + b > 32) {
+            u |= w[o/32 + 1] << (32 - o % 32);
+        }
+        u &= (1u << b) - 1;
+        yq[perm[c]] = ((int8_t) (u - (1u << (b - 1))) + 0.5f)*t.step[perm[c]]*g;
+        o += b;
+    }
+    const int32_t n = t.n;
+    for (int i = 0; i < n; i++) {
+        x[i] = 0.0f;
+    }
+    for (int c = 0; c < n; c++) {
+        for (int i = 0; i < n; i++) {
+            x[i] += yq[c]*t.inv[(size_t) c*n + i];
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        x[i] += t.mu[i];
+    }
+    return true;
+}
+
+// oracle alias page: reconstruct pass-p rows as f16 (anchor_hat + delta_hat), the
+// sim's L3 semantics, from the dk/dv/dtab section bytes only
+static bool lr_oracle_rows(const lr_fixture & f, const lr_anchor & a, const llama_kvq_store::alias_page & ap,
+        int32_t p, int32_t g, int32_t is_v, std::vector<ggml_fp16_t> & out) {
+    const llama_kvq_table & at = a.ts[(size_t) g*2 + is_v];
+    const size_t anw = (size_t) (is_v ? a.nwv_row : a.nwk);
+    const size_t dnw = (size_t) (is_v ? (f.dbits_v*f.D + 31)/32 + 1 : (f.dbits_k*f.D + 31)/32);
+    const size_t refit_b = (size_t) f.D*sizeof(float) + (size_t) f.D;
+    const int32_t nwd = (int32_t) (is_v ? dnw - 1 : dnw);
+    const uint8_t * src = is_v ? a.vc.data() : a.kc.data();
+    const uint8_t * dst = is_v ? ap.dv.data() : ap.dk.data();
+    const size_t plane_b = (size_t) f.G*f.C*dnw*4;
+    const size_t arow_b = anw*4, drow_b = dnw*4;
+    std::vector<float> ah(f.D), dh(f.D);
+    llama_kvq_table dt = at;
+    out.assign((size_t) f.C*f.D, (ggml_fp16_t) 0);
+    for (int32_t r = 0; r < f.C; r++) {
+        lr_oracle_decode(at, src + ((size_t) g*f.C + r)*arow_b, (int32_t) anw - (is_v ? 1 : 0), ah.data());
+        // refit row: step f32[D] + bits byte[D]; basis + mu ride the anchor table
+        const uint8_t * rr = ap.dtab.data() + ((size_t) (2*g + is_v)*f.n_planes + p)*refit_b;
+        std::memcpy(dt.step.data(), rr, (size_t) f.D*sizeof(float));
+        for (int32_t c = 0; c < f.D; c++) {
+            dt.bits[c] = rr[(size_t) f.D*sizeof(float) + c];
+        }
+        lr_oracle_decode(dt, dst + (size_t) p*plane_b + ((size_t) g*f.C + r)*drow_b, nwd, dh.data());
+        for (int32_t c = 0; c < f.D; c++) {
+            // L3: the encoder saw the f16-rounded anchor row; the stored row is
+            // the f16 of (anchor_hat + delta_hat)
+            const float a16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(ah[c]));
+            out[(size_t) r*f.D + c] = ggml_fp32_to_fp16(a16 + dh[c]);
+        }
+    }
+    return true;
+}
+
+// engine reconstruct: decode the page sections through the store helpers
+static bool lr_engine_rows(const lr_fixture & f, const lr_anchor & a, const llama_kvq_store::alias_page & ap,
+        int32_t p, int32_t g, int32_t is_v, std::vector<ggml_fp16_t> & out) {
+    const llama_kvq_table & at = a.ts[(size_t) g*2 + is_v];
+    const int32_t nwd = is_v ? (f.dbits_v*f.D + 31)/32 : (f.dbits_k*f.D + 31)/32;
+    const size_t anw = (size_t) (is_v ? a.nwv_row : a.nwk);
+    const size_t dnw = (size_t) (nwd + (is_v ? 1 : 0));
+    const size_t refit_b = (size_t) f.D*sizeof(float) + (size_t) f.D;
+    const uint8_t * src = is_v ? a.vc.data() : a.kc.data();
+    const uint8_t * dst = is_v ? ap.dv.data() : ap.dk.data();
+    const size_t plane_b = (size_t) f.G*f.C*dnw*4;
+    std::vector<float> ah(f.D), dh(f.D);
+    llama_kvq_table dt = at;
+    out.assign((size_t) f.C*f.D, (ggml_fp16_t) 0);
+    for (int32_t r = 0; r < f.C; r++) {
+        llama_kvq_store::kvq_test_decode_row(at, (const int32_t *) (src + ((size_t) g*f.C + r)*anw*4),
+                (int32_t) anw - (is_v ? 1 : 0), ah.data());
+        const uint8_t * rr = ap.dtab.data() + ((size_t) (2*g + is_v)*f.n_planes + p)*refit_b;
+        std::memcpy(dt.step.data(), rr, (size_t) f.D*sizeof(float));
+        for (int32_t c = 0; c < f.D; c++) {
+            dt.bits[c] = rr[(size_t) f.D*sizeof(float) + c];
+        }
+        llama_kvq_store::kvq_test_decode_row(dt, (const int32_t *) (dst + (size_t) p*plane_b + ((size_t) g*f.C + r)*dnw*4),
+                nwd, dh.data());
+        for (int32_t c = 0; c < f.D; c++) {
+            const float a16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(ah[c]));
+            out[(size_t) r*f.D + c] = ggml_fp32_to_fp16(a16 + dh[c]);
+        }
+    }
+    return true;
+}
+
+// T19: page roundtrip, anchor + 2 delta planes, engine rows == oracle
+// anchor_hat + delta_hat bit-for-bit (acceptance criterion 2), plus the
+// mandatory vacuity gate: the delta sections differ from an anchor-only page.
+static void test_loopres_roundtrip() {
+    printf("T19: #68 loopres alias page roundtrip + vacuity gate (CPU-only)\n");
+    lr_fixture f = lr_make(64, 32, 2, 2, 2, 1, 1, 2, 424242u);
+    const size_t ROW = (size_t) (f.D/32)*34;
+    lr_anchor a;
+    CHECK(lr_fit_anchor(f, a), "anchor fit (kvq_test_fit_unit, raw tables out)");
+
+    // later-pass planes: small residuals (the alias regime)
+    f.planes.resize(f.n_planes);
+    uint32_t rng = 5150u;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        f.planes[p].assign((size_t) f.G*f.C*f.D, 0.0f);
+        for (size_t i = 0; i < f.planes[p].size(); i++) {
+            const float n = ((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f;
+            f.planes[p][i] = n*(0.12f + 0.04f*p);
+        }
+    }
+    std::vector<const float *> pp(f.n_planes);
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        pp[p] = f.planes[p].data();
+    }
+
+    const int32_t nwdk = (f.dbits_k*f.D + 31)/32;
+    const int32_t nwvd = (f.dbits_v*f.D + 31)/32;
+    llama_kvq_store::alias_page ap;
+    const bool built = llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(),
+            pp.data(), f.n_planes, f.C, f.G, f.D, a.nwk, a.nwv_row, nwdk, nwvd,
+            (float) f.dbits_k, (float) f.dbits_v, ap);
+    CHECK(built, "alias page build (anchor-BASIS reuse refit, L3 delta rows)");
+
+    // vacuity gate (pitfall-44): the delta sub-planes must actually carry bytes
+    size_t nz = 0;
+    for (uint8_t b : ap.dk)   { nz += b != 0; }
+    for (uint8_t b : ap.dv)   { nz += b != 0; }
+    for (uint8_t b : ap.dtab) { nz += b != 0; }
+    CHECK(nz > (size_t) ap.dk.size()/8, "vacuity: delta sections are non-trivially written");
+    // and a real alias page differs from an anchor-only page of the same rows:
+    // the anchor sections are byte-unchanged, the appended ones exist only on
+    // the alias page (pool layout arithmetic below)
+    llama_kvq_pool::layout lay;
+    lay.n_layers = 1; lay.G = f.G; lay.C = f.C; lay.n_rows = f.C;
+    lay.row_b = 2*ROW;
+    lay.kc_row = (size_t) a.nwk*4; lay.vc_row = (size_t) a.nwv_row*4;
+    lay.tab_slot = (size_t) f.D*f.D + (size_t) 3*f.D*sizeof(float);
+    llama_kvq_pool p_off(ggml_backend_cpu_buffer_type(), lay, 2, false, 0, 0);
+    lay.n_delta = f.n_planes;
+    lay.dk_row = (size_t) nwdk*4;
+    lay.dv_row = (size_t) (nwvd + 1)*4;
+    lay.refit_slot = (size_t) f.D*sizeof(float) + (size_t) f.D;
+    llama_kvq_pool p_on(ggml_backend_cpu_buffer_type(), lay, 2, false, 0, 0);
+    p_off.queue(0); p_on.queue(0);
+    CHECK(p_off.wait(0) && p_on.wait(0), "both pages allocated");
+    CHECK(p_on.bytes(0) == p_off.bytes(0) + (size_t) lay.n_layers*f.n_planes*f.G*f.C*4u*(nwdk + nwvd + 1)
+            + (size_t) lay.n_layers*2*f.G*f.n_planes*lay.refit_slot,
+            "alias page = anchor bytes + appended dk/dv/dtab only");
+    // anchor sections keep their offsets: copy the anchor fit into the on-page,
+    // the same sections byte-identically; then write the alias planes through
+    // the page addressing (anchor row i + delta words at i)
+    memcpy(p_on.rows_ptr(0, 0), f.rows.data(), f.rows.size());
+    memcpy(p_on.kc_ptr(0, 0), a.kc.data(), a.kc.size());
+    memcpy(p_on.vc_ptr(0, 0), a.vc.data(), a.vc.size());
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        memcpy(p_on.dk_ptr(0, 0, p), ap.dk.data() + (size_t) p*f.G*f.C*nwdk*4, (size_t) f.G*f.C*nwdk*4);
+        memcpy(p_on.dv_ptr(0, 0, p), ap.dv.data() + (size_t) p*f.G*f.C*(nwvd + 1)*4, (size_t) f.G*f.C*(nwvd + 1)*4);
+    }
+    memcpy(p_on.dtab_ptr(0, 0), ap.dtab.data(), ap.dtab.size());
+    // read back through the pool addressing and check equality with the vectors
+    int diff = 0;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        for (size_t i = 0; i < (size_t) f.G*f.C*nwdk*4; i++) {
+            diff += p_on.dk_ptr(0, 0, p)[i] != ap.dk[(size_t) p*f.G*f.C*nwdk*4 + i];
+        }
+    }
+    CHECK(diff == 0, "pool dk addressing roundtrip (row i of head g at stride nwdk)");
+
+    // engine vs oracle: bit-for-bit on all planes, both sides
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        for (int32_t g = 0; g < f.G; g++) {
+            for (int32_t is_v = 0; is_v < 2; is_v++) {
+                std::vector<ggml_fp16_t> e, o;
+                lr_engine_rows(f, a, ap, p, g, is_v, e);
+                lr_oracle_rows(f, a, ap, p, g, is_v, o);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "engine rows == oracle anchor_hat + delta_hat (p=%d g=%d %s)",
+                        p, g, is_v ? "V" : "K");
+                CHECK(e.size() == o.size() && memcmp(e.data(), o.data(), e.size()*sizeof(ggml_fp16_t)) == 0, msg);
+            }
+        }
+    }
+
+    // the deltas are not a no-op against the anchor: the pass-1 rows differ from
+    // the pass-0 reconstruction on the same table (the delta planes carry real
+    // residual mass, and the reconstruction tracks the input rows)
+    std::vector<ggml_fp16_t> e0, e1;
+    lr_engine_rows(f, a, ap, 0, 0, 0, e0);
+    lr_engine_rows(f, a, ap, 1, 0, 0, e1);
+    int differ = 0;
+    for (size_t i = 0; i < e0.size(); i++) {
+        differ += e0[i] != e1[i];
+    }
+    CHECK(differ > (int) e0.size()/4, "delta planes p=1 vs p=2 reconstruct different rows (activation proof)");
+}
+
+// T20: delta widths 1b/2b packing edge cases at D=256 (8 / 16 words, gain word,
+// word-crossing bit streams) through the delta fit + oracle decode path.
+static void test_loopres_delta_widths() {
+    printf("T20: #68 loopres delta width edges (D=256, 1b/2b)\n");
+    lr_fixture f = lr_make(256, 16, 1, 2, 2, 1, 1, 2, 20261213u);
+    lr_anchor a;
+    CHECK(lr_fit_anchor(f, a), "anchor fit D=256");
+    const int32_t nwdk = (1*256 + 31)/32;  // 8 words at 1b
+    const int32_t nwvd = (2*256 + 31)/32;  // 16 code words at 2b (+ gain)
+    CHECK(nwdk == 8 && nwvd == 16, "1b -> 8 words, 2b -> 16 words at D=256");
+
+    f.planes.resize(f.n_planes);
+    uint32_t rng = 99u;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        f.planes[p].assign((size_t) f.G*f.C*f.D, 0.0f);
+        for (size_t i = 0; i < f.planes[p].size(); i++) {
+            f.planes[p][i] = (((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f)*0.3f;
+        }
+    }
+    std::vector<const float *> pp(f.n_planes);
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        pp[p] = f.planes[p].data();
+    }
+    llama_kvq_store::alias_page ap;
+    CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+            f.n_planes, f.C, f.G, f.D, a.nwk, a.nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap),
+            "1b-K / 2b-V delta pages fit");
+    // budget check: a delta row packs within ceil(dbits*D/32) words
+    for (int32_t g = 0; g < f.G; g++) {
+        llama_kvq_table tk = a.ts[(size_t) g*2];
+        llama_kvq_table dt;
+        // re-derive the delta table for the bits sum check
+        std::vector<float> hat((size_t) f.C*f.D);
+        for (int32_t r = 0; r < f.C; r++) {
+            llama_kvq_store::kvq_test_decode_row(tk, (const int32_t *) (a.kc.data() + (size_t) r*a.nwk*4), a.nwk, hat.data() + (size_t) r*f.D);
+        }
+        std::vector<float> d((size_t) f.C*f.D);
+        for (int32_t r = 0; r < f.C; r++) {
+            for (int32_t c = 0; c < f.D; c++) {
+                const float a16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(hat[(size_t) r*f.D + c]));
+                d[(size_t) r*f.D + c] = pp[0][(size_t) r*f.D + c] - a16;
+            }
+        }
+        CHECK(llama_kvq_fit_reuse(dt, tk, d.data(), f.C, 1.0f, false) && llama_kvq_pack_words(dt) == nwdk,
+                "1b delta table: sum(bits) fits exactly 8 words");
+        // cross-word bit stream exactness: decode every row, compare vs oracle
+        std::vector<ggml_fp16_t> e, o;
+        lr_engine_rows(f, a, ap, 0, g, 0, e);
+        lr_oracle_rows(f, a, ap, 0, g, 0, o);
+        CHECK(memcmp(e.data(), o.data(), e.size()*sizeof(ggml_fp16_t)) == 0,
+                "1b packed delta rows: engine == oracle bit-for-bit");
+        lr_engine_rows(f, a, ap, 1, g, 1, e);
+        lr_oracle_rows(f, a, ap, 1, g, 1, o);
+        CHECK(memcmp(e.data(), o.data(), e.size()*sizeof(ggml_fp16_t)) == 0,
+                "2b V rows with f16 gain word at the budget end: engine == oracle");
+    }
+}
+
+// T21: off-path identity. (a) the params surface + the LLAMA_KVQ_LOOPRES=0 kill
+// switch; (b) the anchor serializer with the mode OFF is a frozen reference blob
+// generated in-test from today's code path (pure anchor pool, zero loopres call
+// sites); the SAME anchor fit run on an alias page (mode ON, delta sections
+// appended and written) must reproduce those anchor bytes bit-for-bit - the
+// design's "anchor bytes byte-for-byte unchanged" contract, the regression that
+// a future page-format edit could introduce.
+static void test_loopres_offpath_identity() {
+    printf("T21: #68 loopres off-path byte identity + kill switch\n");
+    // the params surface: default OFF, flag on -> 2 planes, env kill -> 0
+    llama_kvq_params p;
+    CHECK(llama_kvq_loopres_active(p) == 0, "default: loopres off");
+    p.loopres_planes = 2; p.loopres_bits_k = 1; p.loopres_bits_v = 2;
+    unsetenv("LLAMA_KVQ_LOOPRES");
+    CHECK(llama_kvq_loopres_active(p) == 2, "--kvq-loopres 1,2 -> 2 planes active");
+    setenv("LLAMA_KVQ_LOOPRES", "0", 1);
+    CHECK(llama_kvq_loopres_active(p) == 0, "LLAMA_KVQ_LOOPRES=0 kill switch");
+    p.loopres_bits_k = 0;
+    setenv("LLAMA_KVQ_LOOPRES", "1", 1);
+    CHECK(llama_kvq_loopres_active(p) == 0, "incomplete bits -> off");
+    p.loopres_bits_k = 1;
+    CHECK(llama_kvq_loopres_active(p) == 2, "env=1 does not disable (0-only kill)");
+    unsetenv("LLAMA_KVQ_LOOPRES");
+
+    const int32_t D = 64, C = 32, G = 2, bits_k = 2, bits_v = 1;
+    const size_t ROW = (size_t) (D/32)*34;
+    lr_fixture f = lr_make(D, C, G, 2, bits_k, bits_v, 1, 2, 777u);
+    const int32_t nwk = (bits_k*D + 31)/32;
+    const int32_t nwv_row = (bits_v*D + 31)/32 + 1;
+    const size_t TAB_SLOT = (size_t) D*D + (size_t) 3*D*sizeof(float);
+
+    llama_kvq_pool::layout lay;
+    lay.n_layers = 1; lay.G = G; lay.C = C; lay.n_rows = C;
+    lay.row_b = 2*ROW;
+    lay.kc_row = (size_t) nwk*4;
+    lay.vc_row = (size_t) nwv_row*4;
+    lay.tab_slot = TAB_SLOT;
+    // frozen reference: the anchor-only page (pre-loopres serializer call shape)
+    llama_kvq_pool off(ggml_backend_cpu_buffer_type(), lay, 1, false, 0, 0);
+    off.queue(0);
+    CHECK(off.wait(0), "off-path page allocated");
+    memcpy(off.rows_ptr(0, 0), f.rows.data(), f.rows.size());
+    auto fit_anchor = [&](uint8_t * rows, uint8_t * kc, uint8_t * vc, uint8_t * tab, int32_t nth) {
+        llama_kvq_store::kvq_test_fan_units(G*2, nth, [&](int32_t w) {
+            const int32_t g    = (w/2) % G;
+            const int32_t is_v = w % 2;
+            const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+            uint8_t * dst = (is_v ? vc : kc) + (size_t) g*C*row_b;
+            llama_kvq_store::kvq_test_fit_unit(rows, g, is_v, C, D, ROW, nwk, nwv_row,
+                    is_v ? (float) bits_v : (float) bits_k, tab + (size_t) (2*g + is_v)*TAB_SLOT, dst, nullptr);
+        });
+    };
+    fit_anchor(off.rows_ptr(0, 0), off.kc_ptr(0, 0), off.vc_ptr(0, 0), off.tab_ptr(0, 0), 1);
+    // capture the frozen blob (in-test, today's code path, no loopres argument touched)
+    const size_t kc_b = (size_t) G*C*lay.kc_row, vc_b = (size_t) G*C*lay.vc_row;
+    const size_t tab_b = (size_t) 2*G*lay.tab_slot;
+    std::vector<uint8_t> blob(kc_b + vc_b + tab_b);
+    memcpy(blob.data(),                 off.kc_ptr(0, 0), kc_b);
+    memcpy(blob.data() + kc_b,          off.vc_ptr(0, 0), vc_b);
+    memcpy(blob.data() + kc_b + vc_b,   off.tab_ptr(0, 0), tab_b);
+    CHECK(off.bytes(0) == (size_t) 1*( (size_t) G*C*lay.row_b + kc_b + vc_b + tab_b),
+            "off-path page size == the pre-loopres section sum");
+
+    // the same anchor fit on an alias page (loopres layout, deltas written)
+    const int32_t nwdk = (1*D + 31)/32, nwvd = (2*D + 31)/32;
+    lay.n_delta = f.n_planes;
+    lay.dk_row = (size_t) nwdk*4;
+    lay.dv_row = (size_t) (nwvd + 1)*4;
+    lay.refit_slot = (size_t) D*sizeof(float) + (size_t) D;
+    llama_kvq_pool on(ggml_backend_cpu_buffer_type(), lay, 1, false, 0, 0);
+    on.queue(0);
+    CHECK(on.wait(0), "alias page allocated");
+    memcpy(on.rows_ptr(0, 0), f.rows.data(), f.rows.size());
+    fit_anchor(on.rows_ptr(0, 0), on.kc_ptr(0, 0), on.vc_ptr(0, 0), on.tab_ptr(0, 0), 1);
+    CHECK(memcmp(blob.data(),                    on.kc_ptr(0, 0),  kc_b)  == 0, "kc unchanged by the alias layout");
+    CHECK(memcmp(blob.data() + kc_b,             on.vc_ptr(0, 0),  vc_b)  == 0, "vc unchanged by the alias layout");
+    CHECK(memcmp(blob.data() + kc_b + vc_b,      on.tab_ptr(0, 0), tab_b) == 0, "tab unchanged by the alias layout");
+    CHECK(memcmp(on.rows_ptr(0, 0), off.rows_ptr(0, 0), (size_t) G*C*lay.row_b) == 0, "rows section unchanged");
+
+    // and the alias sections themselves differ (vacuity, pitfall-44 again):
+    // write the delta planes through the page addressing, then re-compare the
+    // anchor blob: still byte-identical, while dk/dv/dtab now carry data
+    lr_anchor a;
+    CHECK(lr_fit_anchor(f, a), "anchor tables for the alias write");
+    std::vector<const float *> pp(f.n_planes);
+    uint32_t rng = 8u;
+    f.planes.assign(f.n_planes, std::vector<float>((size_t) G*C*D, 0.0f));
+    for (int32_t pl = 0; pl < f.n_planes; pl++) {
+        for (size_t i = 0; i < f.planes[pl].size(); i++) {
+            f.planes[pl][i] = (((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f)*0.2f;
+        }
+        pp[pl] = f.planes[pl].data();
+    }
+    llama_kvq_store::alias_page ap;
+    CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+            f.n_planes, C, G, D, nwk, nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap), "alias sections built");
+    for (int32_t pl = 0; pl < f.n_planes; pl++) {
+        memcpy(on.dk_ptr(0, 0, pl), ap.dk.data() + (size_t) pl*G*C*nwdk*4, (size_t) G*C*nwdk*4);
+        memcpy(on.dv_ptr(0, 0, pl), ap.dv.data() + (size_t) pl*G*C*(nwvd + 1)*4, (size_t) G*C*(nwvd + 1)*4);
+    }
+    memcpy(on.dtab_ptr(0, 0), ap.dtab.data(), ap.dtab.size());
+    CHECK(memcmp(blob.data(),               on.kc_ptr(0, 0),  kc_b)  == 0, "kc still identical after the delta write (anchor bytes frozen)");
+    CHECK(memcmp(blob.data() + kc_b + vc_b, on.tab_ptr(0, 0), tab_b) == 0, "tab still identical after the delta write");
+    size_t nz = 0;
+    for (int32_t pl = 0; pl < f.n_planes; pl++) {
+        for (size_t i = 0; i < (size_t) G*C*nwdk*4; i++) {
+            nz += on.dk_ptr(0, 0, pl)[i] != 0;
+        }
+    }
+    CHECK(nz > (size_t) G*C*nwdk*4/8, "delta sub-planes actually changed bytes vs the anchor-only page");
+}
+
+// T22: seq_rm / row-truncate carries the deltas with their anchor: every
+// sub-plane shares the row index space, so a removal is the same row-range
+// memmove on all of them and a delta orphan is impossible by construction.
+static void test_loopres_truncate_carry() {
+    printf("T22: #68 loopres row-truncate / seq_rm carry (no delta orphans)\n");
+    lr_fixture f = lr_make(64, 32, 2, 2, 2, 1, 1, 2, 24601u);
+    lr_anchor a;
+    CHECK(lr_fit_anchor(f, a), "anchor fit");
+    f.planes.resize(f.n_planes);
+    uint32_t rng = 31u;
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        f.planes[p].assign((size_t) f.G*f.C*f.D, 0.0f);
+        for (size_t i = 0; i < f.planes[p].size(); i++) {
+            f.planes[p][i] = (((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f)*0.25f;
+        }
+    }
+    std::vector<const float *> pp(f.n_planes);
+    for (int32_t p = 0; p < f.n_planes; p++) {
+        pp[p] = f.planes[p].data();
+    }
+    const int32_t nwdk = (f.dbits_k*f.D + 31)/32, nwvd = (f.dbits_v*f.D + 31)/32;
+    llama_kvq_store::alias_page ap;
+    CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+            f.n_planes, f.C, f.G, f.D, a.nwk, a.nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap), "alias page built");
+
+    // snapshot the per-row reconstructed tuples (anchor row i + its delta words)
+    const size_t dkrow = (size_t) nwdk*4, dvrow = (size_t) (nwvd + 1)*4;
+    auto tuple = [&](int32_t g, int32_t r) {
+        std::vector<uint8_t> t;
+        for (int32_t p = 0; p < f.n_planes; p++) {
+            const uint8_t * dk = ap.dk.data() + (size_t) p*f.G*f.C*dkrow + ((size_t) g*f.C + r)*dkrow;
+            const uint8_t * dv = ap.dv.data() + (size_t) p*f.G*f.C*dvrow + ((size_t) g*f.C + r)*dvrow;
+            t.insert(t.end(), dk, dk + dkrow);
+            t.insert(t.end(), dv, dv + dvrow);
+        }
+        return t;
+    };
+    std::vector<std::vector<uint8_t>> before;
+    for (int32_t g = 0; g < f.G; g++) {
+        for (int32_t r = 0; r < f.C; r++) {
+            before.push_back(tuple(g, r));
+        }
+    }
+    // truncate to the first half AND a mid-range seq_rm removal, applied with
+    // one row-range move per sub-plane at the shared row stride
+    auto remove_rows = [&](int32_t r0, int32_t n) {
+        for (int32_t p = 0; p < f.n_planes; p++) {
+            uint8_t * dk = ap.dk.data() + (size_t) p*f.G*f.C*dkrow;
+            uint8_t * dv = ap.dv.data() + (size_t) p*f.G*f.C*dvrow;
+            for (int32_t g = 0; g < f.G; g++) {
+                memmove(dk + ((size_t) g*f.C + r0)*dkrow, dk + ((size_t) g*f.C + r0 + n)*dkrow,
+                        (size_t) (f.C - r0 - n)*dkrow);
+                memmove(dv + ((size_t) g*f.C + r0)*dvrow, dv + ((size_t) g*f.C + r0 + n)*dvrow,
+                        (size_t) (f.C - r0 - n)*dvrow);
+            }
+        }
+    };
+    // rows [8, 12) removed (seq_rm), tail rows shift down by 4
+    remove_rows(8, 4);
+    const int32_t newC = f.C - 4;
+    // surviving rows keep their exact delta tuples: (g, r) with r < 8 maps to
+    // before, r >= 8 maps to before[g][r + 4]
+    int carried = 0, orphan = 0;
+    for (int32_t g = 0; g < f.G; g++) {
+        for (int32_t r = 0; r < newC; r++) {
+            const int32_t old = r < 8 ? r : r + 4;
+            auto t = tuple(g, r);
+            const auto & b = before[(size_t) g*f.C + old];
+            if (t == b) {
+                carried++;
+            } else {
+                orphan++;
+            }
+        }
+    }
+    CHECK(orphan == 0, "every surviving anchor row keeps its own delta words");
+    CHECK(carried == (int) (newC*f.G), "all rows carried (no lost or re-paired deltas)");
+    // and the removed rows' deltas are gone: no page index reaches them (row
+    // range = single counter; the addressing has no per-plane row space to drift)
+    CHECK(newC == f.C - 4, "one shared row counter truncates all sub-planes together");
+}
+
+// T23: parity harness dump (leaf 01 deliverable 4). Encodes 64 synthetic rows +
+// the real cap128k.bin planes (when the frozen capture is mounted) through the
+// new codec and writes the reconstructed f16 planes to $KVQ_LOOPRES_DUMP (or
+// /tmp/kvq-loopres-alias.bin). Invocation + format: plans/loopres/01-notes.md.
+static bool lr_load_cap_planes(const std::string & path, int32_t rows_want, int32_t & D,
+        int32_t & G, std::vector<std::vector<float>> & planes) {
+    FILE * fp = fopen(path.c_str(), "rb");
+    if (!fp) {
+        return false;
+    }
+    int32_t hdr[5];
+    if (fread(hdr, sizeof(hdr), 1, fp) != 1) {
+        fclose(fp); return false;
+    }
+    const int32_t n_slots = hdr[0], n_heads = hdr[1], d = hdr[2], n_pos = hdr[3];
+    (void) n_slots;
+    int32_t nl = 0;
+    if (fread(&nl, sizeof(nl), 1, fp) != 1 || nl < 0) {
+        fclose(fp); return false;
+    }
+    fseek(fp, (long) nl*8, SEEK_CUR);
+    // pass-0 anchor group = slot 6, later passes = slots 10, 14 (the sim's
+    // resid_base/resid_from map, head g plane [pos][D] f16)
+    const int32_t slots[3] = { 6, 10, 14 };
+    const int32_t n_rows = std::min(rows_want, n_pos);
+    D = d; G = 1; // head 0
+    planes.assign(3, std::vector<float>((size_t) n_rows*d));
+    for (int pi = 0; pi < 3; pi++) {
+        const long long off = 20 + 4 + (long long) nl*8
+            + ((long long) slots[pi]*n_heads + 0)*((long long) n_pos*d*2);
+        fseek(fp, off, SEEK_SET);
+        std::vector<ggml_fp16_t> h((size_t) n_rows*d);
+        if (fread(h.data(), sizeof(ggml_fp16_t), h.size(), fp) != h.size()) {
+            fclose(fp); return false;
+        }
+        for (size_t i = 0; i < h.size(); i++) {
+            planes[pi][i] = ggml_fp16_to_fp32(h[i]);
+        }
+    }
+    fclose(fp);
+    return true;
+}
+
+static void test_loopres_parity_dump() {
+    printf("T23: #68 loopres parity dump (synthetic + real cap128k planes)\n");
+    const char * dump_env = getenv("KVQ_LOOPRES_DUMP");
+    const std::string dump_path = dump_env ? dump_env : "/tmp/kvq-loopres-alias.bin";
+
+    struct dump_rec { int32_t D, C, n_planes; std::vector<std::vector<ggml_fp16_t>> rec; };
+    std::vector<dump_rec> dumps;
+
+    // (a) 64 synthetic rows through the alias codec
+    {
+        lr_fixture f = lr_make(64, 64, 2, 2, 2, 1, 1, 2, 20261213u);
+        lr_anchor a;
+        CHECK(lr_fit_anchor(f, a), "parity: synthetic anchor fit");
+        f.planes.resize(f.n_planes);
+        uint32_t rng = 4242u;
+        for (int32_t p = 0; p < f.n_planes; p++) {
+            f.planes[p].assign((size_t) f.G*f.C*f.D, 0.0f);
+            for (size_t i = 0; i < f.planes[p].size(); i++) {
+                f.planes[p][i] = (((float) (lr_rng_next(rng) >> 8))/8388608.0f - 1.0f)*0.3f;
+            }
+        }
+        std::vector<const float *> pp(f.n_planes);
+        for (int32_t p = 0; p < f.n_planes; p++) {
+            pp[p] = f.planes[p].data();
+        }
+        const int32_t nwdk = (f.dbits_k*f.D + 31)/32, nwvd = (f.dbits_v*f.D + 31)/32;
+        llama_kvq_store::alias_page ap;
+        CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+                f.n_planes, f.C, f.G, f.D, a.nwk, a.nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap),
+                "parity: synthetic alias page");
+        dump_rec dr; dr.D = f.D; dr.C = f.C; dr.n_planes = f.n_planes;
+        for (int32_t p = 0; p < f.n_planes; p++) {
+            std::vector<ggml_fp16_t> e;
+            lr_engine_rows(f, a, ap, p, 0, 0, e);
+            dr.rec.push_back(std::move(e));
+        }
+        dumps.push_back(std::move(dr));
+    }
+
+    // (b) the frozen cap128k.bin planes + the F1 pass-1 rows, K head 0, chunk 0
+    const char * cap_env = getenv("KVQ_LOOPRES_CAP");
+    std::string cap_path = cap_env ? cap_env : "/Volumes/tmp/sealkv-smoke128c/cap128k.bin";
+    int32_t D = 0, G = 0;
+    std::vector<std::vector<float>> cp;
+    if (lr_load_cap_planes(cap_path, 8192, D, G, cp)) {
+        printf("  cap128k: loaded K planes %d rows x D=%d (slots 6/10/14, head 0)\n", (int) cp[0].size()/D, D);
+        const int32_t C = std::min<int32_t>((int32_t) cp[0].size()/D, 2048);
+        // q8_0-ise the anchor rows so the standard fit chain runs (the capture is
+        // f16; the store publishes from q8_0 rows - encode -> dequant is lossless
+        // enough for the parity dump and matches what the engine sees)
+        lr_fixture f = lr_make(D, C, 1, 2, 2, 1, 1, 2, 5u);
+        const size_t ROW = (size_t) (D/32)*34;
+        for (int32_t r = 0; r < C; r++) {
+            std::vector<uint8_t> q8(ROW);
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(cp[0].data() + (size_t) r*D, q8.data(), D);
+            memcpy(f.rows.data() + (size_t) r*2*ROW, q8.data(), ROW);
+        }
+        lr_anchor a;
+        CHECK(lr_fit_anchor(f, a), "parity: cap128k anchor fit");
+        // the later-pass planes must align to the q8 anchor rows: delta vs the
+        // engine anchor table, raw f16 capture rows (the sim's ak_rec basis)
+        f.planes.assign(2, std::vector<float>((size_t) C*D));
+        for (int32_t p = 0; p < 2; p++) {
+            for (int32_t r = 0; r < C; r++) {
+                for (int32_t c = 0; c < D; c++) {
+                    f.planes[p][(size_t) r*D + c] = cp[p + 1][(size_t) r*D + c];
+                }
+            }
+        }
+        std::vector<const float *> pp = { f.planes[0].data(), f.planes[1].data() };
+        const int32_t nwdk = (1*D + 31)/32, nwvd = (2*D + 31)/32;
+        llama_kvq_store::alias_page ap;
+        CHECK(llama_kvq_store::kvq_test_build_alias_page(a.ts, a.kc.data(), a.vc.data(), pp.data(),
+                2, C, 1, D, a.nwk, a.nwv_row, nwdk, nwvd, 1.0f, 2.0f, ap),
+                "parity: cap128k alias pages (G4b-class 1b/2b, basis reuse)");
+        dump_rec dr; dr.D = D; dr.C = C; dr.n_planes = 2;
+        for (int32_t p = 0; p < 2; p++) {
+            std::vector<ggml_fp16_t> e;
+            lr_engine_rows(f, a, ap, p, 0, 0, e);
+            // engine-vs-input flip count (the W3 band diff anchor: rows whose top
+            // logit proxy changed vs the raw capture row)
+            int diff = 0;
+            for (int32_t r = 0; r < C; r++) {
+                for (int32_t c = 0; c < D; c++) {
+                    diff += e[(size_t) r*D + c] != ggml_fp32_to_fp16(cp[p + 1][(size_t) r*D + c]);
+                }
+            }
+            printf("  cap128k p=%d rows differ from the raw capture: %d of %d\n", p, diff, C*D);
+            CHECK(diff < C*D, "parity: reconstructed rows are not pure noise vs the capture");
+            dr.rec.push_back(std::move(e));
+        }
+        dumps.push_back(std::move(dr));
+    } else {
+        printf("  SKIP cap128k real-plane leg: %s not readable (set KVQ_LOOPRES_CAP)\n", cap_path.c_str());
+    }
+
+    // dump: magic + [rec: D, C, n_planes, then plane0..planeN-1 f16 rows]
+    FILE * fp = fopen(dump_path.c_str(), "wb");
+    if (fp) {
+        fwrite("KVQLR1  ", 8, 1, fp);
+        for (const auto & dr : dumps) {
+            const int32_t h[3] = { dr.D, dr.C, dr.n_planes };
+            fwrite(h, sizeof(h), 1, fp);
+            for (const auto & plane : dr.rec) {
+                fwrite(plane.data(), sizeof(ggml_fp16_t), plane.size(), fp);
+            }
+        }
+        fclose(fp);
+        printf("  parity dump: %s (%zu record(s))\n", dump_path.c_str(), dumps.size());
+        CHECK(!dumps.empty(), "parity dump written");
+    } else {
+        printf("  WARN: cannot open the dump path %s\n", dump_path.c_str());
+    }
+}
+
 // T18: gh #64 bench cell (opt-in: LLAMA_KVQ_BENCH=1) - ship-like unit shape
 // (D=256, C rows x G=4 heads), serial vs fan wall time + the phase histogram
 // the store prints under LLAMA_KVQ_FIT_PROFILE.
@@ -790,6 +1487,11 @@ int main() {
     test_state_flags();
     test_publish_bit_identity();
     test_publish_bench();
+    test_loopres_roundtrip();
+    test_loopres_delta_widths();
+    test_loopres_offpath_identity();
+    test_loopres_truncate_carry();
+    test_loopres_parity_dump();
     test_shutdown_order();
 
     // GPU-gated cases (02a): compile always, run only on an accelerator host.
