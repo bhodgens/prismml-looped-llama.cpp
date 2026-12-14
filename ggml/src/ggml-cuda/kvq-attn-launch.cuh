@@ -59,7 +59,7 @@ struct kvq_args {
     bool          mask_tail_only;
 
     // issue #67 round 3: pre-decoded f16 resident tiles (null = the q8_0 resident scan).
-    // tk16 row-major [D, cap16] + the gain words of V at tile row cap16, tv16 dim-major
+    // tk16 row-major [D, cap16] + the gain words of V in the last tile row, tv16 dim-major
     // [cap16, D]; the strides are in elements.
     const void * tk16 = nullptr;
     const void * tv16 = nullptr;

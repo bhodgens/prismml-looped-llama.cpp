@@ -8,8 +8,9 @@
 //   A operand fed transposed ((i,j) <- X[j][i]), B direct, D = A*B
 //   online softmax with a GLOBAL running max (a shrinking tile max overflows at
 //   the f16 logit scales), alpha of the output tile folded into the carried fragment
-// K tiles are row-major [D, cap16] (the A feed reads them transposed), V tiles are
-// dim-major [cap16, D] (the A feed reads the V^T chunk in the probe's exact shape).
+// K tiles are row-major [D, cap16] (the A feed reads them transposed; the last
+// tile row carries the V gain words), V tiles are dim-major [cap16, D] (the A
+// feed reads the V^T chunk in the probe's exact shape, stride tv_cap).
 // Rows are gated by ridx like the SIMT resident scan: a slot is live iff
 // 0 <= ridx[slot] < ncs, so stale tile content of forgotten/empty slots never lands.
 // The partials go to the exact slots of the SIMT resident scan (po/pm/pz, the
@@ -52,16 +53,17 @@ static __device__ __forceinline__ kvq_floatx8_t kvq_tile_mma(kvq_floatx8_t acc,
 
 // fill one A fragment transposed ((i,j) <- X[j][i]) from an image X [16][LD]:
 // along f runs i (the fragment row half), j (lane) is the other index. With
-// X = K [row][dim] this is the L-stage recipe; with X = V [dim][row] it is the
-// V-stage recipe (V^T chunk) - both proven in the rev-2 probe.
-template <int LD>
-static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_a(const _Float16 * x, const int lane) {
+// X = K [row][dim] this is the L-stage recipe (LD = D, compile-time); with
+// X = V [dim][row] it is the V-stage recipe (V^T chunk, LD = the dim-major
+// tile row stride) - both proven in the rev-2 probe. LD runs as a runtime
+// value so the two callers keep their own stride.
+static __device__ __forceinline__ kvq_halfx8_t kvq_tile_feed_a(const _Float16 * x, const int lane, const int ld) {
     _Float16 t[8] __attribute__((aligned(16)));
     const int i = 8*(lane/16);
     const int j = lane % 16;
 #pragma unroll
     for (int f = 0; f < 8; ++f) {
-        t[f] = x[(size_t) j*LD + i + f]; // X[j][i + f]
+        t[f] = x[(size_t) j*ld + i + f]; // X[j][i + f]
     }
     return *(const kvq_halfx8_t *) t;
 }
@@ -141,7 +143,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
     const _Float16 * tk = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2;
     const _Float16 * tv = (const _Float16 *) a.tv16 + (int64_t) g*a.tv_nb2;
     const bool      vgain = !a.no_vgain;
-    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) (a.tk_cap-1)*KVQ_D; // gains at the spare row cap16-1 inside the tile
+    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) (a.tk_cap - 1)*KVQ_D; // gains in the last tile row
 
     __syncthreads(); // sQ16 visible to the whole block before the tile loop
 
@@ -166,7 +168,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
         kvq_floatx8_t acc = {};
         for (int kc = 0; kc < KVQ_MI; ++kc) {
             acc = kvq_tile_mma(acc,
-                kvq_tile_feed_a<KVQ_D>(tk + (int64_t) tr*KVQ_D + kc*16, lane),
+                kvq_tile_feed_a(tk + (int64_t) tr*KVQ_D + kc*16, lane, KVQ_D),
                 kvq_tile_feed_b<KVQ_D>(sQ16[w] + kc*16, lane));
         }
         // phase S: the fragment logits to f32 with the mask term, online softmax over
@@ -211,7 +213,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
         // tile X = V ([dim][row], LD = cap16) with the same transposed rule. B = P direct.
         for (int kc = 0; kc < KVQ_MI; ++kc) {
             kvq_floatx8_t o = kvq_tile_mma({},
-                kvq_tile_feed_a<KVQ_D>(tv + (int64_t) kc*16*a.tv_cap + tr, lane),
+                kvq_tile_feed_a(tv + (int64_t) kc*16*a.tv_cap + tr, lane, a.tv_cap),
                 kvq_tile_feed_b<KVQ_PITCH>(sP[w], lane));
             const float ai = sAl[w][lc];
 #pragma unroll
