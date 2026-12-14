@@ -141,7 +141,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
     const _Float16 * tk = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2;
     const _Float16 * tv = (const _Float16 *) a.tv16 + (int64_t) g*a.tv_nb2;
     const bool      vgain = !a.no_vgain;
-    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) a.tk_cap*KVQ_D; // gains at tile row cap16
+    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) (a.tk_cap-1)*KVQ_D; // gains at the spare row cap16-1 inside the tile
 
     __syncthreads(); // sQ16 visible to the whole block before the tile loop
 
