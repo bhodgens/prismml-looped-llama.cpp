@@ -304,8 +304,15 @@ run_tiny() {
             | sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' -e '/Loading model\.\.\./d' \
             | grep -v '^[[:space:]]*$' | LC_ALL=C grep -v '[^ -~]' > "$OUT/p4.b.$runid"
         if cmp -s "$OUT/p4.a.$runid" "$OUT/p4.b.$runid"; then
-            sha=$(shasum -a 256 "$OUT/p4.a.$runid" | awk '{print $1}')
-            emit_cell "P4-default-off-identity" "PASS" "\"stream_sha256\": \"$sha\", \"evidence\": \"$OUT/p4.a.$runid\""
+            # gh104 guard: two EMPTY dumps are equal but measure nothing -
+            # any string-equality cell must assert non-empty before PASS.
+            if [[ ! -s "$OUT/p4.a.$runid" ]]; then
+                GATE_FAIL=1
+                emit_cell "P4-default-off-identity" "FAIL" "\"reason\": \"VOID-EMPTY dumps (identity of nothing)\", \"evidence\": \"$OUT/p4.a.$runid\""
+            else
+                sha=$(shasum -a 256 "$OUT/p4.a.$runid" | awk '{print $1}')
+                emit_cell "P4-default-off-identity" "PASS" "\"stream_sha256\": \"$sha\", \"evidence\": \"$OUT/p4.a.$runid\""
+            fi
         else
             GATE_FAIL=1
             emit_cell "P4-default-off-identity" "FAIL" "\"reason\": \"flag-absent runs diverged\", \"evidence\": \"$OUT/p4.a.$runid\""
