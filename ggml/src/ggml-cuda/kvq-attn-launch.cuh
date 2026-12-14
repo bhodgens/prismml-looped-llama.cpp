@@ -59,8 +59,9 @@ struct kvq_args {
     bool          mask_tail_only;
 
     // issue #67 round 3: pre-decoded f16 resident tiles (null = the q8_0 resident scan).
-    // tk16 row-major [D, cap16] + the gain words of V at tile row cap16, tv16 dim-major
-    // [cap16, D]; the strides are in elements.
+    // tk16 row-major [D, cap16]: the K rows at [0, cap16), the V gain words at tile
+    // row cap16-1 (one row of D). tv16 dim-major [cap16, D] carries the V rows.
+    // Strides in elements.
     const void * tk16 = nullptr;
     const void * tv16 = nullptr;
     int64_t      tk_nb1 = 0, tk_nb2 = 0;
@@ -1235,7 +1236,7 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             a.tk_nb1 = tk16->nb[0]/sizeof(ggml_fp16_t);             // D f16 per tile row
             a.tk_nb2 = tk16->nb[2]/sizeof(ggml_fp16_t);             // per kv head
             a.tv_nb2 = tv16->nb[2]/sizeof(ggml_fp16_t);
-            a.tk_cap = (int) (tk16->nb[1]/tk16->nb[0]);             // cap16 (incl. the V gain row)
+            a.tk_cap = (int) (tk16->nb[1]/tk16->nb[0]);             // cap16 (the gains live at tile row cap16-1: the last slot + 1 spare row)
             a.tv_cap = (int) tv16->ne[0];
         }
     }

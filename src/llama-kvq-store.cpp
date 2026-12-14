@@ -167,6 +167,7 @@ struct llama_kvq_store::layer {
     std::vector<int32_t> base_next; // rotating: the layers whose base uploads the worker queues after the prefetch job of this layer
     bool      base_early = false;
     bool      base_rec  = false;
+    bool      tiles_up  = false; // the f16 tile upload of issue_base covers this layer's decodes
     bool      mir_busy = false; // worker mutex: the fetched rows of the last prefetch are not in the mirror yet
     bool      joined   = false; // worker mutex: the join of the last prefetch has queued its uploads
 
@@ -994,13 +995,18 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     ggml_backend_buffer_set_usage(buf_codes.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     // issue #67 round 3: the pre-decoded f16 resident tiles. cap16 = cap_tot + 1:
-    // the V gain words ride tk16 at tile row cap16 (one 16-byte word row of D), so
-    // one device buffer per stream carries K, V and the gains of every layer.
+    // the K rows ride tk16 [0, cap16), the V gain words at tk16's last tile row
+    // (cap16-1) and the V rows in tv16 (dim-major) - every write stays inside
+    // the per-head slices.
     // Allocation failure degrades to the packed path (G9), never fatal: the op runs
     // the proven packed resident scan without the tiles.
     cap16 = cap_tot + 1;
     {
         const size_t n_lay = layers.size();
+        // pinned HOST staging tiles (the CPU decode writes them with plain
+        // stores) + the DEVICE tensors the WMMA kernel reads (uploaded per
+        // layer by issue_base). Host+device = 2x tiles_b; allocation failure
+        // degrades to the packed path (G9), never fatal.
         ggml_init_params ip_t = { 2*ggml_tensor_overhead(), nullptr, true };
         ctx_tiles.reset(ggml_init(ip_t));
         if (!ctx_tiles) {
@@ -1011,25 +1017,45 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         tv16_all = ggml_new_tensor_4d(ctx_tiles.get(), GGML_TYPE_F16, cap16, D, G, n_lay);
         ggml_set_name(tk16_all, "kvq_tk16");
         ggml_set_name(tv16_all, "kvq_tv16");
-        const size_t tiles_b = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_tiles.get(), buft);
-        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft));
+        const size_t tiles_b = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_tiles.get(), buft_host);
+        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft_host));
         if (!buf_tiles) {
-            LLAMA_LOG_WARN("%s: kvq f16 tiles: allocation failed (%.1f MiB), the packed resident scan stays\n",
+            LLAMA_LOG_WARN("%s: kvq f16 tiles: host staging allocation failed (%.1f MiB), the packed resident scan stays\n",
                     __func__, tiles_b/1048576.0);
             tk16_all = nullptr;
             tv16_all = nullptr;
             ctx_tiles.reset();
         } else {
-            ggml_backend_buffer_clear(buf_tiles.get(), 0);
             ggml_backend_buffer_set_usage(buf_tiles.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            tk16_nb2 = tk16_all->nb[2];
-            tv16_nb2 = tv16_all->nb[2];
-            for (auto & l : layers) {
-                l.t.tk16 = tk16_all;
-                l.t.tv16 = tv16_all;
+            ggml_init_params ip_td = { 2*ggml_tensor_overhead(), nullptr, true };
+            ctx_tiles_dev.reset(ggml_init(ip_td));
+            tk16_dev = ggml_new_tensor_4d(ctx_tiles_dev.get(), GGML_TYPE_F16, D, cap16, G, n_lay);
+            tv16_dev = ggml_new_tensor_4d(ctx_tiles_dev.get(), GGML_TYPE_F16, cap16, D, G, n_lay);
+            ggml_set_name(tk16_dev, "kvq_tk16_dev");
+            ggml_set_name(tv16_dev, "kvq_tv16_dev");
+            buf_tiles_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles_dev.get(), buft));
+            if (!buf_tiles_dev) {
+                LLAMA_LOG_WARN("%s: kvq f16 tiles: device allocation failed (%.1f MiB), the packed resident scan stays\n",
+                        __func__, tiles_b/1048576.0);
+                tk16_dev = nullptr;
+                tv16_dev = nullptr;
+                ctx_tiles_dev.reset();
+                tk16_all = nullptr;
+                tv16_all = nullptr;
+                buf_tiles.reset();
+                ctx_tiles.reset();
+            } else {
+                ggml_backend_buffer_clear(buf_tiles_dev.get(), 0);
+                ggml_backend_buffer_set_usage(buf_tiles_dev.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                tk16_nb2 = tk16_all->nb[2];
+                tv16_nb2 = tv16_all->nb[2];
+                for (auto & l : layers) {
+                    l.t.tk16 = tk16_dev;
+                    l.t.tv16 = tv16_dev;
+                }
+                LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB x2 (host staging + device) (resident-set only)\n",
+                        __func__, cap16, tiles_b/1048576.0);
             }
-            LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only) tk16ptr %p\n",
-                    __func__, cap16, tiles_b/1048576.0, (void*)tk16_all);
         }
         }
     }
@@ -1051,13 +1077,15 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     const size_t stag_b   = ggml_backend_buffer_get_size(buf_pin.get());
     const size_t ring_b   = layers.size()*2*(size_t) n_cell*G*ROW;
     const size_t dev_b    = ggml_backend_buffer_get_size(buf_dev.get()) + ggml_backend_buffer_get_size(buf_codes.get()) +
-        (buf_stage ? ggml_backend_buffer_get_size(buf_stage.get()) : 0);
+        (buf_stage ? ggml_backend_buffer_get_size(buf_stage.get()) : 0) +
+        (buf_tiles_dev ? ggml_backend_buffer_get_size(buf_tiles_dev.get()) : 0);
+    const size_t tiles_b  = buf_tiles ? ggml_backend_buffer_get_size(buf_tiles.get()) : 0;
     LLAMA_LOG_INFO("%s: kvq host tier: pages %lld x %.2f MiB = %.2f GiB (rows %.2f + codes %.2f + tables %.2f)\n",
             __func__, (long long) n_pg, page_b/1048576.0, (double) n_pg*page_b/1073741824.0,
             pages->bytes_rows(0)*n_pg/1073741824.0, pages->bytes_codes(0)*n_pg/1073741824.0, 0.0);
-    LLAMA_LOG_INFO("%s: mirrors %.2f GiB, staging %.1f MiB, host ring %.2f GiB, total pinned %.2f GiB; device %.1f MiB\n",
-            __func__, mir_b/1073741824.0, stag_b/1048576.0, ring_b/1073741824.0,
-            (n_pg*page_b + mir_b + stag_b + ring_b)/1073741824.0, dev_b/1048576.0);
+    LLAMA_LOG_INFO("%s: mirrors %.2f GiB, staging %.1f MiB, host ring %.2f GiB, tiles (host staging) %.1f MiB, total pinned %.2f GiB; device %.1f MiB (incl. tile mirror)\n",
+            __func__, mir_b/1073741824.0, stag_b/1048576.0, ring_b/1073741824.0, tiles_b/1048576.0,
+            (n_pg*page_b + mir_b + stag_b + ring_b + tiles_b)/1073741824.0, dev_b/1048576.0);
     LLAMA_LOG_INFO("%s: caps: host_max_bytes %.2f GiB, host_keep_bytes %.2f GiB\n",
             __func__, pages->max_host_bytes()/1073741824.0, pages->keep_host_bytes()/1073741824.0);
     LLAMA_LOG_INFO("%s: max_batch = %d, prefetch_n = %d, resident = %d, lead = %d\n",
@@ -1066,7 +1094,7 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     LLAMA_LOG_INFO("kvq: store enabled, tier=%s, pages=%lld, pinned=%lld MiB\n",
             p.tier == LLAMA_KVQ_TIER_HOST ? "host" : "vram",
             (long long) pages->n_pages(),
-            (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
+            (long long) ((n_pg*page_b + mir_b + stag_b + tiles_b)/1048576));
     return true;
 }
 
@@ -1160,6 +1188,7 @@ void llama_kvq_store::reset_base() {
     ggml_backend_synchronize(backend_bu.get());
     for (auto & l : layers) {
         l.base_rec = false;
+        l.tiles_up = false;
         l.tb_rec   = false;
         l.tb_ready = false;
     }
@@ -1214,7 +1243,7 @@ void llama_kvq_store::write_mirror(layer & l) {
 // issue #67 round 3: the f16 resident tiles of one layer, rows (g, slot, row) fresh
 // (dequant from the pinned mirror) or stale (zero fill, the ridx gate keeps them dead).
 // The tile layout matches the WMMA feeds of ggml/src/ggml-cuda/kvq-attn-wmma.cu:
-// tk16 row-major [D, cap16] (the V gain words at row cap16), tv16 dim-major [cap16, D].
+// tk16 row-major [D, cap16] (the V gain words at the last row), tv16 dim-major [cap16, D].
 void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh) {
     if (!tk16_all) {
         return;
@@ -1262,6 +1291,7 @@ void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backen
                         (size_t) l.li*lay_b, lay_b);
                 ggml_backend_tensor_set_async(bu, l.t.tv16, (const uint8_t *) tv16_all->data + (size_t) l.li*lay_b,
                         (size_t) l.li*lay_b, lay_b);
+                l.tiles_up = true;
             }
         }
     }
@@ -1747,11 +1777,12 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                 refresh_tiles_from_ring(ub_seq[0], n_sink,
                         (int32_t) std::min<int64_t>(ub_hi[0], n_sink + cap));
                 ls(ub_seq[0], l).tiles_ok = true;
-                if (l.own && l.base_rec) {
+                if (l.own && l.base_rec && !l.tiles_up) {
                     // the base upload ran before the tiles were decoded: re-issue it
                     // so the device copy carries them (issue_base rides the same stream)
                     ggml_backend_event_wait(backend_cp.get(), l.ev_base.get());
                     l.base_rec = false;
+                    l.tiles_up = false;
                     issue_base(l, nullptr, backend_cp.get());
                 }
             }
@@ -1798,6 +1829,16 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                     }
                     write_tile_rows(l, ub_seq[s], rows, true);
                 }
+                // the sink decodes above went into the pinned staging: upload
+                // this layer's slice to the device tiles
+                const size_t lay_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+                ggml_backend_tensor_set_async(backend_cp.get(), l.t.tk16,
+                        (const uint8_t *) tk16_all->data + (size_t) l.li*lay_b,
+                        (size_t) l.li*lay_b, lay_b);
+                ggml_backend_tensor_set_async(backend_cp.get(), l.t.tv16,
+                        (const uint8_t *) tv16_all->data + (size_t) l.li*lay_b,
+                        (size_t) l.li*lay_b, lay_b);
+                l.tiles_up = true;
             }
         }
         l.own_stale = false;
@@ -2146,8 +2187,9 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                 }
             }
         }
-        // one upload per layer of the whole page: kc, vc, tab (blocking set:
-        // the same call poll made; stream-free, no race with join paths)
+        // one upload per layer of the whole page: kc, vc, tab + the f16 tiles the
+        // decodes above wrote into the pinned staging (device upload, the copy
+        // stream is idle here between graphs)
         for (auto & l : layers) {
             const size_t kc_b  = (size_t) G*n_crow*nwk*sizeof(int32_t);
             const size_t vc_b  = (size_t) G*n_crow*nwv_row*sizeof(int32_t);
@@ -2155,6 +2197,14 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             ggml_backend_tensor_set(l.t.kc,  pages->kc_ptr(page, (int32_t) l.li),  (size_t) page*kc_b,  kc_b);
             ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
             ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
+            if (tk16_all) {
+                const size_t lay_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+                ggml_backend_tensor_set(l.t.tk16, (const uint8_t *) tk16_all->data + (size_t) l.li*lay_b,
+                        (size_t) l.li*lay_b, lay_b);
+                ggml_backend_tensor_set(l.t.tv16, (const uint8_t *) tv16_all->data + (size_t) l.li*lay_b,
+                        (size_t) l.li*lay_b, lay_b);
+                l.tiles_up = true;
+            }
         }
     }
 }

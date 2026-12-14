@@ -141,7 +141,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
     const _Float16 * tk = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2;
     const _Float16 * tv = (const _Float16 *) a.tv16 + (int64_t) g*a.tv_nb2;
     const bool      vgain = !a.no_vgain;
-    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) a.tk_cap*KVQ_D; // gains at tile row cap16
+    const _Float16 * vg   = (const _Float16 *) a.tk16 + (int64_t) g*a.tk_nb2 + (int64_t) (a.tk_cap - 1)*KVQ_D; // the gain words: tk16's last tile row
 
     __syncthreads(); // sQ16 visible to the whole block before the tile loop
 
@@ -211,7 +211,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
         // tile X = V ([dim][row], LD = cap16) with the same transposed rule. B = P direct.
         for (int kc = 0; kc < KVQ_MI; ++kc) {
             kvq_floatx8_t o = kvq_tile_mma({},
-                kvq_tile_feed_a<KVQ_D>(tv + (int64_t) kc*16*a.tv_cap + tr, lane),
+                kvq_tile_feed_a<a.tv_cap>(tv + (int64_t) kc*16*a.tv_cap + tr, lane),
                 kvq_tile_feed_b<KVQ_PITCH>(sP[w], lane));
             const float ai = sAl[w][lc];
 #pragma unroll

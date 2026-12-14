@@ -90,9 +90,8 @@ public:
         ggml_tensor * pf_ids = nullptr; // f32 [n_top, G*L*S, 2], the fused score/topk
                                         // result of this layer (gh #40; emitted by
                                         // the leaf-03 score-topk ctor, null until then)
-        // issue #67 round 3: pre-decoded f16 resident tiles of this layer, shared
-        // device buffer across layers (tk16 row-major [D, cap16, G, S] with the V
-        // gain words at tile row cap16; tv16 dim-major [cap16, D, G, S]). Null on a
+        // the DEVICE tile tensors the WMMA kernel reads (staging lives in
+        // tk16_all/tv16_all, uploaded per layer by issue_base). Null on a
         // failed/declined tile allocation (the op falls back to the packed path).
         ggml_tensor * tk16  = nullptr; // f16
         ggml_tensor * tv16  = nullptr; // f16
@@ -150,13 +149,16 @@ public:
         }
     }
 
-    // the V gain word of one slot (the publish writes it from the V row scale)
+    // the V gain word of one slot: tk16's last tile row (cap16 = cap_tot + 1
+    // rows, so row cap16-1 holds the gains and every write stays in bounds)
     static void kvq_test_write_tile_gain(int32_t D, float gain, int32_t slot, int32_t cap16, ggml_fp16_t * tk16) {
-        tk16[(size_t) cap16*D + slot] = ggml_fp32_to_fp16(gain);
+        tk16[(size_t) (cap16 - 1)*D + slot] = ggml_fp32_to_fp16(gain);
     }
 
     // one resident row pair (K then V q8_0, the mirror layout) into the tiles of
-    // one slot: the write the join/publish path and the CPU tests share (no drift)
+    // one slot: the write the join/publish path and the CPU tests share (no drift).
+    // K rows -> tk16 [0, cap16), V -> tv16 dim-major only, the V gain word ->
+    // tk16 row cap16-1: one tile per head in tk16, no write leaves the slice.
     static void kvq_test_write_tile_row_pair(const uint8_t * mk, const uint8_t * mv, int32_t D,
             int32_t slot, int32_t cap16, ggml_fp16_t * tk16, ggml_fp16_t * tv16) {
         float x[256];
@@ -164,7 +166,10 @@ public:
         kvq_test_dequant_row(mk, D, x);
         kvq_test_write_tile_row(x, D, slot, cap16, tk16, tv16);
         kvq_test_dequant_row(mv, D, x);
-        kvq_test_write_tile_row(x, D, slot, cap16, tk16 + (size_t) cap16*D, tv16);
+        // the V row: tv16 dim-major only (tk16 carries K + the gain row)
+        for (int32_t i = 0; i < D; i++) {
+            tv16[(size_t) i*cap16 + slot] = ggml_fp32_to_fp16(x[i]);
+        }
         // the V gain word: the f16 d of the first q8_0 block of the V row
         const float gain = ggml_fp16_to_fp32(*(const ggml_fp16_t *) mv);
         kvq_test_write_tile_gain(D, gain, slot, cap16, tk16);
@@ -174,8 +179,9 @@ public:
     // trigger. Decodes the window rows [max(p0, p_page0), min(p1, p_page0 + C)) of
     // one page rows section ([G][C][2*ROW], q8_0 K then V per row) into the tile
     // slots the resident scan reads: slot = p below the sinks, ring order
-    // (p - n_sink) % cap above. Returns the row pairs written. The JOIN refresh
-    // stays as the per-ubatch tail complement.
+    // (p - n_sink) % cap above. tk16_step is one head's slice of tk16
+    // (2*D*cap16 words: K rows + V rows + the gain words). Returns the row
+    // pairs written. The JOIN refresh stays as the per-ubatch tail complement.
     static int64_t kvq_test_publish_tile_rows(const uint8_t * rows, int32_t C, int32_t G,
             int32_t p_page0, int32_t p0, int32_t p1, int32_t n_sink, int32_t cap,
             size_t ROW, int32_t D, int32_t cap16,
@@ -830,13 +836,16 @@ private:
     std::unordered_map<int32_t, size_t> layer_of_il;
     std::vector<int32_t>                il_sorted; // registered kvq layers, ascending (pf target lookup)
 
-    // issue #67 round 3: the shared f16 tile tensors (one tk16/tv16 pair per layer
-    // view over one buffer per stream) + their context/buffer; null after a failed
-    // or declined allocation (the tile path degrades to the packed path, G9)
+    // f16 resident tiles: the pinned HOST staging tiles (written by the CPU
+    // decode) + the device tensors the WMMA kernel reads, uploaded per layer.
     ggml_context_ptr        ctx_tiles;
-    ggml_backend_buffer_ptr buf_tiles;
-    ggml_tensor *           tk16_all = nullptr; // f16 [D, cap16, G, n_layers]
-    ggml_tensor *           tv16_all = nullptr; // f16 [cap16, D, G, n_layers]
+    ggml_context_ptr        ctx_tiles_dev;
+    ggml_backend_buffer_ptr buf_tiles;   // pinned host staging
+    ggml_backend_buffer_ptr buf_tiles_dev;
+    ggml_tensor *           tk16_all = nullptr; // host f16 [D, cap16, G, n_layers] (CPU writes)
+    ggml_tensor *           tv16_all = nullptr; // host f16 [cap16, D, G, n_layers]
+    ggml_tensor *           tk16_dev = nullptr; // device f16, same shapes (kernel reads)
+    ggml_tensor *           tv16_dev = nullptr;
     int32_t                 cap16    = 0;       // tile rows of tk16 (cap_tot + 1: the V gain row)
     size_t                  tk16_nb2 = 0;       // head stride in bytes
     size_t                  tv16_nb2 = 0;

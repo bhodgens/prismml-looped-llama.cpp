@@ -79,8 +79,9 @@ static void test_tile_write() {
 
     std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16, ggml_fp32_to_fp16(0.0f));
     std::vector<ggml_fp16_t> tv((size_t) D*cap16, ggml_fp32_to_fp16(0.0f));
-    // tk spans BOTH tiles (K rows + the V rows/gain at +cap16*D) - the store's
-    // real tk16 [D, cap16, G, n_lay] carries the V tile in the same allocation
+    // tk spans BOTH tiles (K rows + the V rows/gain at +cap16*D) - a K/V pair of
+    // one head lives in one tk slice + one tv slice (cell 1's own wider fixture,
+    // the layout the pair-write tests cover separately)
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kf.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
         llama_kvq_store::kvq_test_write_tile_row(vf.data() + (size_t) r*D, D, r, cap16, tk.data() + (size_t) cap16*D, tv.data());
@@ -96,7 +97,7 @@ static void test_tile_write() {
             if (std::fabs(tkv - kf[(size_t) r*D + i]) > 1e-3f*std::fabs(kf[(size_t) r*D + i]) + 1e-6f) bad_k++;
             if (std::fabs(tvv - vf[(size_t) r*D + i]) > 1e-3f*std::fabs(vf[(size_t) r*D + i]) + 1e-6f) bad_v++;
         }
-        const float g = ggml_fp16_to_fp32(tk[(size_t) cap16*D + r]);
+        const float g = ggml_fp16_to_fp32(tk[(size_t) (cap16 - 1)*D + r]);
         if (std::fabs(g - vgain[r]) > 1e-3f*std::fabs(vgain[r])) bad_g++; // f16 rounding of the gain word
     }
     printf("  mismatches: K %d/%d, V %d/%d, gains %d/%d\n",
@@ -150,22 +151,21 @@ static void test_tile_join_write() {
         }
     }
 
-    std::vector<ggml_fp16_t> tk((size_t) G*2*D*cap16, ggml_fp32_to_fp16(0.0f));
-    std::vector<ggml_fp16_t> tv((size_t) G*2*D*cap16, ggml_fp32_to_fp16(0.0f));
-    // the pair write lays the V rows into tk at +cap16*D (a second [D, cap16]
-    // tile), so each head slice is 2*D*cap16 words here - matching the store,
-    // whose per-layer tk16/tv16 slice is also 2 tiles (K rows + V rows + gains)
+    std::vector<ggml_fp16_t> tk((size_t) G*D*cap16, ggml_fp32_to_fp16(0.0f));
+    std::vector<ggml_fp16_t> tv((size_t) G*D*cap16, ggml_fp32_to_fp16(0.0f));
+    // one tile per head in each tensor: K rows + the gain row in tk, the V rows
+    // dim-major in tv (the pair write's new in-bounds layout)
     for (int32_t g = 0; g < G; ++g) {
         for (int32_t r = 0; r < C; ++r) {
             const uint8_t * mk = mir.data() + ((size_t) g*cap_tot + r)*ROW;
             llama_kvq_store::kvq_test_write_tile_row_pair(mk, mk + nb_kv, D, r, cap16,
-                    tk.data() + (size_t) g*2*D*cap16, tv.data() + (size_t) g*2*D*cap16);
+                    tk.data() + (size_t) g*D*cap16, tv.data() + (size_t) g*D*cap16);
         }
     }
 
     int bad = 0, badk = 0, badv = 0, badg = 0;
     for (int32_t g = 0; g < G; ++g) {
-        const size_t gbase = (size_t) g*2*D*cap16;
+        const size_t gbase = (size_t) g*D*cap16;
         for (int32_t r = 0; r < C; ++r) {
             for (int32_t i = 0; i < D; ++i) {
                 const float tkv = ggml_fp16_to_fp32(tk[gbase + (size_t) r*D + i]);
@@ -173,7 +173,7 @@ static void test_tile_join_write() {
                 if (std::fabs(tkv - kf[(size_t) r*D + i]) > 1e-3f*std::fabs(kf[(size_t) r*D + i]) + 1e-6f) { bad++; badk++; }
                 if (std::fabs(tvv - vf[(size_t) r*D + i]) > 1e-3f*std::fabs(vf[(size_t) r*D + i]) + 1e-6f) { bad++; badv++; }
             }
-            const float g16 = ggml_fp16_to_fp32(tk[gbase + (size_t) cap16*D + r]);
+            const float g16 = ggml_fp16_to_fp32(tk[gbase + (size_t) (cap16 - 1)*D + r]);
             const float gexp = ggml_fp16_to_fp32(vgain_f16[r]);
             if (std::fabs(g16 - gexp) > 1e-3f*std::fabs(gexp)) { bad++; badg++; }
         }
@@ -224,8 +224,9 @@ static void test_tile_publish_write() {
         }
     }
 
-    // the tile tensors of one layer slice: tk spans K rows + V rows + the gain row
-    std::vector<ggml_fp16_t> tk((size_t) G*2*D*cap16, ggml_fp32_to_fp16(-7.0f)); // poison
+    // the tile tensors of one layer slice: tk = the K rows + the gain row,
+    // tv = the V rows (one tile per head)
+    std::vector<ggml_fp16_t> tk((size_t) G*D*cap16, ggml_fp32_to_fp16(-7.0f)); // poison
     std::vector<ggml_fp16_t> tv((size_t) G*D*cap16, ggml_fp32_to_fp16(-7.0f));
 
     // the publish window: published positions [16, 24), resident window
@@ -233,7 +234,7 @@ static void test_tile_publish_write() {
     const int32_t lo = std::max(p_page0, n_sink), hi = std::min(p_page0 + C, n_sink + cap);
     const int64_t n_wr = llama_kvq_store::kvq_test_publish_tile_rows(rows.data(), C, G,
             p_page0, n_sink, n_sink + cap, n_sink, cap,
-            ROW, D, cap16, tk.data(), tv.data(), (size_t) 2*D*cap16, (size_t) D*cap16);
+            ROW, D, cap16, tk.data(), tv.data(), (size_t) D*cap16, (size_t) D*cap16);
     printf("  publish decode wrote %lld row pairs (expect %d)\n", (long long) n_wr, (hi - lo)*G);
     CHECK(n_wr == (int64_t) (hi - lo)*G, "the publish decode covers exactly the chunk x resident window");
 
@@ -245,7 +246,7 @@ static void test_tile_publish_write() {
         }
         const int32_t slot = p < n_sink ? p : n_sink + (p - n_sink) % cap;
         for (int32_t g = 0; g < G; ++g) {
-            const size_t tk_g = (size_t) g*2*D*cap16, tv_g = (size_t) g*D*cap16;
+            const size_t tk_g = (size_t) g*D*cap16, tv_g = (size_t) g*D*cap16;
             for (int32_t i = 0; i < D; ++i) {
                 const float kv = ggml_fp16_to_fp32(tk[tk_g + (size_t) slot*D + i]);
                 const float vv = ggml_fp16_to_fp32(tv[tv_g + (size_t) i*cap16 + slot]);
@@ -265,9 +266,9 @@ static void test_tile_publish_write() {
     for (size_t i = 0; i < tk.size(); ++i) stray += ggml_fp16_to_fp32(tk[i]) == -7.0f;
     for (size_t i = 0; i < tv.size(); ++i) stray += ggml_fp16_to_fp32(tv[i]) == -7.0f;
     // unwritten (poison) cells: total minus what the covered rows wrote
-    // (per row pair: K D + V D cells in tk + the V gain word, D cells in tv)
+    // (per row pair per head: K D cells in tk + the V gain word, D cells in tv)
     const int n_rows_wr = hi - lo;
-    const int expect_poison = (int) (G*2*D*cap16 + G*D*cap16) - n_rows_wr*G*(2*D + D + 1);
+    const int expect_poison = (int) (2*G*D*cap16) - n_rows_wr*G*(2*D + 1);
     printf("  unwritten (poison) cells: %d (expect %d)\n", stray, expect_poison);
     CHECK(stray == expect_poison, "rows outside the publish window or the resident slots stay unwritten");
 
@@ -276,7 +277,7 @@ static void test_tile_publish_write() {
     std::vector<ggml_fp16_t> tv2(tv.size(), ggml_fp32_to_fp16(-7.0f));
     const int64_t n_wr2 = llama_kvq_store::kvq_test_publish_tile_rows(rows.data(), C, G,
             p_page0, 0, n_sink, n_sink, cap,
-            ROW, D, cap16, tk2.data(), tv2.data(), (size_t) 2*D*cap16, (size_t) D*cap16);
+            ROW, D, cap16, tk2.data(), tv2.data(), (size_t) D*cap16, (size_t) D*cap16);
     CHECK(n_wr2 == 0, "a publish below the sinks writes no tile rows");
 }
 
@@ -293,7 +294,7 @@ static void test_tile_wmma_feeds() {
     for (auto & x : vd) x = nd(rng);
     for (auto & x : qd) x = nd(rng);
 
-    std::vector<ggml_fp16_t> tk((size_t) D*cap16), tv((size_t) D*cap16);
+    std::vector<ggml_fp16_t> tk((size_t) 2*D*cap16), tv((size_t) D*cap16);
     for (int32_t r = 0; r < C; ++r) {
         llama_kvq_store::kvq_test_write_tile_row(kd.data() + (size_t) r*D, D, r, cap16, tk.data(), tv.data());
         llama_kvq_store::kvq_test_write_tile_row(vd.data() + (size_t) r*D, D, r, cap16, tk.data() + (size_t) cap16*D, tv.data());
@@ -435,6 +436,114 @@ static void test_fallback_equivalence() {
     ggml_backend_free(cpu);
 }
 
+// ---- cell 4: the staging -> copy -> tile-read round trip (the SIGSEGV fix
+// layout). The store's real flow: the CPU decode writes the pinned HOST staging
+// tiles (plain stores), a tensor_set copies the layer slice to the DEVICE tile
+// tensors, the kernel reads only the device side. On the CPU backend both
+// buffers are host memory, so the copy exercises the real
+// ggml_backend_tensor_set path byte for byte; on the GPU build the same call is
+// the pinned -> device upload (HIP-only half: the staging lives in
+// ggml_backend_dev_host_buffer_type memory and is never read by the kernel).
+static void test_staging_upload_roundtrip() {
+    printf("T23: staging -> tensor_set -> device tile round trip\n");
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(cpu != nullptr, "cpu backend");
+    const int32_t D = 256, C = 8, G = 2, n_lay = 2;
+    const int32_t cap16 = C + 1;             // cap_tot + 1
+    const size_t ROW = (size_t) (D/32)*34;
+    const size_t lay_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t); // one layer slice
+
+    // q8_0 mirror rows per (layer, head, slot): [n_lay][G][C][2*ROW] (K then V)
+    std::mt19937 rng(3312);
+    std::uniform_real_distribution<float> ud(-2.0f, 2.0f);
+    std::vector<uint8_t> mir((size_t) n_lay*G*C*2*ROW, 0);
+    std::vector<float> kf((size_t) n_lay*G*C*D), vf((size_t) n_lay*G*C*D);
+    for (int32_t li = 0; li < n_lay; ++li) {
+        for (int32_t g = 0; g < G; ++g) {
+            for (int32_t r = 0; r < C; ++r) {
+                uint8_t * mk = mir.data() + (((size_t) li*G + g)*C + r)*2*ROW;
+                uint8_t * mv = mk + ROW;
+                for (int32_t b = 0; b < D/32; ++b) {
+                    const ggml_fp16_t kd = ggml_fp32_to_fp16(ud(rng)*(1 + li));
+                    const ggml_fp16_t vd = ggml_fp32_to_fp16(ud(rng)*(1 + li));
+                    memcpy(mk + (size_t) b*34, &kd, sizeof(ggml_fp16_t));
+                    memcpy(mv + (size_t) b*34, &vd, sizeof(ggml_fp16_t));
+                    for (int i = 0; i < 32; i++) {
+                        mk[(size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+                        mv[(size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+                    }
+                }
+                llama_kvq_store::kvq_test_dequant_row(mk, D, kf.data() + ((size_t) li*G + g)*C*D + (size_t) r*D);
+                llama_kvq_store::kvq_test_dequant_row(mv, D, vf.data() + ((size_t) li*G + g)*C*D + (size_t) r*D);
+            }
+        }
+    }
+
+    // 1) the HOST staging tiles: the CPU decode writes them with plain stores
+    ggml_init_params ip_h = { (size_t) 2 << 20, nullptr, true };
+    ggml_context * ctx_h = ggml_init(ip_h);
+    ggml_tensor * tk_h = ggml_new_tensor_4d(ctx_h, GGML_TYPE_F16, D, cap16, G, n_lay);
+    ggml_tensor * tv_h = ggml_new_tensor_4d(ctx_h, GGML_TYPE_F16, cap16, D, G, n_lay);
+    ggml_backend_buffer_t buf_h = ggml_backend_alloc_ctx_tensors(ctx_h, cpu);
+    CHECK(buf_h != nullptr, "host staging buffer");
+    for (int32_t li = 0; li < n_lay; ++li) {
+        for (int32_t g = 0; g < G; ++g) {
+            for (int32_t r = 0; r < C; ++r) {
+                const uint8_t * mk = mir.data() + (((size_t) li*G + g)*C + r)*2*ROW;
+                ggml_fp16_t * tk = (ggml_fp16_t *) ((uint8_t *) tk_h->data + (size_t) li*lay_b + (size_t) g*(size_t) cap16*D*sizeof(ggml_fp16_t));
+                ggml_fp16_t * tv = (ggml_fp16_t *) ((uint8_t *) tv_h->data + (size_t) li*lay_b + (size_t) g*(size_t) cap16*D*sizeof(ggml_fp16_t));
+                llama_kvq_store::kvq_test_write_tile_row_pair(mk, mk + ROW, D, r, cap16, tk, tv);
+            }
+        }
+    }
+
+    // 2) the DEVICE tile tensors, zero-filled like the store's buffer clear,
+    //    then the per-layer blocking upload (issue_base / publish pattern)
+    ggml_init_params ip_d = { (size_t) 2 << 20, nullptr, true };
+    ggml_context * ctx_d = ggml_init(ip_d);
+    ggml_tensor * tk_d = ggml_new_tensor_4d(ctx_d, GGML_TYPE_F16, D, cap16, G, n_lay);
+    ggml_tensor * tv_d = ggml_new_tensor_4d(ctx_d, GGML_TYPE_F16, cap16, D, G, n_lay);
+    ggml_backend_buffer_t buf_d = ggml_backend_alloc_ctx_tensors(ctx_d, cpu);
+    CHECK(buf_d != nullptr, "device tile buffer");
+    ggml_backend_buffer_clear(buf_d, 0);
+    for (int32_t li = 0; li < n_lay; ++li) {
+        ggml_backend_tensor_set(tk_d, (const uint8_t *) tk_h->data + (size_t) li*lay_b, (size_t) li*lay_b, lay_b);
+        ggml_backend_tensor_set(tv_d, (const uint8_t *) tv_h->data + (size_t) li*lay_b, (size_t) li*lay_b, lay_b);
+    }
+
+    // 3) read the DEVICE tiles back and check every cell against the decoded
+    //    source row at its mapped position (K row-major, V dim-major, gains)
+    std::vector<ggml_fp16_t> tkb(ggml_nbytes(tk_d)/sizeof(ggml_fp16_t));
+    std::vector<ggml_fp16_t> tvb(ggml_nbytes(tv_d)/sizeof(ggml_fp16_t));
+    ggml_backend_tensor_get(tk_d, tkb.data(), 0, ggml_nbytes(tk_d));
+    ggml_backend_tensor_get(tv_d, tvb.data(), 0, ggml_nbytes(tv_d));
+    int bad = 0, checked = 0;
+    for (int32_t li = 0; li < n_lay; ++li) {
+        for (int32_t g = 0; g < G; ++g) {
+            const size_t tb = ((size_t) li*G + g)*(size_t) cap16*D;
+            for (int32_t r = 0; r < C; ++r) {
+                for (int32_t i = 0; i < D; ++i) {
+                    const float kv = ggml_fp16_to_fp32(tkb[tb + (size_t) r*D + i]);
+                    const float vv = ggml_fp16_to_fp32(tvb[tb + (size_t) i*cap16 + r]);
+                    const float ke = kf[((size_t) li*G + g)*C*D + (size_t) r*D + i];
+                    const float ve = vf[((size_t) li*G + g)*C*D + (size_t) r*D + i];
+                    if (std::fabs(kv - ke) > 1e-3f*std::fabs(ke) + 1e-6f) bad++;
+                    if (std::fabs(vv - ve) > 1e-3f*std::fabs(ve) + 1e-6f) bad++;
+                    checked += 2;
+                }
+            }
+        }
+    }
+    printf("  round-trip mismatches: %d/%d device tile cells\n", bad, checked);
+    CHECK(bad == 0, "every decoded value survives staging -> upload -> device tile read");
+
+    ggml_backend_buffer_free(buf_h);
+    ggml_backend_buffer_free(buf_d);
+    ggml_free(ctx_h);
+    ggml_free(ctx_d);
+    ggml_backend_free(cpu);
+}
+
 int main() {
     printf("== kvq f16 resident tiles (issue #67 round 3) ==\n");
     test_tile_write();
@@ -442,6 +551,7 @@ int main() {
     test_tile_publish_write();
     test_tile_wmma_feeds();
     test_fallback_equivalence();
+    test_staging_upload_roundtrip();
     if (g_fail > 0) {
         printf("== %d checks failed ==\n", g_fail);
         return 1;
