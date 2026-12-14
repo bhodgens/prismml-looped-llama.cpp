@@ -238,7 +238,8 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_resident_wmma(const k
 #else
     GGML_UNUSED_VARS(a0, tk16, tv16, part0, rows_blk);
     // compiled for a non-gfx1201 HIP target: trap rather than compute garbage
-    GGML_ABORT("kvq_attn: WMMA resident kernel requires gfx1201");
+    fprintf(stderr, "kvq_attn: WMMA resident kernel requires gfx1201\n");
+    abort();
 #endif // KVQ_TILE_WMMA_AVAILABLE
 }
 
@@ -263,7 +264,8 @@ struct kvq_launcher_tile_wmma {
                 a.tk16 != nullptr ? &kvq_resident_wmma<KVQ_D, N, MS> : nullptr);
 #else
         GGML_UNUSED_VARS(a, attn, score, topk, n_top, stripe_chunks, src_res, src_tail, pool, dst_d, stream, side);
-        GGML_ABORT("kvq_attn: the WMMA tile path was not compiled for this target");
+        fprintf(stderr, "kvq_attn: the WMMA tile path was not compiled for this target\n");
+        abort();
 #endif
     }
 };
