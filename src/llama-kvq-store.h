@@ -170,6 +170,32 @@ public:
         kvq_test_write_tile_gain(D, gain, slot, cap16, tk16);
     }
 
+    // issue #67 round 3 (CA-63): the publish-path tile decode, the deterministic
+    // trigger. Decodes the window rows [max(p0, p_page0), min(p1, p_page0 + C)) of
+    // one page rows section ([G][C][2*ROW], q8_0 K then V per row) into the tile
+    // slots the resident scan reads: slot = p below the sinks, ring order
+    // (p - n_sink) % cap above. Returns the row pairs written. The JOIN refresh
+    // stays as the per-ubatch tail complement.
+    static int64_t kvq_test_publish_tile_rows(const uint8_t * rows, int32_t C, int32_t G,
+            int32_t p_page0, int32_t p0, int32_t p1, int32_t n_sink, int32_t cap,
+            size_t ROW, int32_t D, int32_t cap16,
+            ggml_fp16_t * tk16, ggml_fp16_t * tv16, size_t tk_step, size_t tv_step) {
+        const int32_t lo = std::max(p0, p_page0);
+        const int32_t hi = std::min(p1, p_page0 + C);
+        int64_t n = 0;
+        for (int32_t p = lo; p < hi; ++p) {
+            const int32_t slot = p < n_sink ? p : n_sink + (p - n_sink) % cap;
+            const uint8_t * rk = rows + (size_t) ((p - p_page0)*2)*ROW;
+            for (int32_t g = 0; g < G; ++g) {
+                const uint8_t * mk = rk + (size_t) g*2*C*ROW;
+                kvq_test_write_tile_row_pair(mk, mk + ROW, D, slot, cap16,
+                        tk16 + g*tk_step, tv16 + g*tv_step);
+            }
+            n += G;
+        }
+        return n;
+    }
+
     // T=1 residency unit-test hooks, static inline: the CPU test binary and the
     // publish pass compile the SAME code, no drift. encode_row is one f32 row
     // into C2 packed words (+ the f16 gain word for V); fit_encode is the whole
@@ -746,7 +772,7 @@ private:
         uint32_t stamp    = 0;            // selection clock
         uint32_t pf_stamp = 0;            // stamp of the last prefetch
         uint8_t * mirror  = nullptr;      // pinned host mirror [2][G][cap_tot][ROW], in buf_mir of the sequence
-        bool     tiles_ok = false;        // the f16 tiles of the live resident slots are on the device
+        bool     tiles_ok = false;        // the f16 tiles of the live resident slots are on the device (JOIN refresh marker)
     };
 
     // the state of one sequence
@@ -924,6 +950,7 @@ private:
     std::vector<int32_t> pub_pages; // pages of the chunks of this publish
     std::atomic<bool>    pub_fit_ok{ true };
     int32_t              pub_seq   = 0;
+    int32_t              pub_c0    = 0; // first chunk of this publish (page ci covers [ (pub_c0+ci)*n_crow ... ])
     int32_t              pub_bound = 0;
     int32_t              pub_n     = 0;
     bool                 pub_prof  = false;

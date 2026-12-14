@@ -182,6 +182,104 @@ static void test_tile_join_write() {
     CHECK(bad == 0, "the join/publish pair write lands every decoded value at the mapped cell");
 }
 
+// ---- cell 1c: the publish-path tile decode (kvq_test_publish_tile_rows) - the
+// deterministic CA-63 trigger. Simulates one publish: packed q8_0 rows written to
+// a page rows section ([G][C][2*ROW]), the publish decode run over the chunk
+// window, then every tile cell of the resident slots checked against the decoded
+// page row at its mapped position. Also clamps: rows outside [n_sink, n_sink+cap)
+// and rows of other chunks are not written.
+static void test_tile_publish_write() {
+    printf("T20c: publish-path tile decode (kvq_test_publish_tile_rows)\n");
+    const int32_t D = 256, C = 8, G = 2;
+    const int32_t n_sink = 4, cap = 16;
+    const int32_t cap16 = n_sink + cap + 1; // cap_tot + 1
+    const size_t ROW = (size_t) (D/32)*34;
+
+    // one page of packed rows, chunk 2 of a longer run (p_page0 = 16): q8_0 rows
+    // with per-block scales, distinct per (position, g, kv) so a mix-up cannot pass
+    const int32_t p_page0 = 16;
+    std::vector<uint8_t> rows((size_t) G*C*2*ROW, 0);
+    std::vector<float> kf((size_t) G*C*D), vf((size_t) G*C*D);
+    std::mt19937 rng(8812);
+    std::uniform_real_distribution<float> ud(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> ug(0.25f, 4.0f);
+    for (int32_t r = 0; r < C; ++r) {
+        const int32_t p = p_page0 + r;
+        for (int32_t g = 0; g < G; ++g) {
+            uint8_t * rk = rows.data() + ((size_t) g*C + r)*2*ROW;
+            uint8_t * rv = rk + ROW;
+            const float kgain = ug(rng)*(1 + p), vgain = ug(rng)*(1 + p);
+            for (int32_t b = 0; b < D/32; ++b) {
+                const ggml_fp16_t kd = ggml_fp32_to_fp16(kgain*ud(rng));
+                const ggml_fp16_t vd = ggml_fp32_to_fp16(vgain*ud(rng));
+                memcpy(rk + (size_t) b*34, &kd, sizeof(ggml_fp16_t));
+                memcpy(rv + (size_t) b*34, &vd, sizeof(ggml_fp16_t));
+                for (int i = 0; i < 32; i++) {
+                    rk[(size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+                    rv[(size_t) b*34 + 2 + i] = (uint8_t) (int8_t) (rng() % 256 - 128);
+                }
+            }
+            llama_kvq_store::kvq_test_dequant_row(rk, D, kf.data() + ((size_t) g*C + r)*D);
+            llama_kvq_store::kvq_test_dequant_row(rv, D, vf.data() + ((size_t) g*C + r)*D);
+        }
+    }
+
+    // the tile tensors of one layer slice: tk spans K rows + V rows + the gain row
+    std::vector<ggml_fp16_t> tk((size_t) G*2*D*cap16, ggml_fp32_to_fp16(-7.0f)); // poison
+    std::vector<ggml_fp16_t> tv((size_t) G*D*cap16, ggml_fp32_to_fp16(-7.0f));
+
+    // the publish window: published positions [16, 24), resident window
+    // [n_sink, n_sink + cap) = [4, 20) -> covered positions [16, 20)
+    const int32_t lo = std::max(p_page0, n_sink), hi = std::min(p_page0 + C, n_sink + cap);
+    const int64_t n_wr = llama_kvq_store::kvq_test_publish_tile_rows(rows.data(), C, G,
+            p_page0, n_sink, n_sink + cap, n_sink, cap,
+            ROW, D, cap16, tk.data(), tv.data(), (size_t) 2*D*cap16, (size_t) D*cap16);
+    printf("  publish decode wrote %lld row pairs (expect %d)\n", (long long) n_wr, (hi - lo)*G);
+    CHECK(n_wr == (int64_t) (hi - lo)*G, "the publish decode covers exactly the chunk x resident window");
+
+    int bad = 0, checked = 0;
+    for (int32_t r = 0; r < C; ++r) {
+        const int32_t p = p_page0 + r;
+        if (p < n_sink || p >= n_sink + cap) {
+            continue;
+        }
+        const int32_t slot = p < n_sink ? p : n_sink + (p - n_sink) % cap;
+        for (int32_t g = 0; g < G; ++g) {
+            const size_t tk_g = (size_t) g*2*D*cap16, tv_g = (size_t) g*D*cap16;
+            for (int32_t i = 0; i < D; ++i) {
+                const float kv = ggml_fp16_to_fp32(tk[tk_g + (size_t) slot*D + i]);
+                const float vv = ggml_fp16_to_fp32(tv[tv_g + (size_t) i*cap16 + slot]);
+                const float ke = kf[((size_t) g*C + r)*D + i];
+                const float ve = vf[((size_t) g*C + r)*D + i];
+                if (std::fabs(kv - ke) > 1e-3f*std::fabs(ke) + 1e-6f) bad++;
+                if (std::fabs(vv - ve) > 1e-3f*std::fabs(ve) + 1e-6f) bad++;
+                checked += 2;
+            }
+        }
+    }
+    printf("  publish-path mismatches: %d/%d tile cells\n", bad, checked);
+    CHECK(bad == 0, "the publish decode lands every decoded page row at the mapped tile cell");
+
+    // clamp checks: the poison survives where nothing was written
+    int stray = 0;
+    for (size_t i = 0; i < tk.size(); ++i) stray += ggml_fp16_to_fp32(tk[i]) == -7.0f;
+    for (size_t i = 0; i < tv.size(); ++i) stray += ggml_fp16_to_fp32(tv[i]) == -7.0f;
+    // unwritten (poison) cells: total minus what the covered rows wrote
+    // (per row pair: K D + V D cells in tk + the V gain word, D cells in tv)
+    const int n_rows_wr = hi - lo;
+    const int expect_poison = (int) (G*2*D*cap16 + G*D*cap16) - n_rows_wr*G*(2*D + D + 1);
+    printf("  unwritten (poison) cells: %d (expect %d)\n", stray, expect_poison);
+    CHECK(stray == expect_poison, "rows outside the publish window or the resident slots stay unwritten");
+
+    // out-of-window page: the same rows, window clamped away -> no writes
+    std::vector<ggml_fp16_t> tk2(tk.size(), ggml_fp32_to_fp16(-7.0f));
+    std::vector<ggml_fp16_t> tv2(tv.size(), ggml_fp32_to_fp16(-7.0f));
+    const int64_t n_wr2 = llama_kvq_store::kvq_test_publish_tile_rows(rows.data(), C, G,
+            p_page0, 0, n_sink, n_sink, cap,
+            ROW, D, cap16, tk2.data(), tv2.data(), (size_t) 2*D*cap16, (size_t) D*cap16);
+    CHECK(n_wr2 == 0, "a publish below the sinks writes no tile rows");
+}
+
 // ---- cell 2: the WMMA feeds over the written tiles equal a plain dot (the CPU twin
 // of the probe's stage L/V; the fill recipes are the nmse-0.0-validated ones) ----
 static void test_tile_wmma_feeds() {
@@ -341,6 +439,7 @@ int main() {
     printf("== kvq f16 resident tiles (issue #67 round 3) ==\n");
     test_tile_write();
     test_tile_join_write();
+    test_tile_publish_write();
     test_tile_wmma_feeds();
     test_fallback_equivalence();
     if (g_fail > 0) {

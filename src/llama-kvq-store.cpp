@@ -1736,31 +1736,17 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                 }
                 l.fetch.clear();
             }
-            // issue #67 round 3 (CA-63): the tiles ride the JOIN/publish path, not
-            // the prefetch worker - the prefetch trigger arms only at graph rebuild,
-            // so past the first publish of a single-request run it never fires and
-            // the resident rows the WMMA scan reads would never be decoded. First
-            // join of the residency epoch: sinks + the resident rows published so
-            // far; then every join refreshes the tail rows the ubatch just wrote.
-            if (tk16_all) {
+            // issue #67 round 3 (CA-63): the publish pass is the deterministic
+            // tile writer (chunk rows + sinks decode there once). This block is
+            // the refresh-only complement: the tail rows each ubatch just wrote,
+            // so the tiles track the ring between publishes. Runs whenever the
+            // scheduler splits at the trigger; never the sole writer.
+            if (tk16_all && it->second.first == 0) {
                 LLAMA_LOG_INFO("%s: kvq join tile block: layer idx %d, ub_hi %d, tk %d\n", __func__,
                         (int) it->second.first, (int) ub_hi[0], (int)(tk16_all != nullptr));
-                layer_seq & ql = ls(ub_seq[0], l);
-                if (!ql.tiles_ok) {
-                    std::vector<std::array<int32_t, 3>> rows;
-                    rows.reserve((size_t) G*n_sink);
-                    for (int32_t g = 0; g < G; ++g) {
-                        for (int32_t sl = 0; sl < n_sink; ++sl) {
-                            rows.push_back({ g, sl, sl });
-                        }
-                    }
-                    write_tile_rows(l, ub_seq[0], rows, true);
-                }
-                if (it->second.first == 0) {
-                    refresh_tiles_from_ring(ub_seq[0], n_sink,
-                            (int32_t) std::min<int64_t>(ub_hi[0], n_sink + cap));
-                    ql.tiles_ok = true;
-                }
+                refresh_tiles_from_ring(ub_seq[0], n_sink,
+                        (int32_t) std::min<int64_t>(ub_hi[0], n_sink + cap));
+                ls(ub_seq[0], l).tiles_ok = true;
                 if (l.own && l.base_rec) {
                     // the base upload ran before the tiles were decoded: re-issue it
                     // so the device copy carries them (issue_base rides the same stream)
@@ -2050,6 +2036,7 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     const int32_t c0 = q.n_coarse/n_crow, c1 = bound/n_crow;
     pub_pages.assign(q.page_tab.begin() + c0, q.page_tab.begin() + c1);
     pub_seq = seq;
+    pub_c0  = c0;
 
     for (auto & l : layers) {
         const size_t nb1 = (size_t) G*ROW;
@@ -2134,6 +2121,31 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
         if (!fit_ok) {
             return;
         }
+        // issue #67 round 3 (CA-63): the deterministic tile trigger. The fit pass
+        // above touches every row of the page: decode them into the f16 tiles here,
+        // ONCE per publish, instead of per-token scalar decode in the kernel. The
+        // sink tiles stay JOIN-fed; the JOIN refresh remains the tail complement.
+        if (tk16_all) {
+            const int32_t p_page0 = (pub_c0 + (int32_t) ci)*n_crow;
+            const int32_t p_hi = (int32_t) std::min<int64_t>(pub_bound, n_sink + cap);
+            for (auto & l : layers) {
+                const uint8_t * rws = pages->rows_ptr(page, (int32_t) l.li);
+                stat_tile_rows += kvq_test_publish_tile_rows(rws, n_crow, G, p_page0,
+                        n_sink, p_hi, n_sink, cap, ROW, (int32_t) D, cap16,
+                        (ggml_fp16_t *) ((uint8_t *) tk16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
+                        (ggml_fp16_t *) ((uint8_t *) tv16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
+                        tk16_nb2, tv16_nb2);
+                if (p_page0 == 0) {
+                    // the sinks hold slots [0, n_sink), rows = slots: the first page
+                    // of the chunk section carries them ahead of the rows section
+                    stat_tile_rows += kvq_test_publish_tile_rows(rws, n_crow, G, 0,
+                            0, n_sink, n_sink, cap, ROW, (int32_t) D, cap16,
+                            (ggml_fp16_t *) ((uint8_t *) tk16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
+                            (ggml_fp16_t *) ((uint8_t *) tv16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
+                            tk16_nb2, tv16_nb2);
+                }
+            }
+        }
         // one upload per layer of the whole page: kc, vc, tab (blocking set:
         // the same call poll made; stream-free, no race with join paths)
         for (auto & l : layers) {
@@ -2156,6 +2168,10 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
     LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
             n_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
             (double) (params.bits_k + params.bits_v)*D/8.0, nth);
+    if (tk16_all) {
+        LLAMA_LOG_INFO("kvq: tile refresh [%d, %d): f16 tile rows decoded at publish\n",
+                pub_c0*n_crow, bound);
+    }
     if (prof) {
         double tot[6] = { 0 };
         for (int32_t w = 0; w < (int32_t) layers.size()*G*2; w++) {
