@@ -915,9 +915,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   (lead filed on #108, matches its 2/5 long-gen SIGABRT), NO GPU fault; tiles
   ON faults in decode with the kernel never executed (probe declined, graphs
   dense) - the fault tracks tile BUFFER presence/uploads, not tile kernel
-  execution. Next: upload-race vs resident-scan, dmesg gfxhub vs tile buffer
-  base, SERIALIZE_COPY retest on 91681ec8f. That fault blocks all long-gen
-  cells on borg and is the top priority.
+  execution. The publish tile_rows proof still needs the
+  post-generation fault fixed first (phase 2 of job 292 was skipped).
+  ROUND 4 (jobs 296-298): #108 fix VERIFIED (tiles-off 4k gen EXIT=0, assert
+  gone, e8c845d14). #116 root cause ISOLATED to the tile buffer allocation
+  itself: uploads fully disabled + graph gate held shut (buffer merely present)
+  still faults; tiles-off never faults. All upload/kernel/graph hypotheses
+  eliminated. borg runs ROCm 7.2.1 / kernel 7.0.0-44 - behind the 7.2.10 SDMA
+  fix the teardown analysis flagged (TheRock #9189). Resolution: owner-gated
+  driver/kernel upgrade on borg; code-side mitigation options (split the 487 MB
+  tile buffer, move the allocation earlier) remain untested. Long-gen borg
+  cells stay blocked until then; packed path (tiles OFF) is the safe default.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
