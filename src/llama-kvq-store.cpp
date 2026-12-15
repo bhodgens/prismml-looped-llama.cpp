@@ -1172,6 +1172,7 @@ void llama_kvq_store::reset_resident(int32_t seq) {
         q.pf_stamp = 0;
         l.fetch.clear();
         q.tiles_ok = false; // the tile writes re-arm with the residency epoch
+        tiles_up   = false; // gh #116: the graph gate re-arms at the next tile_upload
 
         // the sinks are pinned rows; they are never requested, so they are not in the bitmap
         for (int32_t g = 0; g < G; ++g) {
@@ -1339,11 +1340,23 @@ void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<
 
 // upload one layer's staging tile slices to the device tiles (the HIP kernel
 // reads the device copies; the CPU decode writes the staging mirror)
+// gh #116 ordering: the flag drops BEFORE the copies enqueue and re-arms only
+// after both tensor_set calls return (each is a stream-synchronized H2D). The
+// graph gate (graph_tile_tensors) then never hands tk16/tv16 to a build while
+// an async copy targets the tile buffer - the buffer is either settled or not
+// referenced by any graph being built. ggml_backend_synchronize drains every
+// graph the previous build already enqueued, so no graph can still be reading
+// the buffer when the copies run either.
 void llama_kvq_store::tile_upload(layer & l) {
     if (!tiles_stage || !buf_tiles) {
         return;
     }
+    tiles_up.store(false, std::memory_order_release);
+    if (backend_main) {
+        ggml_backend_synchronize(backend_main);
+    }
     kvq_test_tile_upload(l.t.tk16, l.t.tv16, tiles_stage.get(), l.li, G, cap16, D);
+    tiles_up.store(true, std::memory_order_release);
 }
 
 void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t bu) {
@@ -2520,10 +2533,21 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
     ggml_tensor * pt    = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
 
+    // gh #116: the tile pointers enter the args only while the tile buffer is
+    // settled (tiles_up; tile_upload clears it around its H2D copies). A build
+    // that races an upload takes the tile-free packed path instead of handing
+    // the graph a buffer an async copy is writing.
+    ggml_tensor * tk16_g = nullptr;
+    ggml_tensor * tv16_g = nullptr;
+    int tile_flags = 0;
+    if (ring) {
+        graph_tile_tensors(tiles_up, l.t.tk16, l.t.tv16, tk16_g, tv16_g, tile_flags);
+    }
+
     out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
-            ring ? l.t.tk16 : nullptr, ring ? l.t.tv16 : nullptr,
+            tk16_g, tv16_g,
             in.scale, (int) n_coarse_cur, n_crow,
-            (ring && l.t.tk16 ? GGML_KVQ_F16_TILES : 0) | GGML_KVQ_ATTN);
+            tile_flags | GGML_KVQ_ATTN);
     ggml_format_name(out.attn, "kvq_attn-%d", il);
     return out;
 }

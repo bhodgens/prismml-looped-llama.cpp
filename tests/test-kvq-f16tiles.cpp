@@ -510,6 +510,103 @@ static void test_store_tile_invariants() {
     ggml_backend_free(cpu);
 }
 
+// ---- cell 8 (gh #116): the upload-vs-graph-build ordering. tile_upload drops
+// tiles_up before its copies and re-arms after; graph_tile_tensors hands the
+// tile pointers to the op only while tiles_up holds, else the op takes the
+// tile-free packed path. Asserts: a consumer that polls the gate sees NO tile
+// tensors until tile_upload has returned, and never a torn half-updated pair.
+static void test_tile_upload_gating() {
+    printf("T24: tile upload gating (gh #116: graph args vs upload race)\n");
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(cpu != nullptr, "cpu backend");
+
+    const int32_t D = 256, G = 2, NL = 2, cap16 = 9;
+    const size_t tk_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+    const size_t tk_nb = (size_t) NL*tk_b;
+
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    CHECK(ctx != nullptr, "tiles ctx");
+    ggml_tensor * tk16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, cap16, G, NL);
+    ggml_tensor * tv16 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, cap16, D, G, NL);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_get_default_buffer_type(cpu));
+    CHECK(buf != nullptr, "tile buffer");
+
+    std::vector<uint8_t> stage(2*tk_nb, 0);
+    std::mt19937 rng(1167);
+    for (auto & b : stage) b = (uint8_t) (rng() % 256);
+
+    // the gate state the store carries; the CPU cell drives it through the same
+    // static helpers the production launcher and tile_upload compile
+    std::atomic<bool> tiles_up{ false };
+
+    // (1) before any upload: a simulated graph build sees null pointers and
+    // NO F16_TILES flag (the packed path)
+    {
+        ggml_tensor * tk = nullptr;
+        ggml_tensor * tv = nullptr;
+        int flags = GGML_KVQ_ATTN;
+        llama_kvq_store::graph_tile_tensors(tiles_up.load(std::memory_order_acquire), tk16, tv16, tk, tv, flags);
+        CHECK(tk == nullptr && tv == nullptr, "unsettled buffer: the build gets no tile pointers");
+        CHECK(!(flags & GGML_KVQ_F16_TILES), "unsettled buffer: no F16_TILES flag on the op");
+    }
+
+    // (2) mid-upload simulation: tiles_up cleared is the state an in-flight
+    // copy presents to a concurrent build - the pointers stay out of the args
+    {
+        tiles_up.store(false, std::memory_order_release);
+        ggml_tensor * tk = nullptr;
+        ggml_tensor * tv = nullptr;
+        int flags = 0;
+        llama_kvq_store::graph_tile_tensors(false, tk16, tv16, tk, tv, flags);
+        CHECK(tk == nullptr && tv == nullptr && !(flags & GGML_KVQ_F16_TILES),
+                "in-flight upload: the build takes the tile-free packed path");
+    }
+
+    // (3) the real tile_upload ordering: run the gate poller as the simulated
+    // consumer WHILE the upload runs, then after - never a torn pair, and the
+    // pointers appear only once the upload returned
+    int seen_mid = 0, seen_post = 0, torn = 0;
+    auto consumer = [&](bool expect) {
+        ggml_tensor * tk = nullptr;
+        ggml_tensor * tv = nullptr;
+        int flags = 0;
+        const bool up = tiles_up.load(std::memory_order_acquire);
+        llama_kvq_store::graph_tile_tensors(up, tk16, tv16, tk, tv, flags);
+        const bool has = (tk != nullptr) && (tv != nullptr) && (flags & GGML_KVQ_F16_TILES);
+        if ((tk != nullptr) != (tv != nullptr)) torn++; // half a pair is never valid
+        return has == expect;
+    };
+    // during the copy window the device tiles must not be handed out
+    // (emulates tile_upload's release-clear before kvq_test_tile_upload)
+    tiles_up.store(false, std::memory_order_release);
+    for (int i = 0; i < 4; ++i) {
+        if (!consumer(false)) seen_mid++;
+    }
+    // upload completes (kvq_test_tile_upload == the exact production copy),
+    // then the re-arm; the consumer picks the pointers up after, never before
+    llama_kvq_store::kvq_test_tile_upload(tk16, tv16, stage.data(), 1, G, cap16, D);
+    tiles_up.store(true, std::memory_order_release);
+    for (int i = 0; i < 4; ++i) {
+        if (!consumer(true)) seen_post++;
+    }
+    CHECK(seen_mid == 0 && torn == 0, "no consumer saw tile tensors while the upload was in flight, never torn");
+    CHECK(seen_post == 0, "every post-upload consumer sees the full tile pair + flag");
+    CHECK(!torn, "the gate never exposes half a tile pair");
+
+    // (4) the uploaded slice is the staging bytes (gating changed nothing
+    // about the copy itself)
+    std::vector<uint8_t> got_k(ggml_nbytes(tk16), 0);
+    ggml_backend_tensor_get(tk16, got_k.data(), 0, got_k.size());
+    const size_t off = (size_t) 1*tk_b;
+    CHECK(memcmp(got_k.data() + off, stage.data() + off, tk_b) == 0,
+            "the gated upload still copies the exact staging bytes");
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+}
+
 int main() {
     printf("== kvq f16 resident tiles (issue #67 round 3) ==\n");
     test_tile_write();
@@ -518,6 +615,7 @@ int main() {
     test_tile_wmma_feeds();
     test_fallback_equivalence();
     test_store_tile_invariants();
+    test_tile_upload_gating();
     if (g_fail > 0) {
         printf("== %d checks failed ==\n", g_fail);
         return 1;

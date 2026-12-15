@@ -92,9 +92,13 @@ public:
                                         // result of this layer (gh #40; emitted by
                                         // the leaf-03 score-topk ctor, null until then)
         // issue #67 round 3: pre-decoded f16 resident tiles of this layer, shared
-        // device buffer across layers (tk16 row-major [D, cap16, G, S] with the V
-        // gain words at tile row cap16; tv16 dim-major [cap16, D, G, S]). Null on a
+        // device buffer across layers (tk16 row-major [D, cap16, G, S] with the
+        // V gain words at tile row cap16; tv16 dim-major [cap16, D, G, S]). Null on a
         // failed/declined tile allocation (the op falls back to the packed path).
+        // gh #116: the pointers enter the graph args only while tiles_up holds -
+        // the upload copies are stream-ordered against the graph, not event-ordered,
+        // so a tile H2D in flight while the graph reads the buffer is the fault
+        // window; the launcher reads the flag at graph build, never mid-graph.
         ggml_tensor * tk16  = nullptr; // f16
         ggml_tensor * tv16  = nullptr; // f16
         ggml_tensor * trig[KIND_COUNT] = {};
@@ -242,6 +246,19 @@ public:
         GGML_ASSERT(off + slice <= ggml_nbytes(tv16));
         ggml_backend_tensor_set(tk16, stage + off, off, slice);
         ggml_backend_tensor_set(tv16, stage + ggml_nbytes(tk16) + off, off, slice);
+    }
+
+    // gh #116: the graph-builder gate. Hands out tk16/tv16 + the F16_TILES flag
+    // only while tiles_up holds; an upload racing the build yields nulls and the
+    // op takes the tile-free packed path. Static so the CPU test compiles the
+    // exact gate the launcher runs (no drift).
+    static void graph_tile_tensors(bool tiles_up, ggml_tensor * tk16, ggml_tensor * tv16,
+            ggml_tensor *& tk, ggml_tensor *& tv, int & mode_flags) {
+        if (tk16 && tv16 && tiles_up) {
+            tk = tk16;
+            tv = tv16;
+            mode_flags |= GGML_KVQ_F16_TILES;
+        }
     }
 
     // T=1 residency unit-test hooks, static inline: the CPU test binary and the
@@ -1058,6 +1075,12 @@ private:
     int32_t                 cap16    = 0;       // tile rows of tk16 (cap_tot + 1: the V gain row)
     size_t                  tk16_nb2 = 0;       // head stride in bytes
     size_t                  tv16_nb2 = 0;
+    // gh #116: true while the device tile buffer is settled - no tile H2D copy
+    // in flight. The graph builder reads it (acquire) before it hands tk16/tv16
+    // to the op; tile_upload clears it (release) before the copies and re-arms
+    // after they return. Atomic because the async publish uploads from the
+    // worker thread while the decode thread builds graphs (gh #64 wiring).
+    std::atomic<bool>       tiles_up{ false }; // tile buffer settled (no upload in flight)
     int64_t                 stat_tile_rows   = 0;
     int64_t                 stat_tile_stale  = 0;
 
@@ -1207,6 +1230,7 @@ private:
     // freshly fetched rows (join); rows lists the slot/row pairs to write
     void write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh);
     // upload one layer's staging tile slices to the device tiles (gh #67 round 3)
+    // gh #116: drops tiles_up before the copies enqueue, re-arms after they return
     void tile_upload(layer & l);
     // ring-mode JOIN: decode the just-written ring rows [p0, p1) into the tiles
     // (their mirror cells are refreshed first, the dequant source of the tiles)
