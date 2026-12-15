@@ -1173,6 +1173,13 @@ void llama_kvq_store::reset_resident(int32_t seq) {
         l.fetch.clear();
         q.tiles_ok = false; // the tile writes re-arm with the residency epoch
         tiles_up   = false; // gh #116: the graph gate re-arms at the next tile_upload
+        // gh #116 diagnostic: hold the gate shut forever - the tile buffer stays
+        // allocated but graphs always take the packed path (isolates allocation
+        // vs graph wiring as the fault trigger)
+        static const bool graph_off = getenv("LLAMA_KVQ_TILE_GRAPH_OFF") != nullptr;
+        if (graph_off) {
+            return;
+        }
 
         // the sinks are pinned rows; they are never requested, so they are not in the bitmap
         for (int32_t g = 0; g < G; ++g) {
