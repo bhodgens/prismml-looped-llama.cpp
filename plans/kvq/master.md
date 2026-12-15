@@ -918,6 +918,13 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   execution. Next: upload-race vs resident-scan, dmesg gfxhub vs tile buffer
   base, SERIALIZE_COPY retest on 91681ec8f. That fault blocks all long-gen
   cells on borg and is the top priority.
+  ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
+  enter args only while uploads are complete) pushed survival from 0.3-0.5 min
+  to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
+  fault now fires only post-generation. Upload race fixed; the residue is the
+  post-generation fault also seen pre-tiles (td.log/e2e4) - tracked on #116
+  with the teardown analysis. The publish tile_rows proof still needs the
+  post-generation fault fixed first (phase 2 of job 292 was skipped).
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
