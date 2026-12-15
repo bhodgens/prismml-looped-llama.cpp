@@ -1426,11 +1426,17 @@ void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t 
     }
     const int64_t n_top = l.n_top;
     const int64_t L     = l.n_pos;
+    const int32_t n_coarse_ = seqs[ub_seq[st]].n_coarse;
     std::vector<kvq_cand> & u = l.cand;
     u.clear();
     for (int64_t p = 0; p < L; ++p) {
         const int64_t o = (g + G*(p + L*st))*n_top;
         for (int64_t i = 0; i < n_top; ++i) {
+            // issue #108: the same filter as plan_stream, a stale or padded entry
+            // must not land in the request bitmap
+            if (!kvq_test_pf_sel_ok(l.h_sel[o + i], n_sink, n_coarse_)) {
+                continue;
+            }
             u.push_back({ l.h_sel[o + i], l.h_val[o + i] });
         }
     }
@@ -1538,7 +1544,12 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
         for (int64_t p = 0; p < L; ++p) {
             const int32_t * sel = l.h_sel + (g + G*(p + L*st))*n_top;
             for (int64_t i = 0; i < n_top; ++i) {
-                GGML_ASSERT(sel[i] >= n_sink && sel[i] < n_coarse_);
+                // issue #108: a declined or stale readback pads slots with values
+                // outside the coarse window of this stream (the -1 drop, a padded
+                // tail stripe row, an old n_coarse). Drop those, never abort.
+                if (!kvq_test_pf_sel_ok(sel[i], n_sink, n_coarse_)) {
+                    continue;
+                }
                 kvq_bit_set(rq, sel[i]);
             }
         }
