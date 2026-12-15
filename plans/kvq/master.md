@@ -891,6 +891,29 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   MEMORY: 256.6 MiB fixed at ship shape. The e2e GPU cell (gate flip + nmse
   cell + clean-card timing) is the remaining GO proof for the port.
 
+- CA-72 (F16 TILES CRASH CHAIN RESOLVED + GATE DEFAULT ON, 2026-12-14/15,
+  main fb6450102 lineage): the #67 round-3 tile segfault chain closed. Three
+  stacked defects: (1) tiles allocated on the device buft - first CPU host store
+  into hipMalloc memory faulted (c888647ee, alloc moved to a host-accessible
+  buffer); (2) the tile writer put V rows + gains one row past the per-(layer,
+  head) tk16 slice - last slice overran the 464.7 MiB buffer (sibling commit
+  e0f5f1b1d, gains at row cap16-1, tk16 nullable V-only write, WMMA feed takes
+  the stride at runtime); (3) the R9700 driver maps only part of a large
+  hipHostMalloc region around the returned pointer - CPU writes past ~half the
+  464.7 MiB pinned buffer faulted at publish (ae76de550: tiles now live on the
+  DEVICE, CPU decode writes a plain-malloc staging mirror uploaded per layer
+  with tensor_set, the kc/vc/tab pattern). Verified: kvq ctest 10/10 incl. new
+  T23 store-level tile invariants (94d560715: tile data pointers + extents
+  inside their buffer, staging->device upload byte-exact). e2e on borg gfx1201:
+  tiles enabled, 16/16 layers' uploads fired, coherent generation, no segv.
+  Gate C3b flipped to default ON (fb6450102). REMAINING: tile_rows > 0 via the
+  publish decode is still unproven end-to-end - every long-generation cell dies
+  at 0.3-0.5 min in the PRE-EXISTING async ROCm illegal access (issue #116:
+  reproduces with tiles OFF, HIP_LAUNCH_BLOCKING negative, suspect async
+  DMA/pinned path or the posmask dense-mask fallback; analysis in
+  .scratch/teardown-rocm-analysis.md). That fault now blocks all long-gen
+  cells on borg and is the top priority.
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
