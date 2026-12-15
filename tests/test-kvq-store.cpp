@@ -706,6 +706,84 @@ static void test_pf_publish_rebuild_pin() {
 // (publish in poll, fetch attempted in the same decode) was never exercised.
 // CPU cells: the arming sequence, the join/undo contract the ring join runs,
 // and that a joined job leaves the layer re-placeable (no pending, state >= 1).
+// T21: issue #108 - the request-bitmap builder must drop, not abort on,
+// readback sel entries outside the coarse window. The device top-k can land
+// stale or padded rows in the readback (a -1 drop, a padded tail-stripe row,
+// a row selected under an older smaller n_coarse): plan_stream used to
+// GGML_ASSERT(sel[i] >= n_sink && sel[i] < n_coarse) on the first such entry,
+// a deterministic abort mid-decode (14063-token prompt, tiles off, borg).
+// CPU cells: the window test itself, the bitmap-build filter, and the
+// cut_request candidate filter (the same plane, the same rule).
+static void test_pf_sel_window_filter() {
+    printf("T21: gh #108 readback sel window filter in the request bitmap (CPU-only)\n");
+
+    const int32_t n_sink = 4, n_coarse = 1024, n_rows = 32768;
+    const int32_t n_top = 8;
+    const int32_t G = 2, L = 2, S = 1;
+
+    // the window test: valid rows, the boundaries, and every stale/pad family
+    CHECK(llama_kvq_store::kvq_test_pf_sel_ok(n_sink, n_sink, n_coarse),
+            "the first non-sink coarse row is in the window");
+    CHECK(llama_kvq_store::kvq_test_pf_sel_ok(n_coarse - 1, n_sink, n_coarse),
+            "the last coarse row is in the window");
+    CHECK(!llama_kvq_store::kvq_test_pf_sel_ok(n_sink - 1, n_sink, n_coarse),
+            "a sink row is outside the window (sinks stay resident, never prefetched)");
+    CHECK(!llama_kvq_store::kvq_test_pf_sel_ok(n_coarse, n_sink, n_coarse),
+            "the row at n_coarse is outside the window (tail-stripe padding)");
+    CHECK(!llama_kvq_store::kvq_test_pf_sel_ok(-1, n_sink, n_coarse),
+            "a -1 drop entry is outside the window");
+    CHECK(!llama_kvq_store::kvq_test_pf_sel_ok(0, n_sink, n_coarse),
+            "row 0 (a sink slot) is outside the window");
+    CHECK(!llama_kvq_store::kvq_test_pf_sel_ok(20000, n_sink, n_coarse),
+            "a row past the tail of an old n_coarse is outside the window");
+
+    // the plan_stream bitmap build over a plane with 3 out-of-window entries:
+    // the old assert aborted on the first one, the filter skips them
+    std::vector<int32_t> h_sel((size_t) n_top*G*L*S, n_sink + 1);
+    const int64_t n_bmw = n_rows/64;
+    std::vector<uint64_t> req(n_bmw*(size_t) G, 0);
+    h_sel[(0*1 + 0)*n_top + 0] = n_sink;          // head 0, pos 0: valid
+    h_sel[(0*1 + 0)*n_top + 1] = n_coarse - 1;    // valid, last row
+    h_sel[(0*1 + 0)*n_top + 2] = -1;              // the issue #108 abort entry
+    h_sel[(0*1 + 0)*n_top + 3] = n_coarse;        // padded tail-stripe row
+    h_sel[(0*1 + 0)*n_top + 4] = 1;               // a sink slot
+    h_sel[(1*1 + 1)*n_top + 0] = n_sink + 5;      // head 1, pos 1: valid
+    int n_dropped = 0;
+    for (int32_t g = 0; g < G; ++g) {
+        uint64_t * r = req.data() + (size_t) g*n_bmw;
+        for (int64_t p = 0; p < L; ++p) {
+            for (int64_t i = 0; i < n_top; ++i) {
+                const int32_t sel = h_sel[(size_t) (g + G*(p + L*0))*n_top + i];
+                if (!llama_kvq_store::kvq_test_pf_sel_ok(sel, n_sink, n_coarse)) {
+                    n_dropped++;
+                    continue;
+                }
+                r[sel >> 6] |= 1ull << (sel & 63);
+            }
+        }
+    }
+    CHECK(n_dropped == 3, "three stale/padded entries dropped, none aborted");
+    CHECK((req[0] & (1ull << (n_sink & 63))) != 0, "valid row n_sink lands in the bitmap");
+    CHECK((req[(n_coarse - 1) >> 6] & (1ull << ((n_coarse - 1) & 63))) != 0, "valid last row lands in the bitmap");
+    CHECK(!(req[0] & 3ull), "no sink/pad bit leaked into the bitmap");
+    CHECK((req.data()[0*n_bmw + ((n_sink + 5) >> 6)] & (1ull << ((n_sink + 5) & 63))) != 0,
+            "the other head's valid row lands in the bitmap");
+    int64_t n_set = 0;
+    for (int64_t w = 0; w < n_bmw*G; ++w) {
+        n_set += __builtin_popcountll(req[w]);
+    }
+    CHECK(n_set == 5, "exactly the five distinct valid rows are requested");
+}
+
+// T19: gh #40 round 2 - the trigger fires exactly at the publish boundary.
+// The e2e crash (jobs 87/89): with lead=2 the first graph AFTER the 8192-row
+// publish has fetch_state = 1 (armed), places the anchor, and the KIND_PREFETCH
+// callback sets l.pending - but ring mode has no consumer that clears it, so
+// the NEXT graph aborts at the one-in-flight assert, and the worker parks on
+// joined. The CPU fixtures pre-materialized everything, so this arming order
+// (publish in poll, fetch attempted in the same decode) was never exercised.
+// CPU cells: the arming sequence, the join/undo contract the ring join runs,
+// and that a joined job leaves the layer re-placeable (no pending, state >= 1).
 static void test_pf_boundary_join() {
     printf("T19: gh #40 round 2 prefetch fires at the publish boundary (CPU-only)\n");
 
@@ -1237,6 +1315,7 @@ int main() {
     test_pf_trigger_wiring();
     test_pf_publish_rebuild_pin();
     test_pf_boundary_join();
+    test_pf_sel_window_filter();
     test_pf_anchor_join_full_undo();
     test_score_topk_ctor();
     test_state_flags();

@@ -825,6 +825,12 @@ public:
         return n_top*G*L <= prefetch_n*G*max_batch;
     }
 
+    // one readback sel entry, filtered for the request bitmap: valid coarse rows
+    // pass, stale or padded entries fail (issue #108, store.cpp plan_stream)
+    static bool kvq_test_pf_sel_ok(int32_t sel, int32_t n_sink, int32_t n_coarse) {
+        return sel >= n_sink && sel < n_coarse;
+    }
+
     // the anchor add the KIND_PREFETCH callback scans for: { op == ADD, src[1] == trig },
     // src[0] a view whose view_src is the contiguous f32 ids plane [n_top, G*L*S]
     static ggml_tensor * kvq_test_build_fetch(ggml_context * ctx, ggml_tensor * trig,
