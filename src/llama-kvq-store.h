@@ -1061,6 +1061,7 @@ private:
     // or declined allocation (the tile path degrades to the packed path, G9)
     ggml_context_ptr        ctx_tiles;
     ggml_backend_buffer_ptr buf_tiles;
+    ggml_backend_buffer_ptr buf_tiles_v; // gh #116 mitigation: split per-tensor
     // CPU-side staging copy of [tk16_all; tv16_all], uploaded with tensor_set after
     // each publish tile decode (direct pinned-host writes fault on the R9700)
     std::unique_ptr<uint8_t[]> tiles_stage;

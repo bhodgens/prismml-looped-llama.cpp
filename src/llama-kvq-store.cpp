@@ -1091,22 +1091,31 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         // fault past the first ~size/2 bytes on the R9700 driver (mapping ends at
         // the pointer), and device memory cannot take host stores at all.
         const size_t tk_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
-        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft));
-        if (!buf_tiles) {
+        // gh #116 mitigation: one SEPARATE device buffer per tile tensor instead
+        // of one 487 MB buffer - the fault tracks the large mid-run allocation's
+        // presence, so split it and see
+        buf_tiles.reset(ggml_backend_buft_alloc_buffer(buft, tk_b));
+        buf_tiles_v.reset(ggml_backend_buft_alloc_buffer(buft, tk_b));
+        if (!buf_tiles || !buf_tiles_v) {
             LLAMA_LOG_WARN("%s: kvq f16 tiles: device allocation failed, the packed resident scan stays\n", __func__);
             tk16_all = nullptr;
             tv16_all = nullptr;
             ctx_tiles.reset();
         } else {
+            tk16_all->data = ggml_backend_buffer_get_base(buf_tiles.get());
+            tv16_all->data = ggml_backend_buffer_get_base(buf_tiles_v.get());
             tiles_stage.reset((uint8_t *) malloc(2*tk_b));
             if (!tiles_stage) {
                 LLAMA_LOG_WARN("%s: kvq f16 tiles: staging malloc failed, the packed resident scan stays\n", __func__);
                 buf_tiles.reset();
+                buf_tiles_v.reset();
                 tk16_all = nullptr;
                 tv16_all = nullptr;
                 ctx_tiles.reset();
             } else {
                 memset(tiles_stage.get(), 0, 2*tk_b);
+                ggml_backend_buffer_clear(buf_tiles.get(), 0);
+                ggml_backend_buffer_clear(buf_tiles_v.get(), 0);
                 tk16_nb2 = tk16_all->nb[2];
                 tv16_nb2 = tv16_all->nb[2];
             for (auto & l : layers) {
