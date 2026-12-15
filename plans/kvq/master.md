@@ -907,11 +907,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   inside their buffer, staging->device upload byte-exact). e2e on borg gfx1201:
   tiles enabled, 16/16 layers' uploads fired, coherent generation, no segv.
   Gate C3b flipped to default ON (fb6450102). REMAINING: tile_rows > 0 via the
-  publish decode is still unproven end-to-end - every long-generation cell dies
-  at 0.3-0.5 min in the PRE-EXISTING async ROCm illegal access (issue #116:
-  reproduces with tiles OFF, HIP_LAUNCH_BLOCKING negative, suspect async
-  DMA/pinned path or the posmask dense-mask fallback; analysis in
-  .scratch/teardown-rocm-analysis.md). That fault now blocks all long-gen
+  publish decode is unproven end-to-end - long-gen cells die at ~0.3 min in the
+  async ROCm illegal access (issue #116). Diagnostic round 2 (job 290, kill
+  switch fixed at 91681ec8f - the ae76de550 rework had broken F16_TILES=0 into
+  a degenerate alloc, invalidating earlier OFF evidence): tiles OFF aborts on a
+  deterministic host assert, store.cpp:1691 sel[i] outside [n_sink, n_coarse)
+  (lead filed on #108, matches its 2/5 long-gen SIGABRT), NO GPU fault; tiles
+  ON faults in decode with the kernel never executed (probe declined, graphs
+  dense) - the fault tracks tile BUFFER presence/uploads, not tile kernel
+  execution. Next: upload-race vs resident-scan, dmesg gfxhub vs tile buffer
+  base, SERIALIZE_COPY retest on 91681ec8f. That fault blocks all long-gen
   cells on borg and is the top priority.
 
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
