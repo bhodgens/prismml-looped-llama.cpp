@@ -1351,6 +1351,13 @@ void llama_kvq_store::tile_upload(layer & l) {
     if (!tiles_stage || !buf_tiles) {
         return;
     }
+    // gh #116 diagnostic: skip the device upload entirely - the tiles stay zero
+    // and the ridx gate keeps every slot dead, isolating buffer presence from
+    // upload activity
+    static const bool up_off = getenv("LLAMA_KVQ_TILE_UPLOAD_OFF") != nullptr;
+    if (up_off) {
+        return;
+    }
     tiles_up.store(false, std::memory_order_release);
     if (backend_main) {
         ggml_backend_synchronize(backend_main);
