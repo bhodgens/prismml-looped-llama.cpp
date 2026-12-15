@@ -926,6 +926,17 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   driver/kernel upgrade on borg; code-side mitigation options (split the 487 MB
   tile buffer, move the allocation earlier) remain untested. Long-gen borg
   cells stay blocked until then; packed path (tiles OFF) is the safe default.
+  ROUND 5 (post-upgrade + jobs 314/318/325): borg userland upgraded to amdgpu
+  26.17/libdrm 2.4.134 (dkms already latest 7.2.3; no newer kernel exists in
+  any configured repo - 7.0.0-44 retained and booted). Fault persists: split
+  allocation (two 244 MB buffers, 72596cb7d) faults identically; with the gate
+  shut and uploads off (3c8d50328) it still faults. Tile tensors fully unwired
+  from graphs + buffer merely allocated = fault. Nothing in our code avoids it
+  while the allocation exists; tiles-off (no allocation) is the only clean
+  config. Code-side search CLOSED. Resolution requires the ROCm/kernel stack
+  upgrade past 7.2.1 on borg. The tile implementation itself (layout, gate,
+  ordering, invariants) is verified and ready for when the environment is
+  fixed.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
