@@ -1066,7 +1066,9 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             cap16 = 0;
         }
     }
-    {
+    if (cap16 == 0) {
+        // the kill switch is set: stay on the packed resident scan entirely
+    } else {
         const size_t n_lay = layers.size();
         ggml_init_params ip_t = { 2*ggml_tensor_overhead(), nullptr, true };
         ctx_tiles.reset(ggml_init(ip_t));
