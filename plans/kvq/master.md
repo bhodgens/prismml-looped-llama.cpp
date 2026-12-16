@@ -947,6 +947,20 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   behavior: cli completes all work, dies only post-generation). Usable
   posture until the environment changes: llama-cli tiles-ON (work completes)
   or tiles OFF for servers/exit-sensitive workloads.
+  ROUND 8 (GO PROOF, socrates:0 RTX 3090, 0a027105f): the 3090 sidestep paid
+  off. The "post-generation fault" on borg was actually TWO stacked host-side
+  publish-path bugs, visible only on CUDA where they surface as a plain segv
+  instead of an async ROCm error: (1) split-buffer/staging sized one layer's
+  slice (tk_b) while the tensors span all layers; (2) publish_tile_rows
+  indexed f16* with BYTE strides (nb2) - double-scaled head offsets, last
+  layer wrote one staging-malloc past its end. Fixed in 0a027105f (buffers +
+  staging sized ggml_nbytes(tk16_all), tensor->buffer bound, nb2/2 element
+  strides at publish, sink decode through staging). VERIFIED on the 3090:
+  repro rc=0, published 2 chunks, tile_rows = 1,049,040 - first
+  publish-boundary crossing with tiles ON anywhere. GO for the tile path on
+  CUDA/sm_86. R9700: re-check gfx1201 behavior on current driver with these
+  fixes - earlier borg faults were plausibly this same overflow surfacing as
+  async ROCm errors. Main = 0a027105f.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
