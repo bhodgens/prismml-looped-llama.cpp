@@ -170,8 +170,18 @@ branch `prism` and its `llama-server` binary contains **no looped strings**. Tha
 NOT apply to the looped repo: `~/git/bhodgens-llama.cpp/build-cuda/bin/llama-cli` is a
 current `looped-qwen35`/`ws1-mtp-map` CUDA build (verified 2026-12-02: contains
 `llama_model_qwen35_looped` symbols and runs `looped graph passes = N`). Use that path
-for all commands below. Never touch the RTX 3060 (GPU 1) per standing
-GPU-window etiquette; pin `CUDA_VISIBLE_DEVICES=0`.
+for all commands below. Never touch the RTX 3060 (GPU 2 since the 2026-12 reboot) per
+standing GPU-window etiquette. Pin the device by MODEL, not ordinal: the same reboot
+moved the V100 from GPU 0 to GPU 1 (GPU 0 is now an RTX 3090), so a blind
+`CUDA_VISIBLE_DEVICES=0` silently lands on the wrong card. Resolve it once per shell:
+
+```
+SOCRATES_GPU=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | \
+  awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+```
+
+or force it with `SOCRATES_GPU=<ordinal|UUID>` (repo scripts accept this, and
+`scripts/looped-run.sh` also accepts `GPU_TAG`).
 
 Command lines (policy corrected 2026-12-09: rms-guard (c867e0fd5) + reuse fix (2afb5102a)
 retired the -fa-off mandate at T>=2 - ws55 re-gate T=3+MTP with -fa on + BATCH_INVARIANT =
@@ -184,20 +194,21 @@ medium-40 37/40 vs 28 free-think (+9/0, p=0.0039; seed-43 replicate 36/40), easy
 no regression; mean output tokens 4819->3309 on medium (-31%), easy arm mean 1002. Hard tier (ws82 interim): budget ties free-thinking (net 0) - safe there too; do NOT default enable_thinking=false (net -4 on hard, p=0.42, 21 fail_exec - hard problems need the derivation; think-off stays a latency-only opt-in):
 
 ```
+# resolve the V100 by model first (see the pinning note above); then:
 # T=1 + coding default --reasoning-budget 4096 (add it to any pass count for coding traffic)
 # (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES=1 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf --reasoning-budget 4096 \
   -ngl 999 --flash-attn on --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
 # T=2 SHIP (-fa on + MTP, 63.1 t/s V100, 72/75 ws62):
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
   --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
 # T=3 SHIP (-fa on + MTP, 52.7 t/s V100 / 57.0 R9700, 72/75 ws62):
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
   --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
@@ -207,7 +218,7 @@ env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
 # EXPERIMENTAL alternate combo (restores FA prefill throughput without the wall):
 # GGML_CUDA_BATCH_INVARIANT=1 + -fa on. Wall-free on the 8-prompt repro set; the
 # n=20 + MTP validation is pending -- treat as experimental, not a ship default.
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on -c 4096 --host 0.0.0.0 --port 8080 --jinja
 ```
@@ -241,7 +252,10 @@ After=network-online.target
 [Service]
 Type=simple
 User=caimlas
-Environment=CUDA_VISIBLE_DEVICES=0
+# MUST be the Tesla V100's ordinal. Verify with nvidia-smi before install:
+# after the 2026-12 socrates reboot the V100 is GPU 1 (GPU 0 = RTX 3090,
+# GPU 2 = RTX 3060). systemd cannot probe, so re-check on every host change.
+Environment=CUDA_VISIBLE_DEVICES=1
 Environment=LLAMA_LOOPED_PASSES=1
 ExecStart=/home/caimlas/git/looped-v100/build/bin/llama-server \
   --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
@@ -285,7 +299,7 @@ before shipping.
 
 ```
 # looped T=1, greedy, fixed prompt, 24 tokens
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 llama-cli \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES=1 llama-cli \
   --model /home/caimlas/models/looped-omega0-vendorhead.gguf -ngl 999 \
   --flash-attn off --temp 0 -p "The capital of France is" -n 24
 # vs stock trunk same prompt; compare token streams (use -verbose prompt tokens
@@ -432,9 +446,14 @@ scripts/looped-run.sh --platform 9700  --T 3 --exec    # maintenance window only
 ```
 
 Default is dry-run (prints the command). `--exec` runs it. Env overrides:
-`LLAMA_SERVER`, `PORT` (8080), `CTX_SIZE` (4096). The script bakes in: `-ngl 999`
-always; `--flash-attn off` on v100 T>=2 (confirmed policy, section 0.3); the `HIP_VISIBLE_DEVICES`
-pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing MTP off.
+`LLAMA_SERVER`, `PORT` (8080), `CTX_SIZE` (4096), `GPU_TAG` (v100 device ordinal
+or UUID; without it the v100 arm probes nvidia-smi for a Tesla V100 and hard
+fails if none is found - the 2026-12 socrates reboot moved ordinals). The
+script bakes in: `-ngl 999`
+always; `--flash-attn off` on v100 T>=2 (confirmed policy, section 0.3); the
+device pin per card (borg HIP ordinals unchanged: strix = HIP 1, 9700 = HIP 0;
+v100 = probe or `GPU_TAG`); the AMD MTP-loss warning on stderr; `--nomtp-for-prefill`
+forcing MTP off.
 
 ---
 

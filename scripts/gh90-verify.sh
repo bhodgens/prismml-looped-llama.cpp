@@ -22,6 +22,21 @@ SERVER_BIN="$BUILD/bin/llama-server"
 LCB=${G9_LCB:-$HOME/ws32-prompts/lcb_msgs.json}
 PREFIX=${G9_PREFIX:-$HOME/llm-benchmarks/results/sharedprefix-1211c/prefix1_16000.txt}
 
+# CUDA device resolution. The 2026-12 socrates reboot moved ordinals: GPU 0 is
+# now an RTX 3090 and the V100 sits at GPU 1, so a blind CUDA_VISIBLE_DEVICES=0
+# silently lands on the wrong card. SOCRATES_GPU=<ordinal|UUID> wins; else one
+# cached nvidia-smi probe must find a Tesla V100, else hard fail.
+if [[ -z "${SOCRATES_GPU:-}" ]]; then
+    _SMI=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null) ||
+        { echo "gh90-verify: SOCRATES_GPU unset and nvidia-smi unavailable; cannot locate the V100" >&2; exit 2; }
+    SOCRATES_GPU=$(printf '%s\n' "$_SMI" | awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+    [[ -n "$SOCRATES_GPU" ]] || {
+        echo "gh90-verify: no Tesla V100 found by nvidia-smi (found: $_SMI); set SOCRATES_GPU=<ordinal|UUID>" >&2
+        exit 2
+    }
+fi
+export SOCRATES_GPU
+
 mkdir -p "$OUT/slots"
 : > "$OUT/results.tsv"
 note() { echo "gh90 $(date -u +%T): $*" >&2; }
@@ -59,7 +74,7 @@ boot() {
     wait_board || { row "$arm" status BOOTFAIL-BOARD; return 1; }
     : > "$OUT/server.$arm.log"
     note "boot arm=$arm T=$passes bypass=$bypass"
-    env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES="$passes" LLAMA_HYBRID_REUSE_BYPASS="$bypass" \
+    env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES="$passes" LLAMA_HYBRID_REUSE_BYPASS="$bypass" \
         nohup "$SERVER_BIN" --model "$MODEL" -ngl 999 -fa off -c "$CTX" --parallel 1 \
         --spec-type draft-mtp --jinja --slots -lv 4 -b 2048 -ub 2048 \
         --host 127.0.0.1 --port "$PORT" --slot-save-path "$OUT/slots" \

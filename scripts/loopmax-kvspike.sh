@@ -59,6 +59,18 @@ OUT="$KVSPIKE_LOGDIR/$TAG"
 mkdir -p "$OUT"
 echo "RUNNING" > "$OUT/STATUS"
 
+# CUDA device resolution. The 2026-12 socrates reboot moved ordinals: GPU 0 is
+# now an RTX 3090 and the V100 sits at GPU 1, so a blind CUDA_VISIBLE_DEVICES=0
+# silently lands on the wrong card. SOCRATES_GPU=<ordinal|UUID> wins; else one
+# cached nvidia-smi probe must find a Tesla V100, else hard fail.
+if [[ -z "${SOCRATES_GPU:-}" ]]; then
+    _SMI=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null) ||
+        die "SOCRATES_GPU unset and nvidia-smi unavailable; cannot locate the V100"
+    SOCRATES_GPU=$(printf '%s\n' "$_SMI" | awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+    [[ -n "$SOCRATES_GPU" ]] || die "no Tesla V100 found by nvidia-smi (found: $_SMI); set SOCRATES_GPU=<ordinal|UUID>"
+fi
+export SOCRATES_GPU
+
 PORT_BASE=${KVSPIKE_PORT_BASE:-45611}   # unique band; we kill only our own ports
 CTX=${KVSPIKE_CTX:-4096}
 N_PREDICT=${KVSPIKE_N_PREDICT:-96}
@@ -89,7 +101,7 @@ server_cmd() { # $1=T $2=kvcond(on|off) $3=port -> echo the launch line
     else
         envs=(-u LLAMA_MTP_KVCOND)
     fi
-    envs+=(CUDA_VISIBLE_DEVICES=0 "LLAMA_LOOPED_PASSES=$t")
+    envs+=(CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" "LLAMA_LOOPED_PASSES=$t")
     printf 'env'
     for e in "${envs[@]}"; do printf ' %q' "$e"; done
     printf ' %q --model %q -ngl 999 -c %s --flash-attn off --spec-type draft-mtp --jinja -lv %s --host 127.0.0.1 --port %s\n' \
