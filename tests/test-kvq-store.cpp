@@ -1637,6 +1637,125 @@ static void test_publish_bench() {
     CHECK(tp < ts, "fan is faster than serial");
 }
 
+// T25: #126 multi-page residency sequence (pages >= 4). Drives the exact
+// publish-cycle chunk arithmetic + page lifecycle the decode boundary runs:
+// boundary -> chunk range -> page table fill (pool pick/take/queue/wait) ->
+// per-page fit over pub_pages -> page-table re-read, at 16 pages (the 128K
+// geometry) and 5 pages (40K). CPU-only: the pool + the fit fan are the real
+// code paths publish_fit_range walks.
+static void test_multipage_publish_cycle() {
+    printf("T25: #126 multi-page publish cycle (pages >= 4, CPU-only)\n");
+    const int32_t D = 32, C = 8, G = 4, bits_k = 2, bits_v = 1;
+    const size_t ROW = (size_t) (D/32)*34;
+    const int32_t nwk = (bits_k*D + 31)/32;
+    const int32_t nwv = (bits_v*D + 31)/32;
+    const int32_t nwv_row = nwv + 1;
+    const size_t TAB_SLOT = (size_t) D*D + (size_t) 3*D*sizeof(float);
+
+    for (const int32_t n_pages : { 5, 16 }) {
+        llama_kvq_pool::layout lay;
+        lay.n_layers = 1;
+        lay.G   = G;
+        lay.C   = C;
+        lay.n_rows = n_pages*C; // the longest sequence holds every page
+        lay.row_b    = 2*ROW;
+        lay.kc_row   = (size_t) nwk*sizeof(int32_t);
+        lay.vc_row   = (size_t) nwv_row*sizeof(int32_t);
+        lay.tab_slot = TAB_SLOT;
+        // n_chunk + n_seq - 1, one sequence: exactly n_pages
+        llama_kvq_pool pool(ggml_backend_cpu_buffer_type(), lay, n_pages, false, 0, 0);
+        CHECK(pool.n_pages() == n_pages, "page count matches the chunk count");
+
+        // decode boundary state: rows 0..ub_lo are complete, the publish moves
+        // the coarse bound to the last whole chunk below the ubatch
+        const int32_t n_rows_total = n_pages*C;
+        int32_t n_coarse = 0;
+        std::vector<int32_t> page_tab(n_pages, -1);
+        int32_t n_page = 0;
+        uint32_t rng = 20261216u;
+
+        // one publish cycle per chunk: the sequence poll drives at each decode
+        // boundary crossing (poll -> publish_chunks)
+        for (int32_t ub_lo = C; ub_lo <= n_rows_total; ub_lo += C) {
+            const int32_t bound = llama_kvq_store::kvq_test_publish_boundary(ub_lo, C);
+            CHECK(bound == ub_lo, "boundary equals the ubatch start at a chunk edge");
+            CHECK(bound > n_coarse || (bound == 0 && n_coarse == 0), "bound moves forward");
+
+            const int32_t c0 = n_coarse/C, c1 = bound/C;
+            if (c1 > c0) {
+                // reserve(seq, bound): acquire the new pages of chunks [n_page, c1)
+                const int32_t add = c1 - n_page;
+                if (add > 0) {
+                    std::vector<int32_t> pg(add, -1);
+                    CHECK(pool.pick(add, pg.data()), "pool picks the free pages");
+                    CHECK(pool.host_fits(pg.data(), add), "host fits the new pages");
+                    for (int32_t i = 0; i < add; ++i) {
+                        pool.take(pg[i]);
+                        pool.queue(pg[i]);
+                    }
+                    for (int32_t i = 0; i < add; ++i) {
+                        CHECK(pool.wait(pg[i]), "page allocation completes");
+                    }
+                    for (int32_t i = 0; i < add; ++i) {
+                        page_tab[n_page + i] = pg[i];
+                    }
+                    n_page = c1;
+                }
+                CHECK(n_page == c1, "page table covers the publish range");
+
+                // publish_chunks: pub_pages = page_tab[c0..c1), fill rows + fit
+                // every page in order (the publish_fit_range walk)
+                std::vector<int32_t> pub_pages(page_tab.begin() + c0, page_tab.begin() + c1);
+                CHECK((int32_t) pub_pages.size() == c1 - c0, "pub_pages spans [c0, c1)");
+                for (size_t ci = 0; ci < pub_pages.size(); ++ci) {
+                    const int32_t page = pub_pages[ci];
+                    CHECK(page >= 0 && page < n_pages, "pub page id in range");
+                    CHECK(pool.allocated(page), "pub page has host memory");
+                    // the rows of chunk c0 + ci land in this page (the ring mirror copy)
+                    for (int32_t r = 0; r < C; ++r) {
+                        for (int32_t g = 0; g < G; ++g) {
+                            uint8_t * dst = pool.rows_ptr(page, 0) + (size_t) (g*C + r)*2*ROW;
+                            for (size_t b = 0; b < 2*ROW; ++b) {
+                                rng = rng*1664525u + 1013904223u;
+                                dst[b] = (uint8_t) (rng >> 16);
+                            }
+                        }
+                    }
+                    // the fit fan of one page: every (head, K/V) unit of pub_pages[ci]
+                    const int32_t n_work = G*2;
+                    llama_kvq_store::kvq_test_fan_units(n_work, 1, [&](int32_t w) {
+                        const int32_t g    = (w/2) % G;
+                        const int32_t is_v = w % 2;
+                        uint8_t * tab_row = pool.tab_ptr(page, 0) + (size_t) (2*g + is_v)*TAB_SLOT;
+                        const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
+                        uint8_t * dst = (is_v ? pool.vc_ptr(page, 0) : pool.kc_ptr(page, 0)) + (size_t) g*C*row_b;
+                        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(page, 0), g, is_v,
+                                C, D, ROW, nwk, nwv_row, is_v ? (float) bits_v : (float) bits_k,
+                                tab_row, dst, nullptr), "fit unit succeeds");
+                    });
+                }
+
+                n_coarse = bound;
+            }
+            // decode-progress invariant: the page table + coarse bound stay
+            // consistent for the graph read (pt_up contract)
+            CHECK(n_page*C >= n_coarse, "published rows have pages");
+            for (int32_t c = 0; c < n_page; ++c) {
+                CHECK(page_tab[c] >= 0, "no hole in the live page table");
+            }
+        }
+        CHECK(n_coarse == n_rows_total, "every row published");
+        CHECK(n_page == n_pages, "every chunk has a page");
+
+        // release path: seq_trim arithmetic at full depth (the seq_rm contract)
+        const int32_t half = n_rows_total/2;
+        const auto t = llama_kvq_store::kvq_test_seq_trim(n_coarse, n_coarse, n_page, C, half);
+        CHECK(t.n_coarse == half, "trim moves the coarse bound to the live rows");
+        CHECK(t.c_release >= 0 && t.c_release <= n_page, "release chunk index in range");
+        CHECK(t.c_release == (half + C - 1)/C, "release keeps the chunk of the last live row");
+    }
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -1651,6 +1770,7 @@ int main() {
     test_state_flags();
     test_publish_bit_identity();
     test_publish_bench();
+    test_multipage_publish_cycle();
     test_loopres_roundtrip();
     test_loopres_delta_widths();
     test_loopres_offpath_identity();

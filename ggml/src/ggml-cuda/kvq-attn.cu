@@ -1265,7 +1265,7 @@ static void kvq_launch_precise(const kvq_args & a, const kvq_src & src, const in
     if (n_blk == 0) {
         return;
     }
-    kvq_set_smem<kvq_precise<KVQ_D, N, 8, ATTN, MS>>();
+    kvq_set_smem<kvq_precise<KVQ_D, N, 8, ATTN, MS>>(kvq_precise_smem<KVQ_D>(N));
     kvq_precise<KVQ_D, N, 8, ATTN, MS><<<dim3(n_blk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), stream>>>(a, src, part0);
 }
 
@@ -1273,8 +1273,9 @@ template <int KVQ_D, int NG, int NA, bool ATTN, bool SCORE, bool MS>
 static void kvq_launch_coarse_n(const kvq_args & a, const int n0, const int n_grp, const int c0, const int n_chunk_launch, cudaStream_t stream) {
     // the same width the kernel's stage() fills: anchor K/V rows + loopres delta rows
     const int ld_st = (a.nrk + (a.loopres ? a.nwdk : 0) + (ATTN ? a.nrv + (a.loopres ? a.nwvd + 1 : 0) : 0))*KVQ_LDR;
-    kvq_set_smem<kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS>>();
-    kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS><<<dim3(a.n_cbpc*n_grp, n_chunk_launch, a.G*a.S), KVQ_NTHREADS, kvq_coarse_smem<KVQ_D>(NG, ld_st, a.L, a.loopres), stream>>>(a, n0, n_grp, c0);
+    const size_t smem = kvq_coarse_smem<KVQ_D>(NG, ld_st, a.L, a.loopres);
+    kvq_set_smem<kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS>>(smem);
+    kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS><<<dim3(a.n_cbpc*n_grp, n_chunk_launch, a.G*a.S), KVQ_NTHREADS, smem, stream>>>(a, n0, n_grp, c0);
 }
 
 // column groups by measurement (RTX 5090, 100k rows, test-kvq-attn): at 48 columns the ATTN kernel spills (255 registers),
@@ -1309,7 +1310,7 @@ static void kvq_launch(const kvq_args & a, const bool attn, const bool score, co
         // q8_0 resident rows: 256 rows per block (RTX 5090, 8192 slots: 31 + 7 us of kvq_precise_m + kvq_final per call at 48 columns
         // against 51 + 17 us with one partial per 64 rows), another summation order than kvq_precise
         if (a.n_rblk > 0) {
-            kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>();
+            kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>(kvq_precise_smem<KVQ_D>(N));
             kvq_precise_m<KVQ_D, N, 8, true, MS><<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), side>>>(a, src_res, a.n_cblk, KVQ_RROWS);
         }
         kvq_launch_precise<KVQ_D, N, true, MS>(a, src_tail, a.n_cblk + a.n_rblk, a.n_tblk, side);

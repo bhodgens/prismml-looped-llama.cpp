@@ -979,18 +979,31 @@ static int kvq_rows_per_block(const int n_coarse, const int G, const int nsm) {
 }
 
 template <auto kernel>
-static void kvq_set_smem() {
+static void kvq_set_smem(size_t nbytes) {
 #if defined(GGML_USE_HIP)
     // HIP has no NVIDIA opt-in semantics: hipFuncSetAttribute(MaxDynamicSharedMemorySize, smpbo)
     // returns invalid argument on RDNA (smpbo = the full 64 KB LDS, static __shared__ arrays leave
     // no room). Same precedent as CUDA_SET_SHARED_MEMORY_LIMIT in common.cuh: no-op under HIP,
     // the launches stay under the default per-block limit.
     GGML_UNUSED(kernel);
+    GGML_UNUSED(nbytes);
 #else
+    // raise the dynamic smem limit to the launch size only when it exceeds the 48 KB default;
+    // requesting the full opt-in max fails with invalid argument on kernels that carry static
+    // __shared__ arrays (static + dynamic may not exceed the opt-in max) (#126)
+    static const size_t smem_default = [] {
+        int v = 48*1024;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlock, ggml_cuda_get_device());
+        return (size_t) v;
+    }();
+    if (nbytes <= smem_default) {
+        GGML_UNUSED(kernel);
+        return;
+    }
     static bool done[GGML_CUDA_MAX_DEVICES] = { false };
     const int id = ggml_cuda_get_device();
     if (!done[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute((const void *) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ggml_cuda_info().devices[id].smpbo));
+        CUDA_CHECK(cudaFuncSetAttribute((const void *) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes));
         done[id] = true;
     }
 #endif
@@ -1023,8 +1036,9 @@ static void kvq_launch_prep_c(const kvq_args & a, const bool attn, cudaStream_t 
 template <int KVQ_D, int N, bool MS>
 static void kvq_launch_prep(const kvq_args & a, const bool attn, cudaStream_t stream) {
     if constexpr (N == 8) {
-        kvq_set_smem<kvq_prep<KVQ_D, N, MS>>();
-        kvq_prep<KVQ_D, N, MS><<<dim3(a.n_chunk*a.G, KVQ_D/WARP_SIZE, a.S), KVQ_D, (N*KVQ_D + KVQ_D/WARP_SIZE*N*WARP_SIZE)*sizeof(float), stream>>>(a, attn);
+        const size_t smem = (N*KVQ_D + KVQ_D/WARP_SIZE*N*WARP_SIZE)*sizeof(float);
+        kvq_set_smem<kvq_prep<KVQ_D, N, MS>>(smem);
+        kvq_prep<KVQ_D, N, MS><<<dim3(a.n_chunk*a.G, KVQ_D/WARP_SIZE, a.S), KVQ_D, smem, stream>>>(a, attn);
     } else if constexpr (N <= 32) {
         kvq_launch_prep_c<KVQ_D, 8, MS>(a, attn, stream);
     } else {
