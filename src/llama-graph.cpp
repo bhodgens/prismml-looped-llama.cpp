@@ -113,11 +113,14 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
     // callers must feed live cparams: the looped graph ctor overwrites
     // loop_passes after store registration (see llm_graph_context::kvq_active).
     if (!llama_kvq_loopres_allows_passes(cparams.kvq, cparams.loop_passes)) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: pass gate failed (loop_passes=%d, loopres_planes=%d, bits %d/%d)\n",
+                __func__, cparams.loop_passes, cparams.kvq.loopres_planes, cparams.kvq.loopres_bits_k, cparams.kvq.loopres_bits_v);
         return false;
     }
 
     const uint32_t hd = hparams.n_embd_head_k();
     if (hd != 128 && hd != 256) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: head_dim %u not in {128,256}\n", __func__, hd);
         return false;
     }
 
