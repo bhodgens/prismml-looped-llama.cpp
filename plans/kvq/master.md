@@ -965,6 +965,10 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   async error path. Tiles-ON is clean on BOTH vendors (3090 sm_86 + R9700
   gfx1201) for the cli path. Remaining: llama-server split-alloc tensor->buffer
   issues (round 7); gate-default decision can be revisited. Main = 0a027105f.
+  MMQ CROSSOVER SWEEP (job 419, tiles OFF, -ub 512/1024/2048/4096): 443/481/
+  509/509 tok/s - monotonic, plateaus at 2048+, no crossover signature. Verdict:
+  dispatch already optimal on gfx1201, no tuning table needed; operators get
+  ~13% decode by raising -ub above the 512 default. Posted on #116.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
