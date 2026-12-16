@@ -359,6 +359,8 @@ struct cmd_params {
     std::vector<bool>                no_kv_offload;
     std::vector<bool>                kvq;
     std::vector<int>                 kvq_tier;
+    std::vector<int>                 kvq_lr_bk;
+    std::vector<int>                 kvq_lr_bv;
     std::vector<llama_flash_attn_type> flash_attn;
     std::vector<std::vector<ggml_backend_dev_t>> devices;
     std::vector<std::vector<float>>  tensor_split;
@@ -407,6 +409,8 @@ static const cmd_params cmd_params_defaults = {
     /* no_kv_offload        */ { false },
     /* kvq                  */ { false },
     /* kvq_tier             */ { 2 },
+    /* kvq_lr_bk            */ { 0 },
+    /* kvq_lr_bv            */ { 0 },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
@@ -869,6 +873,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<int>(argv[i], split_delim);
                 params.kvq_tier.insert(params.kvq_tier.end(), p.begin(), p.end());
+            } else if (arg == "--kvq-loopres") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<int>(argv[i], split_delim);
+                if (p.size() != 2) { invalid_param = true; break; }
+                params.kvq_lr_bk.push_back(p[0]);
+                params.kvq_lr_bv.push_back(p[1]);
             } else if (arg == "--numa") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1191,6 +1204,12 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.kvq_tier.empty()) {
         params.kvq_tier = cmd_params_defaults.kvq_tier;
     }
+    if (params.kvq_lr_bk.empty()) {
+        params.kvq_lr_bk = cmd_params_defaults.kvq_lr_bk;
+    }
+    if (params.kvq_lr_bv.empty()) {
+        params.kvq_lr_bv = cmd_params_defaults.kvq_lr_bv;
+    }
     if (params.flash_attn.empty()) {
         params.flash_attn = cmd_params_defaults.flash_attn;
     }
@@ -1259,6 +1278,8 @@ struct cmd_params_instance {
     bool               no_kv_offload;
     bool               kvq;
     int                kvq_tier;
+    int                kvq_lr_bk; // loopres delta K bits, 0 = off
+    int                kvq_lr_bv; // loopres delta V bits, 0 = off
     llama_flash_attn_type flash_attn;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> tensor_split;
@@ -1344,6 +1365,9 @@ struct cmd_params_instance {
         cparams.offload_kqv     = !no_kv_offload;
         cparams.kvq_enabled     = kvq ? 1 : 0;
         cparams.kvq_tier        = kvq_tier;
+        cparams.kvq_loopres_planes = kvq_lr_bk > 0 && kvq_lr_bv > 0 ? 2 : 0;
+        cparams.kvq_loopres_bits_k = kvq_lr_bk;
+        cparams.kvq_loopres_bits_v = kvq_lr_bv;
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
@@ -1381,6 +1405,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & nkvo : params.no_kv_offload)
     for (const auto & kq : params.kvq)
     for (const auto & kqt : params.kvq_tier)
+    for (const auto & lrbk : params.kvq_lr_bk)
+    for (const auto & lrbv : params.kvq_lr_bv)
     for (const auto & fa : params.flash_attn)
     for (const auto & nt : params.n_threads)
     for (const auto & cm : params.cpu_mask)
@@ -1413,6 +1439,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .kvq_lr_bk             = */ lrbk,
+                /* .kvq_lr_bv             = */ lrbv,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
@@ -1453,6 +1481,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .kvq_lr_bk             = */ lrbk,
+                /* .kvq_lr_bv             = */ lrbv,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
@@ -1493,6 +1523,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .kvq_lr_bk             = */ lrbk,
+                /* .kvq_lr_bv             = */ lrbv,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
