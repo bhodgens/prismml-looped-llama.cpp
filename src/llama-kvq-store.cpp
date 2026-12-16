@@ -1096,9 +1096,11 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         const size_t tk_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
         // gh #116 mitigation: one SEPARATE device buffer per tile tensor instead
         // of one 487 MB buffer - the fault tracks the large mid-run allocation's
-        // presence, so split it and see
-        buf_tiles.reset(ggml_backend_buft_alloc_buffer(buft, tk_b));
-        buf_tiles_v.reset(ggml_backend_buft_alloc_buffer(buft, tk_b));
+        // presence, so split it and see. Each buffer holds the whole tensor:
+        // the tile tensors span every layer, one tk_b slice per layer.
+        const size_t tk_all = ggml_nbytes(tk16_all);
+        buf_tiles.reset(ggml_backend_buft_alloc_buffer(buft, tk_all));
+        buf_tiles_v.reset(ggml_backend_buft_alloc_buffer(buft, tk_all));
         if (!buf_tiles || !buf_tiles_v) {
             LLAMA_LOG_WARN("%s: kvq f16 tiles: device allocation failed, the packed resident scan stays\n", __func__);
             tk16_all = nullptr;
@@ -1106,8 +1108,10 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             ctx_tiles.reset();
         } else {
             tk16_all->data = ggml_backend_buffer_get_base(buf_tiles.get());
+            tk16_all->buffer = buf_tiles.get();
             tv16_all->data = ggml_backend_buffer_get_base(buf_tiles_v.get());
-            tiles_stage.reset((uint8_t *) malloc(2*tk_b));
+            tv16_all->buffer = buf_tiles_v.get();
+            tiles_stage.reset((uint8_t *) malloc(2*tk_all));
             if (!tiles_stage) {
                 LLAMA_LOG_WARN("%s: kvq f16 tiles: staging malloc failed, the packed resident scan stays\n", __func__);
                 buf_tiles.reset();
@@ -1116,7 +1120,7 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
                 tv16_all = nullptr;
                 ctx_tiles.reset();
             } else {
-                memset(tiles_stage.get(), 0, 2*tk_b);
+                memset(tiles_stage.get(), 0, 2*tk_all);
                 ggml_backend_buffer_clear(buf_tiles.get(), 0);
                 ggml_backend_buffer_clear(buf_tiles_v.get(), 0);
                 tk16_nb2 = tk16_all->nb[2];
@@ -2361,16 +2365,16 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                         n_sink, p_hi, n_sink, cap, ROW, (int32_t) D, cap16,
                         stage_tk() + (size_t) l.li*((size_t) G*cap16*D),
                         stage_tv() + (size_t) l.li*((size_t) G*cap16*D),
-                        tk16_nb2, tv16_nb2);
+                        tk16_nb2/2, tv16_nb2/2);
                 tile_upload(l);
                 if (p_page0 == 0) {
                     // the sinks hold slots [0, n_sink), rows = slots: the first page
                     // of the chunk section carries them ahead of the rows section
                     stat_tile_rows += kvq_test_publish_tile_rows(rws, n_crow, G, 0,
                             0, n_sink, n_sink, cap, ROW, (int32_t) D, cap16,
-                            (ggml_fp16_t *) ((uint8_t *) tk16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
-                            (ggml_fp16_t *) ((uint8_t *) tv16_all->data + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)),
-                            tk16_nb2, tv16_nb2);
+                            stage_tk() + (size_t) l.li*((size_t) G*cap16*D),
+                            stage_tv() + (size_t) l.li*((size_t) G*cap16*D),
+                            tk16_nb2/2, tv16_nb2/2);
                 }
             }
         }
