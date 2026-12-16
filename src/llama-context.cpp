@@ -877,11 +877,21 @@ void llama_context::kvq_store_init() {
         return n;
     }();
     cparams.kvq.loopres_planes = lr_planes;
+    // #125: the store ctor collapses the expanded slot sequence with the looped
+    // geometry when loopres planes > 0; the loader records exactly that surface
+    // (qwen35-looped.cpp: loop_core_start/end, loop_n_phys). An empty geom here
+    // threw "needs a valid looped-model slot geometry" on every packed launch.
+    const llama_kvq_loopres_geom lr_geom = lr_planes > 0 ?
+        llama_kvq_loopres_geom{ (int32_t) model.hparams.loop_n_phys,
+                                (int32_t) model.hparams.loop_core_start,
+                                (int32_t) model.hparams.loop_core_end } :
+        llama_kvq_loopres_geom{};
     try {
         kvq_store.reset(new llama_kvq_store(*kv, D, (int32_t) kv->get_size(),
                 cparams.kvq.chunk_rows, cparams.kvq.bits_k, cparams.kvq.bits_v,
                 cparams.kvq.resident_cap, cparams.kvq.n_sink, -1,
-                0, 0, {}, lr_planes, cparams.kvq.loopres_bits_k, cparams.kvq.loopres_bits_v));
+                0, 0, {}, lr_planes, cparams.kvq.loopres_bits_k, cparams.kvq.loopres_bits_v,
+                lr_geom));
     } catch (const std::exception & e) {
         LLAMA_LOG_WARN("%s: kvq: store refused: %s, staying dense\n", __func__, e.what());
         kvq_store.reset();
