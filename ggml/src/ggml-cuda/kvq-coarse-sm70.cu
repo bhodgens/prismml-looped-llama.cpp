@@ -172,7 +172,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
     uint32_t * s_st   = (uint32_t *) (s_kp + KVQ_D/2);            // [NBUF][ld_st]
     half     * s_mask = (half *) (s_st + KVQ_NBUF*ld_st);         // [NBUF][L][T]
     uint4    * s_dkp  = (uint4 *) (s_mask + KVQ_NBUF*a.L*KVQ_T);  // [D/2] loopres delta K fields
-    uint2    * s_dvfld = s_dkp + KVQ_D/2;                         // [D] loopres delta V fields
+    uint2    * s_dvfld = (uint2 *) (s_dkp + KVQ_D/2);             // [D] loopres delta V fields (uint4* + offset, cast)
 
     // zero-fill the whole staging area once per block (the vendor cp.async zfill semantics): the
     // one-bit-early decode reads the leading word row (bit 31, masked) and, when a field ends at
