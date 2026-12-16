@@ -824,29 +824,36 @@ void llama_context::kvq_store_init() {
         return;
     }
 
-    ggml_tensor * k0 = kv->get_k_storage(kv->get_layer_ids().empty() ? 0 : (int32_t) kv->get_layer_ids()[0]);
-    if (k0 == nullptr || k0->buffer == nullptr) {
+    // #125: the first attention layer can sit on the CPU when -ngl leaves the
+    // model head on the host (a 114-layer hybrid at -ngl 99 keeps layers 0-15
+    // CPU-resident); probing it handed eligibility a NULL device and the pack
+    // never engaged. The packed store targets the accelerator tier, so probe
+    // the first GPU-resident K storage; the store ctor still refuses a cache
+    // split across devices ("all attention layers on one device").
+    ggml_backend_dev_t dev = nullptr;
+    bool any_storage = false;
+    for (uint32_t il : kv->get_layer_ids()) {
+        ggml_tensor * k = kv->get_k_storage((int32_t) il);
+        if (k == nullptr || k->buffer == nullptr) {
+            continue;
+        }
+        any_storage = true;
+        ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+        if (d != nullptr && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            dev = d;
+            break;
+        }
+    }
+    if (!any_storage) {
         LLAMA_LOG_WARN("%s: kvq: the attention cache is unallocated, staying dense\n", __func__);
         return;
     }
-
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k0->buffer));
+    if (dev == nullptr) {
+        LLAMA_LOG_WARN("%s: kvq: no GPU-resident attention layer to pack, staying dense (raise -ngl)\n", __func__);
+        return;
+    }
     if (!llama_graph_kvq_eligible(cparams, model.hparams, dev)) {
-    // debug aid (#125): the two dev arms below are the only sub-checks without
-    // their own warn - print the decisive fields at the refusal point too
-    ggml_backend_dev_t dev_dbg = dev;
-    LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense - "
-            "enabled=%d tier=%d loop_passes=%d loopres_planes=%d loopres_bits=%d/%d bits=%d/%d "
-            "head_dim=%u n_seq_max=%u fa=%d causal=%d dev=%s dev_type=%d kvq_attn=%d\n",
-            __func__, (int) cparams.kvq.enabled, (int) cparams.kvq.tier,
-            (int) cparams.loop_passes, (int) cparams.kvq.loopres_planes,
-            (int) cparams.kvq.loopres_bits_k, (int) cparams.kvq.loopres_bits_v,
-            (int) cparams.kvq.bits_k, (int) cparams.kvq.bits_v,
-            model.hparams.n_embd_head_k(), (unsigned) cparams.n_seq_max,
-            (int) cparams.flash_attn, (int) cparams.causal_attn,
-            dev_dbg ? ggml_backend_dev_name(dev_dbg) : "(null)",
-            dev_dbg ? (int) ggml_backend_dev_type(dev_dbg) : -1,
-            dev_dbg ? (int) ggml_backend_dev_supports_kvq_attn(dev_dbg) : -1);
+        LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense\n", __func__);
         return;
     }
 
