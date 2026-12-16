@@ -1398,12 +1398,14 @@ void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backen
         for (int32_t s = 0; s < ub_n; ++s) {
             ggml_backend_tensor_set_async(bu, l.t.rkv_h, ls(ub_seq[s], l).mirror, s*n, n);
             // issue #67 round 3: the f16 tiles ride the same upload stream right
-            // behind the rows they mirror (this layer's head slice of the shared buffer)
+            // behind the rows they mirror (this layer's slice, staging -> device)
+            // source from the staging mirror: tk16_all->data is the device buffer
+            // base (split-alloc), not a host staging slice
             if (tk16_all) {
                 const size_t lay_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
-                ggml_backend_tensor_set_async(bu, l.t.tk16, (const uint8_t *) tk16_all->data + (size_t) l.li*lay_b,
+                ggml_backend_tensor_set_async(bu, l.t.tk16, (const uint8_t *) stage_tk() + (size_t) l.li*lay_b,
                         (size_t) l.li*lay_b, lay_b);
-                ggml_backend_tensor_set_async(bu, l.t.tv16, (const uint8_t *) tv16_all->data + (size_t) l.li*lay_b,
+                ggml_backend_tensor_set_async(bu, l.t.tv16, (const uint8_t *) stage_tv() + (size_t) l.li*lay_b,
                         (size_t) l.li*lay_b, lay_b);
             }
         }
