@@ -31,6 +31,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml.h"
 
 #include <atomic>
 #include <algorithm>
@@ -820,6 +821,25 @@ public:
     decode_nodes build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched, int il,
                                     const attn_inputs & in);
 
+    // gh #114: rewrite the tail scalars (op_params[13] = live extent, [14] = the
+    // view's first live row) of a scalarized attn node; no-op on a classic node.
+    // Public: the reuse path re-runs it per ubatch without rebuilding the graph.
+    void kvq_set_tail_inputs(ggml_tensor * attn, int32_t n_tail, int32_t tail_lo);
+
+    // gh #114: static test hook - the CPU pin compiles the SAME rewrite the
+    // reuse path runs (no drift)
+    static void kvq_test_set_tail_inputs(ggml_tensor * attn, int32_t n_tail, int32_t tail_lo) {
+        if (!attn) {
+            return;
+        }
+        const int32_t * pp = (const int32_t *) attn->op_params;
+        if (!(pp[2] & GGML_KVQ_TAIL_CAP)) {
+            return;
+        }
+        ((int32_t *) attn->op_params)[13] = n_tail;
+        ((int32_t *) attn->op_params)[14] = tail_lo;
+    }
+
     // gh #40: the KIND_PREFETCH trigger placement. static inline: the graph path and
     // the CPU unit cell compile the SAME code (no drift), like kvq_test_place_rows.
 
@@ -888,10 +908,45 @@ public:
     // poll() accepted the ubatch: the graph being built is a packed one
     bool packed() const { return is_packed; }
 
-    // changes on every accepted poll: llm_graph_params::allow_reuse refuses
-    // reusing a graph across two different packed ubatches (CA-29; the tail
-    // views baked into the kvq nodes carry the positions of their ubatch)
-    uint32_t packed_epoch() const { return is_packed ? epoch : 0; }
+    // gh #114: the graph-reuse epoch. The scalarized tail views (fixed capacity +
+    // the live extent in op_params scalars the store rewrites per ubatch) made the
+    // packed graph's topology per-token-stable, so the epoch moves only on events
+    // that change what a reused graph would READ at fixed addresses:
+    // - poll() still counts ubatches (the ubatch bookkeeping), but the gate the
+    //   graph compares is the TOPOLOGY epoch below;
+    // - a publish moves n_coarse (the coarse region's extent, op_params[1]), so
+    //   the topology changed -> rebuild;
+    // - set_n_coarse, release_from, wrap: the same class of extent change.
+    uint32_t packed_epoch() const { return is_packed ? t_epoch : 0; }
+
+    // gh #114 pin: accepted packed polls since the last reset (the test hook
+    // asserts this against n_graph_builds_delta at steady-state decode)
+    uint32_t poll_count() const { return n_polls; }
+
+    // gh #114 pin: rebuild the counters must agree (poll_count - poll_count_prev
+    // vs n_graph_builds_delta over the same decode window; equality at steady
+    // state = every poll rebuilt, divergence = reuse)
+    uint32_t graph_builds() const { return n_graph_builds; }
+
+    void kvq_count_poll()  { n_polls++; }
+    void kvq_count_build() { n_graph_builds++; }
+
+    // the live tail extent + the view's first live row of the current ubatch
+    // (the values kvq_set_tail_inputs writes on the reuse path; build computes
+    // the same inline). Test hooks too: the CPU pin asserts the arithmetic.
+    int32_t test_tail_extent() const {
+        return (int32_t) std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) -
+                std::min<int64_t>(residency ? seqs[cur].n_coarse : 0, n_cell));
+    }
+    int32_t test_tail_lo() const {
+        return (int32_t) std::max<int64_t>(0, std::min<int64_t>(residency ? seqs[cur].n_coarse : 0, n_cell));
+    }
+
+    // the mask rows a packed graph keeps live: n_coarse + the live tail extent
+    // (the cells the graph can attend); [kept, n_kv) is the frozen tail pad
+    int32_t test_mask_kept() const {
+        return (int32_t) (std::min<int64_t>(residency ? seqs[cur].n_coarse : 0, n_cell) + test_tail_extent());
+    }
 
     ggml_backend_dev_t device()  const { return dev; }
     ggml_backend_t     backend() const { return backend_main; }
@@ -1018,7 +1073,11 @@ private:
     int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
     bool    is_enabled = false;
     bool    is_packed  = false; // poll ran for the graph being built (CA-29 build gate)
-    uint32_t epoch     = 0;     // bumps on every accepted poll (graph reuse gate)
+    uint32_t epoch     = 0;     // accepted polls (ubatch bookkeeping; n_polls tracks it)
+    uint32_t t_epoch   = 0;     // gh #114: the TOPOLOGY epoch (packed_epoch(), the graph
+                                // reuse gate) - moves on publish/extent events only
+    uint32_t n_polls        = 0; // accepted packed polls (the pin's denominator)
+    uint32_t n_graph_builds = 0; // packed graph builds (the pin's numerator)
     bool    ring       = false; // CA-29: rebind_cache() ran, the cells are the pinned host ring
     bool    cut_warn  = false;
     bool    residency  = false; // T=1: chunks fitted + published, the fetch path is live

@@ -185,7 +185,10 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
             const int r = e % KVQ_T;
             mpre[k] = 0;
             if (a.mask && !a.mask_tail_only && l < a.L && tr + r < r1) {
-                mpre[k] = __half_as_ushort(a.mask[tr + r + l*a.mask_nb1]);
+                // gh #114: the frozen high pad of the fixed-capacity tail view
+                // reads mask row 0 (masked -inf in the published prefix)
+                const int64_t mr = !src.res && tr + r < src.lo ? 0 : tr + r;
+                mpre[k] = __half_as_ushort(a.mask[mr + l*a.mask_nb1]);
             }
         }
     };
@@ -511,14 +514,23 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS*(N/NG)) kvq_precise(const 
     const int gid  = lane / 4;
     const int t4   = lane % 4;
 
+    // gh #114: the fixed-capacity tail view keeps a frozen high pad (src.lo);
+    // the live window in view coordinates is [lo, lo + n_rows)
     const int r0 = bx*KVQ_PROWS;
-    const int r1 = min(src.n_rows, r0 + KVQ_PROWS);
+    const int r1 = min(src.n_rows + src.lo, r0 + KVQ_PROWS);
+    if (r0 + KVQ_PROWS <= src.lo) {
+        return; // the whole block sits in the frozen high pad: no loads, no partial
+    }
 
     // tail rows that are masked for every position (e.g. the free cells of a ring cache): an empty partial, no loads
     if (!src.res && a.mask) {
         bool live = false;
         for (int e = tid; e < (r1 - r0)*a.L; e += NTH) {
-            const int64_t row = (a.mask_tail_only ? 0 : a.ncs) + r0 + e / a.L;
+            // gh #114: the frozen high pad of the fixed-capacity view reads mask
+            // row 0 (the published prefix is masked -inf)
+            const int64_t vr  = r0 + e / a.L;
+            const int64_t mr  = !a.mask_tail_only && vr < src.lo ? 0 : (a.mask_tail_only ? vr - src.lo : vr);
+            const int64_t row = (a.mask_tail_only ? 0 : a.ncs) + mr;
             live = live || __half2float(a.mask[row + (int64_t) (e % a.L)*a.mask_nb1]) != -INFINITY;
         }
         if (!__syncthreads_or(live)) {
@@ -597,7 +609,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS*(N/NG)) kvq_precise(const 
                 const int32_t idx = a.ridx[sr + g*a.ridx_nb1];
                 row = idx >= 0 && idx < a.ncs ? idx : -1;
             } else {
-                row = a.ncs + sr;
+                row = a.ncs + src.lo + sr; // gh #114: the live window starts at the view's frozen offset
             }
         }
         s_row[tid] = row;
@@ -678,10 +690,12 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS*(N/NG)) kvq_precise(const 
             const int row = e < 2 ? rowa : rowb;
             float x = -INFINITY;
             if (row >= 0 && n < a.cols) {
+                // gh #114: under the fixed-capacity view the frozen high pad of the
+                // window (mask rows < src.lo) is masked -inf so dead rows never score
                 const float mk = a.mask && (!a.mask_tail_only || !src.res)
-                    ? KVQ_LOG2E*__half2float(a.mask[(a.mask_tail_only ? row - a.ncs : row) + (n / a.n_rep)*a.mask_nb1])
+                    ? KVQ_LOG2E*__half2float(a.mask[(!src.res && row - a.ncs < src.lo ? 0 : (a.mask_tail_only ? row - a.ncs : row)) + (n / a.n_rep)*a.mask_nb1])
                     : 0.0f;
-                x = s[j][e]*a.scale2 + mk;
+                x = !src.res && a.mask == nullptr && row - a.ncs < src.lo ? -INFINITY : s[j][e]*a.scale2 + mk;
             }
             s[j][e] = x;
         }
@@ -794,8 +808,13 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS*(N/NG)) kvq_precise_m(cons
     const int gid  = lane / 4;
     const int t4   = lane % 4;
 
+    // gh #114: the fixed-capacity tail view keeps a frozen high pad (src.lo); the
+    // block exits before loading when it sits wholly in the pad
     const int r0 = bx*rows_blk;
-    const int r1 = min(src.n_rows, r0 + rows_blk);
+    const int r1 = min(src.n_rows + src.lo, r0 + rows_blk);
+    if (r0 + rows_blk <= src.lo) {
+        return;
+    }
 
     extern __shared__ __align__(16) char kvq_smem[];
     half  * s_q    = (half *) kvq_smem;             // [N][LDT]
@@ -939,10 +958,11 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS*(N/NG)) kvq_precise_m(cons
                 const int row = e < 2 ? rowa : rowb;
                 float x = -INFINITY;
                 if (row >= 0 && n < a.cols) {
+                    // gh #114: the frozen high pad of the fixed-capacity view is masked
                     const float mk = a.mask && (!a.mask_tail_only || !src.res)
-                        ? KVQ_LOG2E*__half2float(a.mask[(a.mask_tail_only ? row - a.ncs : row) + (n / a.n_rep)*a.mask_nb1])
+                        ? KVQ_LOG2E*__half2float(a.mask[(!src.res && row - a.ncs < src.lo ? 0 : (a.mask_tail_only ? row - a.ncs : row)) + (n / a.n_rep)*a.mask_nb1])
                         : 0.0f;
-                    x = s[j][e]*a.scale2 + mk;
+                    x = !src.res && a.mask == nullptr && row - a.ncs < src.lo ? -INFINITY : s[j][e]*a.scale2 + mk;
                 }
                 s[j][e] = x;
             }

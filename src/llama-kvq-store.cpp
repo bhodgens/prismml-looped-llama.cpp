@@ -1226,6 +1226,7 @@ void llama_kvq_store::set_n_coarse(int32_t seq, int32_t n) {
     if (n == q.n_coarse) {
         return;
     }
+    t_epoch++; // gh #114: the coarse extent changed -> the packed graph rebuilds
     drop_pending();
     reset_base();
     synchronize();
@@ -1609,6 +1610,7 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     }
     is_packed = true;
     epoch++;
+    kvq_count_poll(); // gh #114 pin denominator (accepted packed polls)
     return true;
 }
 
@@ -2405,6 +2407,7 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
 void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const double * ph_acc,
         bool prof, double t0, int32_t nth) {
     seqs[pub_seq].n_coarse = bound;
+    t_epoch++; // gh #114: the topology changed (n_coarse = the coarse extent) -> rebuild
     stat_fit += n_chunks;
     residency = true;
     LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
@@ -2462,6 +2465,13 @@ void llama_kvq_store::join_publish() {
 
 llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {
     return seqs[s].lay[l.li];
+}
+
+// gh #114: rewrite the tail scalars of a built scalarized attn node for the
+// current ubatch (also used between builds while the graph is reused - the
+// launcher reads them per run). Build-time the ctor wrote its defaults.
+void llama_kvq_store::kvq_set_tail_inputs(ggml_tensor * attn, int32_t n_tail, int32_t tail_lo) {
+    kvq_test_set_tail_inputs(attn, n_tail, tail_lo);
 }
 
 llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context * ctx, ggml_backend_sched_t sched,
@@ -2551,15 +2561,29 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     // (host tier), or the caller's post-permute cache view (dense-cache tier).
     // With published chunks the tail starts at n_coarse (the op reads tail row
     // r as coarse + r), so the view skips the published cells.
+    // gh #114 (scalarized extent): the ring-mode views are FIXED-capacity (the
+    // full tail capacity, ne[1] = n_cell) + the live extent rides op_params[13]
+    // and the view's first live row op_params[14] (both rewritten per ubatch in
+    // kvq_set_tail_inputs) - the graph topology is stable across tokens, so the
+    // epoch gate may hold. The dense-cache tier keeps the caller's exact-extent
+    // views (n_coarse is the publish-boundary scalar, rare).
     ggml_tensor * ktail = in.k;
     ggml_tensor * vtail = in.v;
+    int32_t n_tail_cur = 0;
+    int32_t tail_lo_cur = 0;
     const int64_t n_coarse_cur = residency ? seqs[cur].n_coarse : 0;
     if (ring) {
-        const int64_t n_tail = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_cur);
         const tail_buf & tb = tbufs[l.tbuf];
         const size_t  nb0   = ggml_row_size(tb.k->type, D*G);
-        ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, nb0, ROW, tb.k->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);
-        vtail = ggml_view_4d(ctx, tb.v, D, n_tail, G, 1, nb0, ROW, tb.v->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);
+        const int64_t cap16 = n_cell;
+        // live tail rows [n_coarse_cur, min(ub_hi, cap16)) in ring cells; the view
+        // covers the whole capacity, the prefix [0, tail_lo) is the published pad
+        n_tail_cur  = (int32_t) std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], cap16) - n_coarse_cur);
+        tail_lo_cur = (int32_t) std::max<int64_t>(0, std::min<int64_t>(n_coarse_cur, cap16));
+        ktail = ggml_view_4d(ctx, tb.k, D, cap16, G, 1, nb0, ROW, tb.k->nb[1]*n_cell, 0);
+        vtail = ggml_view_4d(ctx, tb.v, D, cap16, G, 1, nb0, ROW, tb.v->nb[1]*n_cell, 0);
+    } else {
+        n_tail_cur = (int32_t) (ktail ? ktail->ne[1] : 0);
     }
 
     ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
@@ -2576,10 +2600,16 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         graph_tile_tensors(tiles_up, l.t.tk16, l.t.tv16, tk16_g, tv16_g, tile_flags);
     }
 
+    // gh #114: the tail scalars under the TAIL_CAP flag carry the live extent +
+    // the view's first live row of this ubatch (the launcher reads them per run,
+    // no rebuild); the scalarized node may reuse across tokens until a publish
     out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
             tk16_g, tv16_g,
             in.scale, (int) n_coarse_cur, n_crow,
-            tile_flags | GGML_KVQ_ATTN);
+            tile_flags | (ring ? GGML_KVQ_TAIL_CAP : 0) | GGML_KVQ_ATTN);
     ggml_format_name(out.attn, "kvq_attn-%d", il);
+    if (ring) {
+        kvq_set_tail_inputs(out.attn, n_tail_cur, tail_lo_cur);
+    }
     return out;
 }

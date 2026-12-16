@@ -2044,6 +2044,11 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    // gh #114 (fixed-capacity tail): mask rows [kvq_tail_kept, n_kv) are the
+    // frozen high pad of the kvq tail view - no cells back them, always dropped.
+    // n_kv itself when the packed path is off (dense graphs never see it).
+    int64_t kvq_tail_kept;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -2063,6 +2068,14 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
+
+    // gh #114 (fixed-capacity tail): the packed kvq op reads tail rows past the
+    // live window (the frozen high pad of the fixed-capacity view, ring cells
+    // [n_coarse + n_tail, cap16)) at mask rows [n_tail_live, n_kv). The cells
+    // below cover the LIVE window only, so those pad rows keep whatever the
+    // previous graph wrote: keep them dropped (-inf) so a dead tail row can
+    // never score. Plain rows get the causal/SWA mask as before.
+    const int64_t kvq_tail_kept = args.kvq_tail_kept;
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
@@ -2193,6 +2206,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 skip:
                 data[idst + j] = mask_drop;
             }
+            // gh #114: the fixed-capacity tail pad rows [kvq_tail_kept, n_kv)
+            // have no cells -> always dropped
+            for (int64_t j = kvq_tail_kept; j < n_kv; ++j) {
+                data[idst + j] = mask_drop;
+            }
         }
     }
 }
@@ -2236,6 +2254,12 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     }
 }
 
+// gh #114 (fixed-capacity tail): the packed kvq mask covers ring cells
+// [0, n_coarse + n_tail); the frozen tail pad rows [kept, n_kv) are always
+// dropped. Owned by the llama_context wiring (the store lives there); a dense
+// cache graph passes kept = n_kv (no-op).
+static void kvq_mask_pad_note() {}
+
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -2267,6 +2291,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.kvq_tail_kept    =*/ n_kv, // the dense cache path has no kvq tail pad
     };
 
     if (dst->type == GGML_TYPE_F16) {

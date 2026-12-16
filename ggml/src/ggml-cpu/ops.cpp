@@ -11899,8 +11899,19 @@ static void ggml_kvq_attn_f32(
     const int   n_coarse    = ggml_get_op_params_i32(dst, 1);
     const int   mode        = ggml_get_op_params_i32(dst, 2);
     const int   n_chunk_rows= ggml_get_op_params_i32(dst, 4);
+    // gh #114: with the TAIL_CAP flag the src[5]/src[6] views are FIXED-capacity
+    // (ne[1] = the ring cells) and the live extent is the op_params[13] scalar +
+    // the view offset op_params[14], both rewritten per ubatch by the store;
+    // without the flag ne[1] is the live extent (the pre-scalar contract, the
+    // CPU tests)
+    const bool  tail_cap    = (mode & GGML_KVQ_TAIL_CAP) != 0;
+    const int   n_tail      = tail_cap ? ggml_get_op_params_i32(dst, 13) : (int) k->ne[1];
+    // the view's first live row (the store's cap-n_full prefix); 0 without the flag
+    const int   tail_lo     = tail_cap ? ggml_get_op_params_i32(dst, 14) : 0;
 
     GGML_ASSERT((mode & 0xff) == GGML_KVQ_ATTN); // SCORE/LSE/TOPK are leaf 03+ modes
+    GGML_ASSERT(!tail_cap || (n_tail >= 0 && n_tail <= (int) k->ne[1]));
+    GGML_ASSERT(!tail_cap || n_tail + tail_lo <= (int) k->ne[1]); // every tail read in bounds
 
     const int64_t D  = q->ne[0];
     const int64_t H  = q->ne[1]; // n_head
@@ -11908,7 +11919,6 @@ static void ggml_kvq_attn_f32(
     const int64_t S  = q->ne[3];
     const int64_t G  = k->ne[2]; // kv heads
     const int64_t HG = H/G;
-    const int64_t n_tail = k->ne[1];
     const int64_t cap    = ridx ? ridx->ne[0] : 0;
 
     GGML_ASSERT(dst->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
@@ -11918,7 +11928,9 @@ static void ggml_kvq_attn_f32(
 
     // rows [D, n_head, L, S]; stream s slices the last dim of every tensor
     for (int64_t s = 0; s < S; s++) {
-        const int64_t n_kv = n_coarse + n_tail;
+        // gh #114: with the fixed-capacity tail the live tail rows sit at logits
+        // index n_coarse + tail_lo + r, so the softmax vector spans [0, that)
+        const int64_t n_kv = n_coarse + tail_lo + n_tail;
 
         // each (l, h) attention: parallelize over l
         for (int64_t l = 0; l < L; l++) {
@@ -11976,10 +11988,10 @@ static void ggml_kvq_attn_f32(
                     }
                 }
 
-                // tail rows (precise q8_0): tail row r is cache row n_coarse + r
+                // tail rows (precise q8_0): tail row r is cache row n_coarse + tail_lo + r
                 for (int64_t r = 0; r < n_tail; r++) {
-                    const int64_t kidx = n_coarse + r;
-                    const int64_t kflat = ggml_kvq_row_index(k, r, g, s); // k [D, n_tail, G, S]
+                    const int64_t kidx  = n_coarse + tail_lo + r;
+                    const int64_t kflat = ggml_kvq_row_index(k, tail_lo + r, g, s); // k [D, cap, G, S], live rows [tail_lo, tail_lo + n_tail)
                     ggml_kvq_attn_dequant_row_q8_0(k, kflat, krow.data(), D);
                     float dot = 0.0f;
                     for (int64_t i = 0; i < D; i++) {
@@ -11987,6 +11999,7 @@ static void ggml_kvq_attn_f32(
                     }
                     float m = mask ? GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) ((const char *) mask->data
                         + kidx*mask->nb[0] + l*mask->nb[1] + s*mask->nb[3])) : 0.0f;
+                    GGML_ASSERT(kidx < n_kv); // gh #114: the tail scalar must stay inside the window
                     logit[kidx] = scale*dot + m;
                 }
 
@@ -12051,9 +12064,9 @@ static void ggml_kvq_attn_f32(
                 }
 
                 for (int64_t r = 0; r < n_tail; r++) {
-                    const int64_t vflat = ggml_kvq_row_index(v, r, g, s);
+                    const int64_t vflat = ggml_kvq_row_index(v, tail_lo + r, g, s); // live rows [tail_lo, tail_lo + n_tail)
                     ggml_kvq_attn_dequant_row_q8_0(v, vflat, vrow.data(), D);
-                    const float w = wsum[n_coarse + r]/den;
+                    const float w = wsum[n_coarse + tail_lo + r]/den; // gh #114: tail weight at nc + tail_lo + r
                     for (int64_t i = 0; i < D; i++) {
                         out[i] += w*vrow[i];
                     }

@@ -94,6 +94,7 @@ struct kvq_src {
     const char * k; int64_t k_nb1, k_nb2, k_nb3; // k_nb3, v_nb3: bytes from stream to stream
     const char * v; int64_t v_nb1, v_nb2, v_nb3;
     int  n_rows;
+    int  lo;      // gh #114: the view's first live row (frozen high pad); 0 for resident
     bool res;
 };
 
@@ -1197,10 +1198,19 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
     a.n_tiles_blk = a.rows_blk/KVQ_T;
     a.n_cblk   = a.n_chunk*a.n_cbpc;
-    a.n_tail   = k ? (int) k->ne[1] : 0;
+    // gh #114: under the TAIL_CAP flag the src[5] view is FIXED-capacity (ne[1] =
+    // the full tail capacity) and the live extent + the view's first live row are
+    // the op_params [13]/[14] scalars the store rewrites per ubatch; without the
+    // flag ne[1] is the live extent (the pre-scalar contract). Frozen tblk sizes
+    // the grid from the cap so the launch config is also reuse-stable; dead tail
+    // blocks exit before loading (kvq_precise's r1 = min(n_rows, ...)).
+    const bool tail_cap = (mode_raw & GGML_KVQ_TAIL_CAP) != 0;
+    a.n_tail   = k ? (tail_cap ? ggml_get_op_params_i32(dst, 13) : (int) k->ne[1]) : 0;
+    const int  tail_lo = tail_cap ? ggml_get_op_params_i32(dst, 14) : 0;
+    a.n_tblk   = k ? (tail_cap ? ((int) k->ne[1] + KVQ_PROWS - 1)/KVQ_PROWS
+                               : (a.n_tail + KVQ_PROWS - 1)/KVQ_PROWS) : 0;
     a.cap      = attn && rkv ? (int) rkv->ne[1] : 0;
     a.n_rblk   = (a.cap + KVQ_RROWS - 1)/KVQ_RROWS;
-    a.n_tblk   = (a.n_tail + KVQ_PROWS - 1)/KVQ_PROWS;
     a.n_part   = a.n_cblk + a.n_rblk + a.n_tblk;
     a.nwk      = kc ? (int) kc->ne[0] : 1;
     a.nwv      = attn && kc ? (no_vgain ? (int) vc->ne[0] : (int) vc->ne[0] - 1) : 1;
@@ -1310,6 +1320,7 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         src_res.k = (const char *) rkv->data; src_res.k_nb1 = rkv->nb[1]; src_res.k_nb2 = rkv->nb[2]; src_res.k_nb3 = 2*rkv->nb[3];
         src_res.v = (const char *) rkv->data + rkv->nb[3]; src_res.v_nb1 = rkv->nb[1]; src_res.v_nb2 = rkv->nb[2]; src_res.v_nb3 = 2*rkv->nb[3];
         src_res.n_rows = a.cap;
+        src_res.lo = 0;
         src_res.res = true;
     }
     kvq_src src_tail = {};
@@ -1318,8 +1329,11 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (attn) {
             src_tail.v = (const char *) v->data; src_tail.v_nb1 = v->nb[1]; src_tail.v_nb2 = v->nb[2]; src_tail.v_nb3 = v->nb[3];
         }
-        src_tail.n_rows = a.n_tail;
+        // gh #114: the live extent (op_params scalar under the TAIL_CAP flag);
+        // rows skip the view's frozen high pad (tail_lo)
+        src_tail.n_rows = a.n_tail + tail_lo;
         src_tail.res = false;
+        src_tail.lo  = tail_lo;
     }
 
     // one stream: the numbers of the host are the logical numbers of the stream, the kernels use the arguments as they are

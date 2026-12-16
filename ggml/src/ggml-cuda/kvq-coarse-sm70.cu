@@ -187,7 +187,10 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
             const int r = e % KVQ_T;
             mpre[k] = 0;
             if (a.mask && !a.mask_tail_only && l < a.L && tr + r < r1) {
-                mpre[k] = __half_as_ushort(a.mask[tr + r + l*a.mask_nb1]);
+                // gh #114: the frozen high pad of the fixed-capacity tail view
+                // reads mask row 0 (masked -inf in the published prefix)
+                const int64_t mr = tr + r < src.lo ? 0 : tr + r;
+                mpre[k] = __half_as_ushort(a.mask[mr + l*a.mask_nb1]);
             }
         }
     };
@@ -442,14 +445,22 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
     const kvq_args & a = kvq_view<KVQ_D, MS>(a0, blockIdx.z, a_v);
     const int tid  = threadIdx.x;
 
+    // gh #114: the fixed-capacity tail view keeps a frozen high pad (src.lo); the
+    // block exits before loading when it sits wholly in the pad
     const int r0 = bx*rows_blk;
-    const int r1 = min(src.n_rows, r0 + rows_blk);
+    const int r1 = min(src.n_rows + src.lo, r0 + rows_blk);
+    if (!RES && r0 + rows_blk <= src.lo) {
+        return;
+    }
 
     // tail rows masked for every position: an empty partial, no loads (the vendor early-out)
     if (!RES && a.mask && r0 < r1) {
         bool live = false;
         for (int e = tid; e < (r1 - r0)*a.L; e += NTH_P) {
-            const int64_t row = (a.mask_tail_only ? 0 : a.ncs) + r0 + e / a.L;
+            // gh #114: the frozen high pad reads mask row 0 (masked prefix)
+            const int64_t vr  = r0 + e / a.L;
+            const int64_t mr  = !a.mask_tail_only && vr < src.lo ? 0 : (a.mask_tail_only ? vr - src.lo : vr);
+            const int64_t row = (a.mask_tail_only ? 0 : a.ncs) + mr;
             live = live || __half2float(a.mask[row + (int64_t) (e % a.L)*a.mask_nb1]) != -INFINITY;
         }
         if (!__syncthreads_or(live)) { // HIP: proven in the fork (mmf.cuh:165 compiles under AMD_WMMA_AVAILABLE, CA-12 smoke)
@@ -534,7 +545,7 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
                     const int32_t idx = a.ridx[sr + g*a.ridx_nb1];
                     row = idx >= 0 && idx < a.ncs ? idx : -1;
                 } else {
-                    row = a.ncs + sr;
+                    row = a.ncs + src.lo + sr; // gh #114: the live window starts at the view's frozen offset
                 }
             }
             s_row[tid] = row;
@@ -558,10 +569,11 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
                     const float2 q2 = __half22float2(qp[i]);
                     dot += k2.x*q2.x + k2.y*q2.y;
                 }
+                // gh #114: the frozen high pad of the fixed-capacity view is masked
                 const float mk = a.mask && (!a.mask_tail_only || !RES)
-                    ? KVQ_LOG2E*__half2float(a.mask[(a.mask_tail_only ? row - a.ncs : row) + (n / a.n_rep)*a.mask_nb1])
+                    ? KVQ_LOG2E*__half2float(a.mask[(!RES && row - a.ncs < src.lo ? 0 : (a.mask_tail_only ? row - a.ncs : row)) + (n / a.n_rep)*a.mask_nb1])
                     : 0.0f;
-                x = dot*a.scale2 + mk;
+                x = !RES && a.mask == nullptr && row - a.ncs < src.lo ? -INFINITY : dot*a.scale2 + mk;
             }
             s_log[e] = x;
         }
