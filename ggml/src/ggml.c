@@ -6764,7 +6764,7 @@ struct ggml_tensor * ggml_kvq_attn(
     // #68 loopres: the alias operand set rides the reserved bits of mode; only
     // the plain ATTN base carries deltas (the score paths scan anchor codes).
     const bool loopres = (mode & GGML_KVQ_LOOPRES) != 0;
-    const int32_t lr_plane = loopres ? ((mode >> 10) & 0x3) : -1;
+    const int32_t lr_plane = loopres ? ((mode >> 10) & 0x3) : 0;
     GGML_ASSERT(!loopres || (lr_plane >= 0 && loopres_plane_k && loopres_plane_v && loopres_dtab));
 
     if (mask) {
