@@ -1010,6 +1010,13 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     // pinned host buffers, for the largest request of these parameters
     ggml_backend_synchronize(backend_cp.get());
     ggml_backend_synchronize(backend_bu.get());
+    // gh #121: the two-level scan gate (default OFF; phase-2 hook stubbed until
+    // the recall + token-period cells land)
+    scan_cfg = llama_kvq_scan_cfg::from_env();
+    if (scan_cfg.enabled) {
+        LLAMA_LOG_INFO("%s: two-level coarse scan enabled (top_m = %d; phase-2 kernel hook stubbed, selection runs host-side only)\n",
+                __func__, scan_cfg.top_m);
+    }
     buf_pin.reset();
     {
         const int64_t n_rows_st = 2*G*n_req(p.prefetch_n, p.max_batch)*n_str;

@@ -22,6 +22,7 @@
 #include "cp-async.cuh" // CP_ASYNC_AVAILABLE (NVIDIA-only, common.cuh:332) for the commit-group shim
 
 #include <algorithm>
+#include <cstdlib>
 
 #define KVQ_T        64          // rows per tile
 #define KVQ_WARPS    4
@@ -1309,6 +1310,22 @@ static void kvq_op_body(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int G  = a.G;
     const int nc = std::max(1, a.n_chunk);
     const size_t S = a.S; // one slice of every scratch buffer per stream (kvq_sview)
+
+    // gh #121: the two-level coarse scan phase-2 hook (STUB). The knob is read
+    // once per process; when it flips on, the exact coarse scan below must run
+    // only on the selected chunks (a device-side top-M gather over the phase-1
+    // chunk scores feeding a per-chunk id list that kvq_coarse/kvq_merge/
+    // kvq_combine/kvq_final consult), while kvq_final still normalizes over
+    // the exact partials of the scanned chunks. NOT wired: the merge-zeroing
+    // for unselected chunks, the combine skip, the final-region restriction
+    // and the selection-id scratch are pending the recall cell (exact-vs-full
+    // on real dumps, symmetrized KLD basis per #103) and the 127K x3
+    // token-period gate on the R9700. With the knob off, nothing changes.
+    static const bool two_level_scan = [] {
+        const char * e = getenv("LLAMA_KVQ_TWO_LEVEL_SCAN");
+        return e && e[0] != '0';
+    }();
+    GGML_UNUSED(two_level_scan);
 
     ggml_cuda_pool_alloc<float>    qtf_a(pool, (size_t) S*nc*G*N*KVQ_D);
     ggml_cuda_pool_alloc<float>    kmax_a(pool, (size_t) S*nc*G*(KVQ_D/WARP_SIZE)*N);
