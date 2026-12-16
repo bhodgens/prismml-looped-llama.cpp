@@ -829,17 +829,20 @@ static constexpr int kvq_precise_simt_threads() {
 template <int KVQ_D, int N, bool ATTN, bool SCORE, bool MS>
 static void kvq_launch_coarse_simt(const kvq_args & a, const int c0, const int n_chunk_launch, cudaStream_t stream) {
     if constexpr (N == 8) {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc, n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN), stream>>>(a, 0, 1, c0);
+                smem, stream>>>(a, 0, 1, c0);
     } else if constexpr (KVQ_D == 128 && N % 16 == 0) {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 16>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc*(N/16), n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 16>(a, ATTN), stream>>>(a, 0, N/16, c0);
+                smem, stream>>>(a, 0, N/16, c0);
     } else {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc*(N/8), n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN), stream>>>(a, 0, N/8, c0);
+                smem, stream>>>(a, 0, N/8, c0);
     }
 }
 
@@ -850,8 +853,9 @@ static void kvq_launch_precise_simt(const kvq_args & a, const kvq_src & src, con
     }
     constexpr int NTH_P = kvq_precise_simt_threads<KVQ_D, N>();
     constexpr int TILE  = kvq_precise_simt_tile<KVQ_D, N>();
-    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS>>();
-    kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, kvq_precise_simt_smem<KVQ_D, N, TILE>(), stream>>>(a, src, part0, rows_blk);
+    constexpr size_t smem = kvq_precise_simt_smem<KVQ_D, N, TILE>();
+    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS>>(smem);
+    kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, smem, stream>>>(a, src, part0, rows_blk);
 }
 
 // KVQ_SIMT_TIMING=1: cudaEvent split of the coarse vs precise launch groups per call, printed to
