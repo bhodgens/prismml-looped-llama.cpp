@@ -969,6 +969,15 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   509/509 tok/s - monotonic, plateaus at 2048+, no crossover signature. Verdict:
   dispatch already optimal on gfx1201, no tuning table needed; operators get
   ~13% decode by raising -ub above the 512 default. Posted on #116.
+  ROUND 9 (llama-server fix, d653e2438c on main): tile tensors bound to their
+  split buffers (tensor->buffer set - init_tensor callback does not do it) AND
+  issue_base tile uploads re-sourced from the staging mirror (they were a
+  self-referencing H2D copy from the device base, never carrying refreshed
+  rows). VERIFIED on R9700 (job 421): llama-server tiles-ON starts, serves 4/4
+  coherent generations, stays alive, no abort/ROCm error. CAMPAIGN COMPLETE:
+  tiles-ON clean on cli + server, both 3090/CUDA and R9700/ROCm. #116 ready to
+  close. Remaining optional: the upstream rebase (1473 commits, biggest perf
+  win) and #18411 upstream tracking.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
