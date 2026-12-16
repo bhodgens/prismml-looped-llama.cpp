@@ -958,9 +958,13 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   strides at publish, sink decode through staging). VERIFIED on the 3090:
   repro rc=0, published 2 chunks, tile_rows = 1,049,040 - first
   publish-boundary crossing with tiles ON anywhere. GO for the tile path on
-  CUDA/sm_86. R9700: re-check gfx1201 behavior on current driver with these
-  fixes - earlier borg faults were plausibly this same overflow surfacing as
-  async ROCm errors. Main = 0a027105f.
+  CUDA/sm_86. R9700 re-check CONFIRMED (job 417, 0a027105f): tiles-ON repro
+  that died at 0.3-0.5 min on every pre-fix run now exits rc=0, no ROCm error,
+  publish fired (2 chunks, 16384 rows), tile refresh decoded, generation
+  complete. The borg async faults WERE this publish OOB surfacing via the ROCm
+  async error path. Tiles-ON is clean on BOTH vendors (3090 sm_86 + R9700
+  gfx1201) for the cli path. Remaining: llama-server split-alloc tensor->buffer
+  issues (round 7); gate-default decision can be revisited. Main = 0a027105f.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
