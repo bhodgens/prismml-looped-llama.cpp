@@ -832,7 +832,21 @@ void llama_context::kvq_store_init() {
 
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k0->buffer));
     if (!llama_graph_kvq_eligible(cparams, model.hparams, dev)) {
-        LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense\n", __func__);
+    // debug aid (#125): the two dev arms below are the only sub-checks without
+    // their own warn - print the decisive fields at the refusal point too
+    ggml_backend_dev_t dev_dbg = dev;
+    LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense - "
+            "enabled=%d tier=%d loop_passes=%d loopres_planes=%d loopres_bits=%d/%d bits=%d/%d "
+            "head_dim=%u n_seq_max=%u fa=%d causal=%d dev=%s dev_type=%d kvq_attn=%d\n",
+            __func__, (int) cparams.kvq.enabled, (int) cparams.kvq.tier,
+            (int) cparams.loop_passes, (int) cparams.kvq.loopres_planes,
+            (int) cparams.kvq.loopres_bits_k, (int) cparams.kvq.loopres_bits_v,
+            (int) cparams.kvq.bits_k, (int) cparams.kvq.bits_v,
+            model.hparams.n_embd_head_k(), (unsigned) cparams.n_seq_max,
+            (int) cparams.flash_attn, (int) cparams.causal_attn,
+            dev_dbg ? ggml_backend_dev_name(dev_dbg) : "(null)",
+            dev_dbg ? (int) ggml_backend_dev_type(dev_dbg) : -1,
+            dev_dbg ? (int) ggml_backend_dev_supports_kvq_attn(dev_dbg) : -1);
         return;
     }
 
