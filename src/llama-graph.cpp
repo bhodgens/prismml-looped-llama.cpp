@@ -79,20 +79,24 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
                               ggml_backend_dev_t dev) {
     // default-OFF doctrine: no flag, no kvq anywhere
     if (!cparams.kvq.enabled) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: kvq.enabled false\n", __func__);
         return false;
     }
 
     // CA-29: the store integration landed both tiers (03 VRAM, 04 host)
     if (cparams.kvq.tier != LLAMA_KVQ_TIER_VRAM && cparams.kvq.tier != LLAMA_KVQ_TIER_HOST) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: tier %d not VRAM/HOST\n", __func__, cparams.kvq.tier);
         return false;
     }
 
     // env kill-switch (getenv presence, LLAMA_ATTN_POS_MASK_DISABLE pattern)
     if (getenv("LLAMA_KVQ_DISABLE") != nullptr) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: LLAMA_KVQ_DISABLE set\n", __func__);
         return false;
     }
 
     if (!cparams.flash_attn) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: flash_attn off\n", __func__);
         return false;
     }
 
