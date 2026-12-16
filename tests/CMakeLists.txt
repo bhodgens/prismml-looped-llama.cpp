@@ -626,6 +626,13 @@ llama_build_and_test(test-kvq-store.cpp ../src/llama-kvq-pool.cpp
     LABEL kvq LINK llama-common)
 target_include_directories(test-kvq-store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# gh #121: two-level coarse selection striping - CPU prototype unit tests
+# (fixture-level simulation of the reduction shape + recall; header-only
+# proto, no GPU, follows the test-kvq-autobits.cpp pattern)
+llama_build_and_test(test-kvq-stripe-proto.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-stripe-proto PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # issue #83: the auto-bits quality-at-budget controller - policy unit tests on
 # injected stat sequences; CPU-only, header-only under test
 llama_build_and_test(test-kvq-autobits.cpp
