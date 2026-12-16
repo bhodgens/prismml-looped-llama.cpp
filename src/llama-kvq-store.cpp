@@ -1055,15 +1055,18 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     // one device buffer per stream carries K, V and the gains of every layer.
     // Allocation failure degrades to the packed path (G9), never fatal: the op runs
     // the proven packed resident scan without the tiles.
-    // C3b gate: the OOB that forced tiles off (gh #67 round 3 NO-GO) is fixed
-    // by the in-bounds layout (gains inside the tk16 plane, V rows in tv16,
-    // device tiles with a staging mirror). Tiles default ON; the env var stays
-    // as the A/B kill-switch (LLAMA_KVQ_F16_TILES=0 runs the packed scan).
+    // C3b gate: tiles default OFF. The in-bounds layout (gains inside the
+    // tk16 plane, V rows in tv16, device tiles with a staging mirror) fixed
+    // the round-3 OOB, but tile buffer ALLOCATION alone trips the ROCm
+    // publish-upload fault on gfx1201 (gh #116 CA-72, rocm-systems #18411).
+    // Opt-in via LLAMA_KVQ_F16_TILES=1 until that driver defect is fixed.
     cap16 = cap_tot + 1;
     {
         const char * env = getenv("LLAMA_KVQ_F16_TILES");
-        if (env && env[0] == '0') {
-            cap16 = 0;
+        if (env && env[0] == '1') {
+            cap16 = cap16;  // explicit opt-in: tiles stay on
+        } else {
+            cap16 = 0;      // default OFF: packed resident scan (ROCm alloc fault, gh #116)
         }
     }
     if (cap16 == 0) {
