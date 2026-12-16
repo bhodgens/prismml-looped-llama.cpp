@@ -1886,7 +1886,9 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
+#if GGML_MAX_SRC < 13
+        /*.padding      =*/ { 0 }, // field only exists while the 13th src slot is unused
+#endif
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
