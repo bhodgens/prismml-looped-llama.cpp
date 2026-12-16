@@ -132,10 +132,13 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
 
     // CPU serves the reference forward in tests only, never llama runtime
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: dev null or CPU (dev=%s)\n", __func__,
+                dev ? ggml_backend_dev_name(dev) : "(null)");
         return false;
     }
 
     if (!ggml_backend_dev_supports_kvq_attn(dev)) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: dev %s lacks kvq_attn support\n", __func__, ggml_backend_dev_name(dev));
         return false;
     }
 
