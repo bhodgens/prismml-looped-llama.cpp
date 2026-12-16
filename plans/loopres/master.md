@@ -60,3 +60,16 @@ W3  04-gate-cells           engine-path band re-run at 128K (criterion 3, sim
 | 02-cache-surface | COMPLETE (salvaged) | 20ad6aa9b | wave-2 child died mid-edit (provider outage + fd exhaustion); parent completed hparams field + EMC1 struct hoist, verified build + 287/287 + ctest 10/10 before commit |
 | 03-kernel-double-read | COMPLETE | 8c7e86ec4 + 35f3641329 + eaf0a4b177 | parent verified build + 295/295 (T24 caught 2 real kernel defects in authoring); GPU-compile verify DONE on 3090 sm_86 via jobd (2 real compile breaks found+fixed: ggml.c padding init vs MAX_SRC=13, uint4->uint2 smem cast); on-device test-kvq-store 291/291 (T18 bench-skip variant accounts for vs-Mac 295); sm_70 numerics still ride the sm_70-codegen objects compiled in this same build |
 | 04-gate-cells | IN PROGRESS -> engagement FIXED (#125, chain 030c2eb8c6/4ef3f4f877/40c3b05d4e, all pushed) | probe B -ngl 999: store enabled tier=host, 6x looped graph builds, clean decode; 291/291 on-device + Mac 295/295 + ctest 10/10 parent-verified | gate cells NEXT as jobd jobs at -ngl 999 (engagement impossible at -ngl 99 on the 114-layer hybrid: 4 attn layers CPU-resident) |
+
+## Wave-3 outcome (2026-12-17)
+
+- GPU verify: GREEN (build + 291/291 + parity dump live + criterion-4 A/B wash
+  at 8192 ctx: pp wash, gen 34.1 vs 34.7 = -1.7%).
+- Engagement: PROVEN at -sm none -ngl 999 single-device (store enabled
+  tier=host, delta mirrors staged). Engagement requires single-device attn;
+  multi-GPU split refuses by contract.
+- Gate cells (band re-run, LCB arm): BLOCKED by the kvq-store decode hang -
+  store enabled + dense graph hangs at 32K (pages=4) and 128K (pages=16);
+  8K (pages=1) decodes fine. Multi-page publish/residency cycle at the decode
+  boundary is the trigger (refined #113). Filed/comments on #125.
+- NOT loopres-specific: OFF arm (plain --kvq packed store) hangs identically.
