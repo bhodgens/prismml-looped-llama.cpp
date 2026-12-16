@@ -937,6 +937,16 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   upgrade past 7.2.1 on borg. The tile implementation itself (layout, gate,
   ordering, invariants) is verified and ready for when the environment is
   fixed.
+  ROUND 7 (job 351 + manual server cells): ROCm upgraded to 7.2.4 (sibling
+  agent) - fault REPRODUCES on 7.2.4; the "behind the 7.2.10 fix" hypothesis
+  is dead. llama-server tiles-ON dies on the FIRST decode request (tensor_set
+  "tensor buffer not set" - the split-alloc never links tensor->buffer); with
+  a manual ->buffer link it instead dies with heap corruption in the refresh
+  path (malloc_consolidate invalid chunk). The split refactor is not
+  production-viable; reverted borg clone to 72596cb7d single-buffer (best
+  behavior: cli completes all work, dies only post-generation). Usable
+  posture until the environment changes: llama-cli tiles-ON (work completes)
+  or tiles OFF for servers/exit-sensitive workloads.
   ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
   enter args only while uploads are complete) pushed survival from 0.3-0.5 min
   to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
