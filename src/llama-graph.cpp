@@ -101,11 +101,13 @@ bool llama_graph_kvq_eligible(const llama_cparams & cparams,
     }
 
     if (!cparams.causal_attn) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: causal_attn false\n", __func__);
         return false;
     }
 
     // OQ4: hard-refuse multi-seq
     if (cparams.n_seq_max != 1) {
+        LLAMA_LOG_WARN("%s: kvq eligibility: n_seq_max %u != 1\n", __func__, cparams.n_seq_max);
         return false;
     }
 
