@@ -317,7 +317,7 @@ struct llama_kvq_store::worker {
     std::condition_variable cv_job;
     std::condition_variable cv_done;
     std::deque<layer *>     jobs;
-    bool                    pub_job = false; // gh #64: an async publish waits in the queue
+    bool                    pub_job = false; // gh #120: an async publish takes the worker between jobs
     bool                    stop = false;
     std::thread             th;
 
@@ -337,9 +337,11 @@ struct llama_kvq_store::worker {
         std::unique_lock<std::mutex> lk(m);
         while (true) {
             cv_job.wait(lk, [&]() { return stop || !jobs.empty() || pub_job; });
-            // the publish waits in the queue behind the prefetch jobs of the round
-            // that armed it: same worker, no concurrency with the join paths
-            if (pub_job && jobs.empty()) {
+            // the publish takes the worker between prefetch jobs (gh #120): the
+            // decode thread never joins it - the worker fits, uploads and applies
+            // (finish_publish) alone, then goes idle; the boundary joins below
+            // only wait for that to settle
+            if (pub_job) {
                 if (stop) {
                     return; // a publish queued at teardown drops, nobody joins it
                 }
@@ -347,12 +349,17 @@ struct llama_kvq_store::worker {
                 lk.unlock();
                 st.publish_fit_range(st.pub_fit_n,
                         st.pub_prof ? st.pub_ph.data() : nullptr, st.pub_prof, st.pub_fit_ok);
-                const bool ok = st.pub_fit_ok.load(std::memory_order_relaxed);
+                if (st.pub_fit_ok.load(std::memory_order_relaxed)) {
+                    st.finish_publish(st.pub_bound, st.pub_n,
+                            st.pub_prof ? st.pub_ph.data() : nullptr, st.pub_prof, st.pub_t0, st.pub_fit_n);
+                } else {
+                    LLAMA_LOG_WARN("%s: the async publish fit failed, staying precise\n", "publish_fit_range");
+                }
                 {
                     std::lock_guard<std::mutex> lk2(st.pub_m);
-                    st.pub_state.store(ok ? 2 : 3, std::memory_order_release);
+                    st.pub_state.store(0, std::memory_order_release);
                 }
-                st.pub_cv.notify_all(); // the decode thread applies it in join_publish
+                st.pub_cv.notify_all(); // the boundary joins wait on idle
                 lk.lock();
                 continue;
             }
@@ -403,7 +410,7 @@ struct llama_kvq_store::worker {
         cv_job.notify_one();
     }
 
-    // gh #64: an async publish fit queued behind the prefetch jobs
+    // gh #120: the async publish (default ON) takes the worker between jobs
     void submit_publish() {
         {
             std::lock_guard<std::mutex> lk(m);
@@ -782,8 +789,16 @@ llama_kvq_store::~llama_kvq_store() {
             (long long) stat_tile_rows, (long long) stat_tile_stale);
     LLAMA_LOG_INFO("%s: adaptive stats: chunks_refitted=%lld bms_gate_on=%lld bms_gate_off=%lld\n",
             __func__, (long long) stat_refit, (long long) stat_bms_on, (long long) stat_bms_off);
-    // kvq auto bits (issue #83): the controller schedule of the session, one line
+    // kvq auto bits (issue #83): the controller schedule of the session, one line.
+    // gh #120: the async default moves the controller decision to the worker
+    // snapshot (pub_auto_st); merge its counters into the live state for the line
     if (auto_on) {
+        if (!kvq_test_sync_publish()) {
+            std::lock_guard<std::mutex> lk(pub_m);
+            auto_st.raises += pub_auto_st.raises;
+            auto_st.lowers += pub_auto_st.lowers;
+            auto_st.holds  += pub_auto_st.holds;
+        }
         LLAMA_LOG_INFO("%s: auto-bits stats: obs=%lld raises=%lld lowers=%lld holds=%lld final K=%d V=%d (cap K%d/V%d)\n",
                 __func__, (long long) stat_auto_obs, (long long) auto_st.raises,
                 (long long) auto_st.lowers, (long long) auto_st.holds,
@@ -2195,10 +2210,10 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
         return; // no ring, or the window wraps: everything stays precise
     }
     if (pub_state.load(std::memory_order_acquire) != 0) {
-        if (pub_state.load(std::memory_order_relaxed) == 1) {
-            return; // still fitting on the worker: new rows ride the precise tail (gh #64)
-        }
-        join_publish(); // a finished publish: apply / clear it before extending
+        // gh #120: never join in poll - while a publish is on the worker the new
+        // rows ride the precise tail (fetch_state reads the old n_coarse); the
+        // next boundary picks the extension up after the worker goes idle
+        return;
     }
     const int32_t bound = kvq_test_publish_boundary(ub_lo[0], n_crow);
     if (bound <= q.n_coarse || bound > n_rows_) {
@@ -2236,12 +2251,15 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     }
 
     const int32_t n_work = (int32_t) layers.size()*G*2; // (layer, head, K/V) fit units
-    const bool    asy    = getenv("LLAMA_KVQ_ASYNC_PUBLISH") != nullptr && work;
+    // gh #120: async publish is the default; LLAMA_KVQ_SYNC_PUBLISH pins the old
+    // decode-thread path (fit + uploads + apply inline in poll) as the A/B escape
+    const bool asy = !kvq_test_sync_publish() && work;
     if (asy) {
         // gh #64 async handoff: the rows are in the pages (synchronous above); the
-        // fit + upload + n_coarse bump run on the worker, poll just signals. Until
-        // the join, the unpublished rows ride the precise tail window (fetch_state
-        // reads the old n_coarse): never half-published pages.
+        // fit + upload + n_coarse bump run on the worker, poll just signals. The
+        // worker applies the publish itself (gh #120): poll never joins. Until
+        // the worker goes idle, the unpublished rows ride the precise tail window
+        // (fetch_state reads the old n_coarse): never half-published pages.
         pub_seq   = seq;
         pub_bound = bound;
         pub_n     = c1 - c0;
@@ -2250,8 +2268,12 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
         pub_fit_ok.store(true);
         pub_fit_n = kvq_test_fit_threads(n_work);
         pub_t0 = t0;
-        pub_state.store(1, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(pub_m);
+        {   // the handoff: seed the worker-owned controller state from the live
+            // auto_st under pub_m (decode thread wrote it), then arm
+            std::lock_guard<std::mutex> lk(pub_m);
+            pub_auto_st = auto_st;
+            pub_state.store(1, std::memory_order_release);
+        }
         work->submit_publish();
         return;
     }
@@ -2427,37 +2449,41 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
     // kvq auto bits (issue #83): one controller decision per publish event,
     // off the frob mean of the event's fit units. The bits decided here apply
     // to the SUBSEQUENT chunks (the event's chunks were fitted already).
+    // gh #120: the decision runs on the worker lane in async mode - it reads
+    // and mutates the worker-owned snapshot pub_auto_st (seeded from the
+    // decode-thread EWMA at the handoff, merged back at teardown stats);
+    // the sync path keeps the live auto_st as before, one code path both ways
     if (auto_on) {
         stat_auto_obs++;
         const double frob = frob_n > 0 ? frob_acc/frob_n : -1.0;
         frob_acc = 0.0;
         frob_n   = 0;
-        const llama_kvq_auto_dec d = llama_kvq_auto_decide(auto_cfg, auto_st, frob,
-                auto_st.margin, auto_st.gap, auto_st.margin_seen, auto_st.gap_seen);
+        // decide() mutates its state argument: in async mode that must not be the
+        // decode-thread-owned auto_st (observe_margin races it) - work on the
+        // worker-owned snapshot seeded at the handoff
+        llama_kvq_auto_state & cst = kvq_test_sync_publish() ? auto_st : pub_auto_st;
+        const llama_kvq_auto_dec d = llama_kvq_auto_decide(auto_cfg, cst, frob,
+                cst.margin, cst.gap, cst.margin_seen, cst.gap_seen);
         fit_k = d.k;
         fit_v = d.v;
         char buf[256];
-        llama_kvq_auto_format(buf, sizeof(buf), d, auto_st, frob, bound/n_crow);
+        llama_kvq_auto_format(buf, sizeof(buf), d, cst, frob, bound/n_crow);
         LLAMA_LOG_INFO("%s\n", buf);
     }
 }
 
-// decode thread: wait for the worker's publish and apply it
+// the boundary joins (set_n_coarse / release_from / teardown): wait for the
+// worker publish to settle. gh #120: the worker applies its own publish
+// (finish_publish on the worker lane), so a join never runs fit work or
+// uploads on the decode thread - it only waits for pub_state to go idle.
+// Never called from poll(): a late publish cannot corrupt placement, the
+// graphs keep reading the old n_coarse until the worker's atomic bump.
 void llama_kvq_store::join_publish() {
     if (pub_state.load(std::memory_order_acquire) == 0) {
         return;
     }
     std::unique_lock<std::mutex> lk(pub_m);
-    pub_cv.wait(lk, [&]() { return pub_state.load(std::memory_order_acquire) != 1; });
-    const int32_t st = pub_state.load(std::memory_order_relaxed);
-    pub_state.store(0, std::memory_order_relaxed);
-    lk.unlock();
-    if (st == 2) {
-        finish_publish(pub_bound, pub_n, pub_prof ? pub_ph.data() : nullptr, pub_prof, pub_t0, pub_fit_n);
-    } else {
-        LLAMA_LOG_WARN("%s: the async publish fit failed, staying precise\n", __func__);
-    }
-    pub_pages.clear();
+    pub_cv.wait(lk, [&]() { return pub_state.load(std::memory_order_acquire) == 0; });
 }
 
 llama_kvq_store::layer_seq & llama_kvq_store::ls(int32_t s, const layer & l) {
