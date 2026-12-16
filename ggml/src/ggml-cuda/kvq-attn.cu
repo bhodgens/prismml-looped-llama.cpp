@@ -137,7 +137,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
     uint32_t * s_st   = (uint32_t *) (s_red + 2*KVQ_WARPS*N);   // [NBUF][ld_st]
     half     * s_mask = (half *) (s_st + KVQ_NBUF*ld_st);       // [NBUF][L][T]
     uint4    * s_dkp  = (uint4 *) (s_mask + KVQ_NBUF*a.L*KVQ_T); // [D/2] loopres delta K fields
-    uint2    * s_dvfld = s_dkp + KVQ_D/2;                       // [D] loopres delta V fields
+    uint2    * s_dvfld = (uint2 *) (s_dkp + KVQ_D/2);            // [D] loopres delta V fields (cast across the uint4 array)
 
     const int nwv_load = a.no_vgain ? a.nwv : a.nwv + 1;
     auto stage = [&](const int64_t tr, const int buf) {
