@@ -142,6 +142,9 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
+        // rs_replay: spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
+        const int64_t n_pend = n_rs_seq + 1;
+
         const uint32_t n_rows   = mem_size * (1 + n_rs_seq);
         // ARC-LAB replay: S needs plane 0 (base) and plane 1 (record banks) only; the conv state keeps all its planes
         const uint32_t n_rows_s = rpl ? mem_size * 2 : n_rows;
@@ -262,7 +265,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         // values (0*NaN = NaN). Memset the removed sequence's rows across all snapshot planes at
         // the request-erase boundary. Without this, a walled generation (blown GDN state) poisons
         // every later request with a byte-identical degenerate stream, independent of its prompt.
-        if (!hparams.no_alloc && !is_empty()) {
+        if (!ctxs_bufs.no_alloc && !is_empty()) {
             const uint32_t n_planes = 1 + n_rs_seq;
 
             auto zero_cell_rows = [&](uint32_t cell) {
@@ -952,7 +955,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
-        state_write_data(io, {});
+        state_write_data(io, {}, {}, 0, 0);
         return;
     }
 
@@ -1094,7 +1097,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         // generation's NaN speculation state) is live garbage that the next rollback read (set_rs_idx(k)
         // on a speculative reject) would pull into the graph, poisoning logits to NaN for the whole new
         // request. Zero the un-restored planes after every successful read.
-        if (!hparams.no_alloc) {
+        if (!ctxs_bufs.no_alloc) {
             for (size_t il = 0; il < r_l.size(); ++il) {
                 if (r_l[il] != nullptr) {
                     const size_t rb = ggml_row_size(r_l[il]->type, hparams.n_embd_r());

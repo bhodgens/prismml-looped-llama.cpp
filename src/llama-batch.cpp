@@ -985,7 +985,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
                 // same state as a fresh block (clear keeps the capacity)
                 udata->token.clear(); udata->embd.clear(); udata->embd_state.clear(); udata->pos.clear();
                 udata->n_seq_id.clear(); udata->seq_id.clear(); udata->seq_id_unq.clear(); udata->seq_idx.clear();
-                udata->output.clear(); udata->type.clear(); udata->batch_idxs.clear(); udata->decision_order.clear();
+                udata->output.clear(); udata->type.clear(); udata->batch_idxs.clear();
                 udata->seq_id_data.clear();
                 break;
             }

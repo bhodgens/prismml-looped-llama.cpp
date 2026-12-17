@@ -1765,6 +1765,12 @@ struct llama_model_dflash : public llama_model_base {
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
 
+    // DFlash2 selector lattice, run by the base layer of DFlash2 drafts
+    static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens);
+
+    // LiliCorr candidate scores, run by the base layer of LiliCorr drafts
+    static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model, ggml_tensor * tok_embd, ggml_tensor * anchors);
+
     // DSpark block input from mask_embd, run by the base layers and the Mistral Large 4 graph
     static ggml_tensor * build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens);
 

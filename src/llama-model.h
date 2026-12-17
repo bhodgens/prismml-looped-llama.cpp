@@ -1085,6 +1085,8 @@ struct llama_model {
 
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
+    // string-array GGUF metadata keys (llama_model_meta_arr_* API)
+    std::unordered_map<std::string, std::vector<std::string>> gguf_kv_arr;
 
 
     // list of devices used in this model

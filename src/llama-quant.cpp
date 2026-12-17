@@ -486,12 +486,10 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
 
 // incompatible tensor shapes are handled here - fallback to a compatible type
 static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
+    ggml_type return_type = target_type;
+
     const int64_t ncols = t->ne[0];
     const int64_t qk_k = ggml_blck_size(target_type);
-    if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
-    ++qs.n_fallback;
-    LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
-        t->name, ncols, qk_k, ggml_type_name(target_type));
 
     if (ncols % qk_k != 0) { // this tensor's shape is incompatible with this quant
         LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
@@ -542,9 +540,7 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
         }
         LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(return_type));
     }
-    LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(fallback_type));
-
-    return fallback_type;
+    return return_type;
 }
 
 static double bits_per_weight(ggml_type t) {
@@ -3204,7 +3200,6 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0: return GGML_TYPE_Q1_0;
         case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
         case LLAMA_FTYPE_MOSTLY_PQ2_0: return GGML_TYPE_PQ2_0;
-        case LLAMA_FTYPE_MOSTLY_PTQ1_0: return GGML_TYPE_PTQ1_0;
         case LLAMA_FTYPE_MOSTLY_PQ1_0:  return GGML_TYPE_PQ1_0;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;

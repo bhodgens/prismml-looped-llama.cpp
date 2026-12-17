@@ -216,6 +216,10 @@ public:
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
 
+    bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const;
+    uint32_t get_rs_rep(int i) const;
+
     int32_t s_copy(int i) const;
 
     // ARC-LAB GDN replay (see llama_memory_recurrent::rpl)

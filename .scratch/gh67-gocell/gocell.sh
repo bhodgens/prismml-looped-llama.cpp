@@ -34,8 +34,8 @@ run_arm() {
   local arm=$1 pfile=$2 ctx=$3 log=$4 rc
   wait_clean || true
   if [ "$arm" = tile ]; then export LLAMA_KVQ_F16_TILES=1; else unset LLAMA_KVQ_F16_TILES || true; fi
-  timeout 7200 "$BIN" -m "$M" -f "$pfile" -c "$ctx" -ngl 99 -fa on \
-    --temp 0 -n 256 --kvq -v </dev/null >"$log.out" 2>"$log.log"
+  timeout 7200 "$BIN" -m "$M" -f "$pfile" -c "$ctx" -ngl 999 -fa on \
+    --temp 0 -n 256 --kvq -v -ngl 999 </dev/null >"$log.out" 2>"$log.log"
   rc=$?
   echo "RUN $arm ctx=$ctx rc=$rc $(basename $log)"
   grep -aoE '\[ Prompt: [0-9.]+ t/s \| Generation: [0-9.]+ t/s \]' "$log.out" | tail -1
@@ -65,8 +65,8 @@ echo "=== optional nmse spot cell (KVQ_HIP_F16_TILES_PROVEN runtime probe) ==="
 if [ -x /home/caimlas/git/kvq-gh67-wt/wmma-cal-gfx1201 ]; then
   wait_clean || true
   export LLAMA_KVQ_F16_TILES=1
-  timeout 3600 "$BIN" -m "$M" -f "$P31" -c 33536 -ngl 99 -fa on \
-    --temp 0 -n 8 --kvq -v </dev/null >"$OUT/nmse-spot.out" 2>"$OUT/nmse-spot.log"
+  timeout 3600 "$BIN" -m "$M" -f "$P31" -c 33536 -ngl 999 -fa on \
+    --temp 0 -n 8 --kvq -v -ngl 999 </dev/null >"$OUT/nmse-spot.out" 2>"$OUT/nmse-spot.log"
   echo "NMSE_SPOT_RC=$?"
   grep -aE 'store enabled|published|GGML_ASSERT|Illegal' "$OUT/nmse-spot.log" | tail -4
   unset LLAMA_KVQ_F16_TILES || true

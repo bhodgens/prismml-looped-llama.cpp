@@ -879,6 +879,9 @@ public:
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_k_rot_swa = nullptr;
 
+    // dspark draft blocks: swa mask converted to the [n_kv, n_batch/n_stream, 1, n_stream] block-major layout
+    ggml_tensor * self_kq_mask_swa_cnv = nullptr;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -1721,7 +1724,9 @@ struct llm_graph_context {
             ggml_tensor * kpos = nullptr,  // posmask: I32 [n_kv] (nullptr = dense mask path)
             ggml_tensor * qpos = nullptr,  // posmask: I32 [n_tps]
                 int32_t   n_window = 0,
-            ggml_backend_dev_t pm_dev = nullptr) const; // posmask C3b: cache device for the op probe
+            ggml_backend_dev_t pm_dev = nullptr, // posmask C3b: cache device for the op probe
+            ggml_tensor * k_scale = nullptr,
+            ggml_tensor * v_scale = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

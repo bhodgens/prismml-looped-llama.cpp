@@ -910,7 +910,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 
     if (cparams.auto_fcdw) {
-        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw, true);
         cparams.auto_fcdw = false;
     }
 }
@@ -960,7 +960,7 @@ void llama_context::kvq_store_init() {
     kvq_store.reset();
     kvq_kv = nullptr;
 
-    if (!cparams.kvq.enabled || !memory || model.hparams.no_alloc) {
+    if (!cparams.kvq.enabled || !memory || model.no_alloc()) {
         return; // no_alloc: the fit-params probe builds throwaway contexts
     }
 
@@ -1054,6 +1054,75 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
     }
 }
 
+float * llama_context::get_embeddings_span(int32_t span) {
+    auto it = embd_span.find(span);
+    if (it == embd_span.end()) {
+        return nullptr;
+    }
+
+    return it->second.data();
+}
+
+void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span) {
+    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd_span);
+    GGML_ASSERT(backend_embd != nullptr);
+
+    const auto spans = llama_ubatch_get_spans(ubatch);
+    GGML_ASSERT((int64_t) spans.size() <= t_embd_span->ne[1]);
+
+    const size_t n_row = t_embd_span->ne[0];
+    for (size_t s = 0; s < spans.size(); ++s) {
+        auto & out = embd_span[spans[s].id];
+        out.resize(n_row);
+        ggml_backend_tensor_get_async(backend_embd, t_embd_span, out.data(), s*n_row*sizeof(float), n_row*sizeof(float));
+    }
+}
+
+void llama_context::sched_sync_family() {
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        ggml_backend_sched_synchronize(root->sched.get());
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            ggml_backend_sched_synchronize(child->sched.get());
+        }
+    }
+}
+
+std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
+    std::vector<std::pair<ggml_backend_t, size_t>> res;
+
+    const std::vector<ggml_backend_t> backends = moe_cache->borrow_backends();
+    if (backends.empty()) {
+        return res;
+    }
+
+    // a decode step (one token per sequence) must be a small ubatch
+    const uint32_t n_tokens = moe_cache->borrow_n_tokens();
+    if (n_tokens == 0) {
+        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: every ubatch copies the host experts to the device\n", __func__);
+        return res;
+    }
+    if (std::min(cparams.n_ctx, cparams.n_ubatch) <= n_tokens || cparams.n_seq_max > n_tokens) {
+        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: needs n_ubatch > %u and n_seq_max <= %u\n", __func__, n_tokens, n_tokens);
+        return res;
+    }
+
+    // the buffers of the new scheduler are still empty, so this reserve gives the size that the small ubatches need
+    // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
+    const uint32_t n_seqs     = cparams.n_seq_max;
+    const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx)) {
+        LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
+        return res;
+    }
+    for (ggml_backend_t backend : backends) {
+        res.emplace_back(backend, (size_t) ((uint64_t) ggml_backend_sched_get_buffer_size(sched.get(), backend)*n_tokens/n_measured));
+    }
+    return res;
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1091,11 +1160,7 @@ void llama_context::sched_reserve() {
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
     const bool sched_created = !sched;
 
-    sched_new({
-        /*.max_nodes  =*/ max_nodes,
-        /*.parallel   =*/ cparams.pipeline_parallel,
-        /*.op_offload =*/ cparams.op_offload,
-    });
+    sched_new(max_nodes, cparams.pipeline_parallel);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -1141,11 +1206,7 @@ void llama_context::sched_reserve() {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
-                sched_new({
-                    /*.max_nodes  =*/ max_nodes,
-                    /*.parallel   =*/ false,
-                    /*.op_offload =*/ cparams.op_offload,
-                });
+                sched_new(max_nodes, false);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -4394,7 +4455,7 @@ public:
                 ggml_backend_tensor_set(rinfo.tensor, tmp.data(), rinfo.offset, rinfo.size);
                 continue;
             }
-            ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+            ggml_backend_tensor_set(rinfo.tensor, base_ptr + rinfo.data_offset, rinfo.offset, rinfo.size);
         }
 
         std::vector<ggml_tensor *> tensors;
@@ -5501,6 +5562,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.path_kv_mean_center         =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
+        /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kvq_enabled                 =*/ 0,
         /*.kvq_tier                    =*/ 2,    // LLAMA_KVQ_TIER_HOST
         /*.kvq_bits_k                  =*/ 2,
@@ -5519,8 +5581,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
-        /*.sampler                     =*/ nullptr,
-        /*.n_sampler                   =*/ 0,
+        /*.samplers                    =*/ nullptr,
+        /*.n_samplers                  =*/ 0,
         /*.ctx_other                   =*/ nullptr,
     };
 

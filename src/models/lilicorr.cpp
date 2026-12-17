@@ -73,7 +73,7 @@ void llama_model_dflash::load_tensors_lilicorr() {
     load_tensors_dflash2_conv();
 }
 
-static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model,
+void llama_model_dflash::build_lilicorr_scores(llm_graph_context & g, const llama_model & model,
         ggml_tensor * tok_embd, ggml_tensor * anchors) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;

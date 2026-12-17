@@ -1679,9 +1679,10 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
 }
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {
+    // the rules are a shared const object: a clone owns a deep copy, so the stack elements can be redirected into it
     auto * result = new llama_grammar {
         grammar.vocab,
-        grammar.rules,
+        std::make_shared<const llama_grammar_rules>(*grammar.rules),
         grammar.stacks,
         grammar.partial_utf8,
         grammar.lazy,
@@ -1697,10 +1698,10 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     using elem_ptr = const llama_grammar_element *;
     const std::less<elem_ptr> ptr_less;
     std::vector<std::pair<elem_ptr, size_t>> starts;
-    starts.reserve(grammar.rules.size());
-    for (size_t ir = 0; ir < grammar.rules.size(); ir++) {
-        if (!grammar.rules[ir].empty()) {
-            starts.emplace_back(grammar.rules[ir].data(), ir);
+    starts.reserve(grammar.rules->size());
+    for (size_t ir = 0; ir < grammar.rules->size(); ir++) {
+        if (!(*grammar.rules)[ir].empty()) {
+            starts.emplace_back((*grammar.rules)[ir].data(), ir);
         }
     }
     std::sort(starts.begin(), starts.end(), [&](const auto & a, const auto & b) { return ptr_less(a.first, b.first); });
@@ -1711,9 +1712,9 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
                 continue;
             }
             const size_t ir = std::prev(it)->second;
-            const auto & rule = grammar.rules[ir];
+            const auto & rule = (*grammar.rules)[ir];
             if (ptr_less(pe, rule.data() + rule.size())) {
-                pe = &result->rules[ir][pe - rule.data()];
+                pe = &(*result->rules)[ir][pe - rule.data()];
             }
         }
     }

@@ -349,7 +349,7 @@ static void spec_llama_batch_add(llama_batch & batch, llama_token id, llama_pos 
     batch.n_tokens++;
 }
 
-struct common_speculative_impl_draft_dspark : public common_speculative_impl {
+struct common_speculative_impl_draft_dspark_prism : public common_speculative_impl {
     common_params_speculative_draft params;  // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     int64_t n_embd        = 0;
@@ -414,7 +414,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
 
-    common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq) :
+    common_speculative_impl_draft_dspark_prism(const common_params_speculative & params, uint32_t n_seq) :
         common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, n_seq, params.draft.n_max),
         params(params.draft) {
         auto * ctx_dft = this->params.ctx_dft;
@@ -619,7 +619,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         }
     }
 
-    ~common_speculative_impl_draft_dspark() override {
+    ~common_speculative_impl_draft_dspark_prism() override {
         for (llama_seq_id seq = 0; seq < (llama_seq_id) graph_samplers.size(); ++seq) {
             llama_set_sampler(params.ctx_dft, seq, nullptr);
         }
@@ -1831,6 +1831,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
+    // fork-side flags shared by the DFlash-family drafters (dspark / dflash2 / lilicorr)
+    bool    is_dflash2          = false;
+    bool    is_lilicorr         = false;
+    int32_t selector_top_k      = 0;
+    int32_t selector_beam_width = 1;
+    int32_t i_draft_beg         = 0;
+
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
 
@@ -1847,29 +1854,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     int32_t     block_size    = 0;
     llama_token mask_token_id = 0;
-
-    bool    is_lilicorr    = false;
-    int32_t lilicorr_top_k = 0;
-    size_t lilicorr_rows = 0;
-    std::vector<float> lilicorr_embd;
-    std::vector<llama_pos> lilicorr_pos;
-
-    bool    is_dflash2     = false;
-    bool    is_mrope       = false;
-    int32_t selector_top_k = 0;
-
-    // DFlash2 probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
-    std::vector<std::mt19937> dflash2_rng;
-    std::vector<int64_t>      dflash2_seed;
-
-    // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
-    bool is_dspark = false;
-    bool prompt_lookup = false;
-    std::vector<llama_tokens> lookup_prompts;
-    int32_t selector_beam_width = 1;
-
-    // dspark speculators
-    bool sample_from_anchor = true;
 
     // block-internal attention
     bool causal_attn = false;
@@ -1921,18 +1905,6 @@ protected:
         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
         GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
 
-        // the Markov head is the on-disk marker of the DSpark lineage and is already loaded
-        is_dspark = llama_model_has_dspark_markov_head(model_dft);
-        const bool type_says_dspark = (type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-        if (type_says_dspark != is_dspark) {
-            LOG_WRN("%s: draft model carries %s, but --spec-type requested %s. Using %s, which is "
-                    "what the model needs. The wrong path drops confidence truncation, and for "
-                    "sample_from_anchor models it also reads the drafts one row late.\n", __func__,
-                    is_dspark ? "a DSpark Markov head" : "no DSpark Markov head",
-                    common_speculative_type_to_str(type).c_str(),
-                    is_dspark ? "DSpark" : "DFlash");
-        }
-
         n_embd_tgt    = llama_model_n_embd(model_tgt);
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
@@ -1949,65 +1921,13 @@ protected:
             }
         }
 
-        selector_top_k = llama_model_dflash_selector_top_k(model_dft);
-        is_dflash2     = selector_top_k > 0;
-
-        // a lookup hit skips the noise-block forward and leaves the draft context untouched, so it is
-        // valid for DFlash1 and DFlash2 alike; DSpark drafts through its Markov head and stays excluded
-        const char * lookup_env = std::getenv("LLAMA_DFLASH_LOOKUP");
-        if (!lookup_env) {
-            lookup_env = std::getenv("LLAMA_DFLASH2_LOOKUP");
-            if (lookup_env) {
-                LOG_WRN("%s: LLAMA_DFLASH2_LOOKUP is deprecated, use LLAMA_DFLASH_LOOKUP\n", __func__);
-            }
-        }
-        prompt_lookup = !is_dspark && lookup_env && std::strcmp(lookup_env, "1") == 0;
-        if (prompt_lookup) {
-            lookup_prompts.resize(n_seq);
-        }
-        if (is_dflash2) {
-            if (const char * value = std::getenv("LLAMA_DFLASH2_BEAM_WIDTH")) {
-                const int width = std::atoi(value);
-                if (width >= 2 && width <= 4) {
-                    selector_beam_width = width;
-                }
-            }
-        }
-
-        dflash2_rng.resize(n_seq);
-        dflash2_seed.assign(n_seq, -1);
-        char lilicorr_meta[32] = {};
-        lilicorr_top_k = llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", lilicorr_meta, sizeof(lilicorr_meta)) >= 0
-                ? std::atoi(lilicorr_meta) : 0;
-        is_lilicorr = lilicorr_top_k > 0;
-        if (is_lilicorr) {
-            lilicorr_rows = (size_t) block_size + 1;
-            const size_t lilicorr_slots = (size_t) n_seq * lilicorr_rows;
-            lilicorr_embd.resize(lilicorr_slots * (size_t) n_embd_dec);
-            lilicorr_pos.assign(lilicorr_slots, -1);
-        }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
-
-        // without a mask token every masked slot is drafted as token id -1: runs, accepts nothing,
-        // and reads as a bad drafter instead of a bad conversion that dropped the vocab
-        GGML_ASSERT(mask_token_id != LLAMA_TOKEN_NULL &&
-                    "draft model has no mask token: check tokenizer.ggml.mask_token_id and tokenizer.ggml.model (a 'none' stub skips the vocab) in the GGUF");
-
-        if (is_dspark && this->params.p_min > 0.0f) {
-            char buf[16] = {};
-            const bool has_conf =
-                llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
-                std::strcmp(buf, "true") == 0;
-            if (!has_conf) {
-                throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
-            }
-        }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s, lineage=%s, lookup=%d, beam=%d\n", __func__,
-                block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false",
-                is_dspark ? "dspark" : "dflash", (int) prompt_lookup, selector_beam_width);
+        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
+                block_size, mask_token_id, target_layer_ids_n);
+    }
 
     void init(const dflash_options & opt) {
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -2125,12 +2045,6 @@ public:
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-
-        if (prompt_lookup) {
-            lookup_prompts[seq_id] = prompt;
-        }
-        // reseed per request rather than per round, or two identical requests differ
-        dflash2_seed[seq_id] = -1;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2281,17 +2195,6 @@ public:
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
-            }
-
-            if (prompt_lookup && dp.prompt) {
-                const int limit = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
-                auto      found = common_prompt_lookup_draft(lookup_prompts[seq_id], *dp.prompt, dp.id_last, limit);
-                if (!found.empty() && found.size() >= (size_t) params.n_min) {
-                    *dp.result = std::move(found);
-                    LOG_DBG("DFlash prompt lookup: seq=%d tokens=%zu, neural draft skipped\n", seq_id,
-                            dp.result->size());
-                    continue;
-                }
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -5152,7 +5055,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 char arch[32] = {};
                 llama_model_meta_val_str(llama_get_model(config.params.draft.ctx_dft), "general.architecture", arch, sizeof(arch));
                 if (std::string(arch) == "dspark") {
-                    impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dspark_prism>(config.params, n_seq));
                     break;
                 }
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(

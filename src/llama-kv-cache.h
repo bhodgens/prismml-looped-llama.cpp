@@ -228,6 +228,11 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // number of per-sequence slices the ubatch splits into (for the rows over kv_rows masks)
+    static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
+
+    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+
     // ARC-LAB: get_n_kv as it would be if only the first n_rows of the applied ubatch held their cells (the KV length
     // a decode of just those rows would attend over; chained MTP drafts size each step's view with it)
     uint32_t get_n_kv_prefix(const slot_info & sinfo, uint32_t n_rows) const;
@@ -288,6 +293,9 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+
+    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
+    ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -382,6 +390,9 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
+    // required padding of the n_kv view (the graph stays constant across batches and can be reused)
+    const uint32_t n_pad = 256;
+
     const bool is_indexer = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
@@ -401,6 +412,9 @@ private:
     ggml_context_ptr                          attn_rot_dev_ctx;
     ggml_backend_buffer_ptr                   attn_rot_dev_buf;
     std::unordered_map<int64_t, ggml_tensor *> attn_rot_dev;
+
+    // buffers holding the per-layer rotation matrices created by init_rotation()
+    llama_memory_bufs attn_rot_bufs;
 
     void init_rotation(const char * name_tag);
     // env: LLAMA_KV_CACHE_DEBUG
@@ -565,6 +579,9 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+
+    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
+    ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

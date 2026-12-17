@@ -376,8 +376,8 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // ARC-LAB: keep them on the cache's device too (one buffer type only, and not host memory)
-        if ((llama_sync_trim() & 2) && ctxs_bufs.size() == 1 && !hparams.no_alloc) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ctxs_bufs[0].second.get());
+        if ((llama_sync_trim() & 2) && ctxs_bufs.bufs.size() == 1 && !ctxs_bufs.no_alloc) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ctxs_bufs.bufs[0].second.get());
             if (!ggml_backend_buft_is_host(buft)) {
                 ggml_init_params params = {
                     /* .mem_size   = */ attn_rot_hadamard.size()*ggml_tensor_overhead(),
@@ -1480,6 +1480,24 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     return res;
 }
 
+std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
+    std::vector<ggml_tensor *> res;
+    res.reserve(layers.size());
+    for (const auto & layer : layers) {
+        res.push_back(layer.k_rot);
+    }
+    return res;
+}
+
+std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
+    std::vector<ggml_tensor *> res;
+    res.reserve(layers.size());
+    for (const auto & layer : layers) {
+        res.push_back(layer.v_rot);
+    }
+    return res;
+}
+
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -1545,13 +1563,13 @@ void llama_kv_cache::move_bufs(ggml_backend_buffer_type_t buft) {
     if (!ring_mode) {
         GGML_ABORT("llama_kv_cache::move_bufs without set_ring (kvq G1 misuse)");
     }
-    if (hparams.no_alloc) {
+    if (ctxs_bufs.no_alloc) {
         GGML_ABORT("llama_kv_cache::move_bufs on a no_alloc cache");
     }
 
     // rebuild the per-layer K/V tensors in the new buffer type, same shapes
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> old;
-    old.swap(ctxs_bufs);
+    old.swap(ctxs_bufs.bufs);
 
     for (auto & l : layers) {
         ggml_context * ctx = nullptr;
@@ -1559,8 +1577,8 @@ void llama_kv_cache::move_bufs(ggml_backend_buffer_type_t buft) {
         ip.mem_size   = 4*ggml_tensor_overhead();
         ip.mem_buffer = nullptr;
         ip.no_alloc   = true;
-        ctxs_bufs.emplace_back(ggml_context_ptr(ggml_init(ip)), nullptr);
-        ctx = ctxs_bufs.back().first.get();
+        ctxs_bufs.bufs.emplace_back(ggml_context_ptr(ggml_init(ip)), nullptr);
+        ctx = ctxs_bufs.bufs.back().first.get();
 
         ggml_tensor * k = ggml_new_tensor_3d(ctx, l.k->type, l.k->ne[0], l.k->ne[1], l.k->ne[2]);
         ggml_tensor * v = ggml_new_tensor_3d(ctx, l.v->type, l.v->ne[0], l.v->ne[1], l.v->ne[2]);
@@ -1581,7 +1599,7 @@ void llama_kv_cache::move_bufs(ggml_backend_buffer_type_t buft) {
             throw std::runtime_error("failed to allocate kv cache buffers (kvq move_bufs)");
         }
         ggml_backend_buffer_clear(buf, 0);
-        ctxs_bufs.back().second.reset(buf);
+        ctxs_bufs.bufs.back().second.reset(buf);
     }
     LLAMA_LOG_INFO("%s: KV cells re-homed to %s (kvq ring mode)\n", __func__, ggml_backend_buft_name(buft));
 }
@@ -1611,7 +1629,6 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -2518,6 +2535,31 @@ void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
     }
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
+    const auto n_rot = dst->ne[0];
+    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
+
+    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+}
+
+void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
+    if (!(dst->flags & GGML_TENSOR_FLAG_INPUT)) {
+        return;  // the device copy (attn_rot_dev), already filled
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const auto n_rot = dst->ne[0];
+    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
+
+    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+}
+
+void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const {
+    GGML_ASSERT(n_stream == 1 && "TODO: support multiple streams");
+    GGML_ASSERT(pool_idxs->ne[0] == kpool && tail_idxs->ne[0] == kpool);
+    GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(sinfo.idxs.size() == 1 && sinfo.idxs[0].size() == ubatch->n_tokens);
+
     const auto & cells = v_cells[0];
 
     const int64_t  n_tokens = ubatch->n_tokens;
@@ -2525,11 +2567,13 @@ void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
     const uint32_t n_planes = hparams.n_pos_per_embd();
     GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_pos->ne[0] == n_pool*n_planes && n_kv <= cells.size());
 
-void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
-    if (!(dst->flags & GGML_TENSOR_FLAG_INPUT)) {
-        return;  // the device copy (attn_rot_dev), already filled
-    }
-    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    // one pool per kpool consecutive tokens of each sequence of the ubatch, in sequence order
+    // the order is the position, then the cell: the tokens of an image share their position with M-RoPE
+    // sequences that share a prefix share its pools, a lone sequence has nothing to share
+    std::vector<int32_t> idxs;
+    std::vector<int32_t> first;
+    std::map<std::vector<int32_t>, int32_t> pool_of;
+    const bool dedup = ubatch->n_seqs_unq > 1;
 
     // the pool of each group of each sequence
     std::vector<std::vector<int32_t>> seq_pools(ubatch->n_seqs_unq);
@@ -3711,6 +3755,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_cur];
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+    return n_kv_rows;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
