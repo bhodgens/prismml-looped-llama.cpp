@@ -81,5 +81,4 @@ static __device__ __forceinline__ void cp_async_wait_group() {
 #else
     NO_DEVICE_CODE;
 #endif // CP_ASYNC_AVAILABLE
-#endif // CP_ASYNC_AVAILABLE
 }

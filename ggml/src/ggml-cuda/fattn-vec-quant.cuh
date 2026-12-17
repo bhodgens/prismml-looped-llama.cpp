@@ -531,6 +531,9 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_PQ2_0M) {
+        // kvq 2-bit codec (fork): the dot itself stays in fattn-common.cuh with the frozen decode
+        return vec_dot_fattn_vec_KQ_pq2_0m<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -555,6 +558,9 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_PQ2_0M) {
+        // kvq 2-bit codec (fork): the dequant itself stays in fattn-common.cuh with the frozen decode
+        return dequantize_V_pq2_0m<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;
