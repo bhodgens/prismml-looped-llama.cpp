@@ -1983,6 +1983,51 @@ static void test_tail_pad_shapes() {
     CHECK(llama_kvq_store::kvq_test_pad_tail(600, nc + 768, 33024 - nc)
             == llama_kvq_store::kvq_test_pad_tail(640, nc + 768, 33024 - nc),
             "published decode: shape stability holds from the coarse offset");
+
+    // gh #114: the epoch gate rides the gh #122 bake record. The exact rule the
+    // poll runs (no drift): a no-op poll (new p0/p1, same seq, same n_coarse,
+    // raw window still under the padded bake) leaves the epoch alone - the
+    // llm_graph reuse gate compares kvq_epoch, so graphs reused > 0. A bake
+    // outgrowth (bucket crossing), a publish (n_coarse move) or a sequence
+    // switch rebuilds once, not per token.
+    int32_t b_seq = -1, b_nc = -1;
+    int64_t b_tail = -1;
+    const int32_t seq = 0, nc_t = 16384;
+    const int64_t n_cell_t = 33024, tail_room = n_cell_t - nc_t;
+    auto poll_epoch = [&](int64_t p1) {
+        const int64_t raw = std::max<int64_t>(0, std::min<int64_t>(p1, n_cell_t) - nc_t);
+        return llama_kvq_store::kvq_test_epoch_bump(seq, nc_t, raw, b_seq, b_nc, b_tail);
+    };
+    // the first build bakes raw 600 padded to 768 (the gh #122 pad), so the
+    // whole bucket rides one bake record
+    b_tail = llama_kvq_store::kvq_test_pad_tail(600, tail_room, tail_room);
+    b_seq  = seq;
+    b_nc   = nc_t;
+    CHECK(b_tail == 768, "the bake record is the padded height");
+    CHECK(!poll_epoch(16384 + 640), "no-op poll (raw 640 under the bake): epoch frozen");
+    CHECK(!poll_epoch(16384 + 768), "no-op poll (raw = bake): epoch frozen");
+    CHECK(poll_epoch(16384 + 769), "a window outgrowing the bake bumps once");
+    CHECK(b_tail == 769, "the floor moves with the raw window");
+    // the rebuild after the bump pads to the next bucket and re-records
+    b_tail = llama_kvq_store::kvq_test_pad_tail(769, tail_room, tail_room);
+    CHECK(b_tail == 1024, "the post-bump build pads to the next bucket");
+    CHECK(!poll_epoch(16384 + 1024), "no-op polls under the new bake: epoch frozen");
+    CHECK(poll_epoch(16384 + 1025), "the next outgrowth bumps");
+    CHECK(!poll_epoch(16384 + 1025), "an identical poll: epoch frozen");
+    // a publish moves n_coarse: the baked views + page table rides change
+    {
+        const int64_t raw = std::max<int64_t>(0, std::min<int64_t>(nc_t + 8, n_cell_t) - (nc_t + 8192));
+        CHECK(llama_kvq_store::kvq_test_epoch_bump(seq, nc_t + 8192, raw, b_seq, b_nc, b_tail),
+                "a publish (n_coarse move) bumps");
+        CHECK(!llama_kvq_store::kvq_test_epoch_bump(seq, nc_t + 8192, raw, b_seq, b_nc, b_tail),
+                "the poll after a publish is frozen");
+    }
+    // a sequence switch rebuilds (the baked views + ridx planes are per-seq)
+    {
+        const int64_t raw = std::max<int64_t>(0, std::min<int64_t>(nc_t + 8, n_cell_t) - nc_t);
+        CHECK(llama_kvq_store::kvq_test_epoch_bump(seq + 1, nc_t, raw, b_seq, b_nc, b_tail),
+                "a sequence switch bumps");
+    }
 }
 
 int main() {
