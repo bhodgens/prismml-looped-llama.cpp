@@ -125,15 +125,17 @@ static __global__ void flash_attn_kpos_to_KV_max(
 }
 
 // Extended vec kernel arg list: legacy fattn_kernel_t (fattn-common.cuh) + posmask tail. Keep in sync with flash_attn_ext_vec.
-typedef void (* fattn_posmask_vec_kernel_t)(
-        const char * __restrict__ Q,
-        const char * __restrict__ K,
-        const char * __restrict__ V,
-        const char * __restrict__ mask,
-        const char * __restrict__ sinks,
-        const int  * __restrict__ KV_max,
-        float      * __restrict__ dst,
-        float2     * __restrict__ dst_meta,
+// posmask vec kernel ABI = upstream fattn_kernel_t + the posmask tail (kpos/qpos/n_window).
+using fattn_posmask_vec_kernel_t = void (*)(
+        const float2 * __restrict__ Q,
+        const char   * __restrict__ K,
+        const char   * __restrict__ V,
+        const half   * __restrict__ mask,
+        const float  * __restrict__ sinks,
+        const int    * __restrict__ KV_max,
+        const int    * __restrict__ KV_rows,
+        float        * __restrict__ dst,
+        float2       * __restrict__ dst_meta,
         const float scale,
         const float max_bias,
         const float m0,
@@ -141,10 +143,11 @@ typedef void (* fattn_posmask_vec_kernel_t)(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
         const int * __restrict__ kpos, const int * __restrict__ qpos, const int n_window);

@@ -1,4 +1,7 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "convert.cuh"
 #include "fwht.cuh"
 #include "unary.cuh"
 
@@ -48,7 +51,7 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 #pragma unroll
         for (int j = 0; j < el_w; j++) {
             const float val  = reg[j];
-            const float val2 = __shfl_xor_sync(0xFFFFFFFF, val, h, warp_size);
+            const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
 
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
@@ -162,9 +165,17 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
-        reg[i] = fwht_load(src[i * NT + tid]) * scale;
-        if (has_signs) {
-            reg[i] *= signs_row[i * NT + tid];
+        reg[i] = ggml_cuda_cast<float>(src[i * NT + tid]) * scale;
+    }
+
+    // stages within a warp: partner differs in the lane bits
+#pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+        for (int j = 0; j < NE; j++) {
+            const float val  = reg[j];
+            const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
     }
 
