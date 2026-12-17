@@ -78,3 +78,12 @@ W3  04-gate-cells           engine-path band re-run at 128K (criterion 3, sim
 
 Issues closed with landed evidence: #122 (tail pad + epoch), #120 (async default), #114 (epoch fix, closed by agent), #113 (CA-44 refuted + async default), #124 (re-measure done, CA-44 refuted), #79 (tuning doc), #125 (engagement chain), #64 (async fix b2ff1a9e7b - stays open pending long-window landed-publish verify). #99/#100/#109/#111/#73 closed by lanes.
 Remaining open: #126 (128K decode stall - gdb attach diagnosis in flight, agent sa-0-982b62c5), #110/#119/#121/#66/#67/#27/#26/#80-83 (perf backlog), #132 epic (upstream rebranch), #64 (long-window verify).
+
+## GATE CELLS COMPLETE (2026-12-17, jobd 612-618, comment 7815944367)
+
+ALL THREE PASS on socrates (tip 5585c32725):
+1. 128K OFF/ON pair (3090): ON ship = pp 590.6 / gen 20.4 t/s vs OFF dense 472.0/18.6 = +9.7% gen, coherent, 0 aborts.
+2. V100 sm_70 SIMT numerics gate: FIRST GPU execution of the sm_70 kvq kernels - coherent output matching the 3090 reference token-for-token, 10.5-12.4 t/s, 0 aborts. (Build note: clean configure needed - stale cache f8_e4m3 error.)
+3. LCB engine arm: 18/20 MTP / 17/20 no-MTP (gate >= 15/20 met), fails match reference (1883_B/C). Depth datapoint: problem 2727 at 109,887 prompt tokens solved correctly.
+
+#68 FULL CLEARANCE: sim 0.9772 + engine +13% decode + 6x KV capacity + LCB 18/20 + sm_70 port verified. Ship config: --kvq --kvq-tier 1 --kvq-loopres 1,2 -fa on -sm none -ngl 999 (24G cards at 128K). tier=host at pages>=4 = 23x perf defect, off the ship path (#126).
