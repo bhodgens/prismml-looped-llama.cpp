@@ -119,7 +119,7 @@ public:
     // publish boundary (CA-16 rows-not-chunks): only whole chunks entirely below
     // the current ubatch go coarse - the rows this graph writes stay precise
     static int32_t kvq_test_publish_boundary(int32_t ub_lo, int32_t n_chunk_rows) {
-        return (ub_lo/n_chunk_rows)*n_chunk_rows;
+        return ub_lo/n_chunk_rows*n_chunk_rows;
     }
 
     // gh #64: what one poll does with the chunk publish. 0 = a fit is in flight
@@ -695,6 +695,17 @@ public:
         return n_top*G*L <= prefetch_n*G*max_batch;
     }
 
+    // gh #122: the ring tail view pads to the mask's padded extent so the graph
+    // topology is stable across decode polls (the valid range rides the mask:
+    // rows past the ubatch are -inf there). 256 matches the cache n_kv pad
+    // bucket, so the view moves only when the mask input itself forces a move.
+    // Never below the valid rows, never past the ring cells of the stream.
+    static constexpr int64_t KVQ_TAIL_PAD = 256;
+    static int64_t kvq_test_pad_tail(int64_t n_tail_raw, int64_t mask_room, int64_t tail_room) {
+        const int64_t pad = ((n_tail_raw + KVQ_TAIL_PAD - 1)/KVQ_TAIL_PAD)*KVQ_TAIL_PAD;
+        return std::max(n_tail_raw, std::min(std::min(pad, mask_room), tail_room));
+    }
+
     // one readback sel entry, filtered for the request bitmap: valid coarse rows
     // pass, stale or padded entries fail (issue #108, store.cpp plan_stream)
     static bool kvq_test_pf_sel_ok(int32_t sel, int32_t n_sink, int32_t n_coarse) {
@@ -741,9 +752,9 @@ public:
     // poll() accepted the ubatch: the graph being built is a packed one
     bool packed() const { return is_packed; }
 
-    // changes on every accepted poll: llm_graph_params::allow_reuse refuses
-    // reusing a graph across two different packed ubatches (CA-29; the tail
-    // views baked into the kvq nodes carry the positions of their ubatch)
+    // gh #114: moves only when the geometry a build bakes moves (sequence,
+    // coarse bound, bucketed tail height, store enable); a no-op decode poll
+    // keeps the packed graph reusable
     uint32_t packed_epoch() const { return is_packed ? epoch : 0; }
 
     ggml_backend_dev_t device()  const { return dev; }
@@ -988,7 +999,10 @@ private:
     int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
     bool    is_enabled = false;
     bool    is_packed  = false; // poll ran for the graph being built (CA-29 build gate)
-    uint32_t epoch     = 0;     // bumps on every accepted poll (graph reuse gate)
+    uint32_t epoch     = 0;     // bumps on baked-geometry change (graph reuse gate, gh #114)
+    int32_t  baked_seq  = -1;   // gh #114: the sequence the last build baked
+    int32_t  baked_nc   = -1;   // gh #114: the coarse bound the last build baked
+    int64_t  baked_tail = -1;   // gh #114: the bucketed tail height the last build baked
     bool    ring       = false; // CA-29: rebind_cache() ran, the cells are the pinned host ring
     bool    cut_warn  = false;
     bool    residency  = false; // T=1: chunks fitted + published, the fetch path is live

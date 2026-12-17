@@ -1410,7 +1410,21 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
         publish_chunks(seq_id);
     }
     is_packed = true;
-    epoch++;
+    // gh #114: the epoch is the graph reuse gate, so it must move only when the
+    // geometry a build bakes moves: the sequence, the coarse bound (publish
+    // boundary) or the padded tail view height (gh #122). The per-token p0/p1
+    // ride stays on the shape gates (mask ne[0] == n_kv, kpos ne[0]); freezing
+    // the epoch without the gh #122 pad baked stale tail heights (wrong numerics)
+    const int64_t tail_h = ring && residency
+        ? kvq_test_pad_tail(std::max<int64_t>(0, std::min<int64_t>(p1, n_cell) - q.n_coarse),
+                (n_cell) - q.n_coarse, n_cell - q.n_coarse)
+        : 0;
+    if (seq_id != baked_seq || q.n_coarse != baked_nc || tail_h != baked_tail) {
+        baked_seq  = seq_id;
+        baked_nc   = q.n_coarse;
+        baked_tail = tail_h;
+        epoch++;
+    }
     return true;
 }
 
@@ -2221,7 +2235,13 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     ggml_tensor * vtail = in.v;
     const int64_t n_coarse_cur = residency ? seqs[cur].n_coarse : 0;
     if (ring) {
-        const int64_t n_tail = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_cur);
+        // gh #122: pad ne[1] to the 256-row bucket of the mask extent so the
+        // view shape is stable between polls; rows past the ubatch are -inf in
+        // the mask and drop out of the softmax. The valid range stays carried
+        // by n_coarse (op_params[1]) + the mask, the packed contract is unchanged.
+        const int64_t n_tail_raw = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_cur);
+        const int64_t mask_room  = (in.kq_mask ? (int64_t) in.kq_mask->ne[0] : 0) - n_coarse_cur;
+        const int64_t n_tail     = kvq_test_pad_tail(n_tail_raw, mask_room, n_cell - n_coarse_cur);
         const tail_buf & tb = tbufs[l.tbuf];
         const size_t  nb0   = ggml_row_size(tb.k->type, D*G);
         ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, nb0, ROW, tb.k->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);

@@ -1940,6 +1940,51 @@ static void test_publish_gate_nonblocking() {
     CHECK(decode_fit_iters == 0, "the decode thread ran no fit units (async handoff)");
 }
 
+// T28: gh #122 - the ring tail views pad to a fixed shape so the graph cache
+// can reuse across decode polls. The old ne[1] = max(0, min(ub_hi, n_cell) -
+// n_coarse) grew one row per token; kvq_test_pad_tail (the exact static the
+// ring branch of build_decode_graph calls, no drift) pads to the 256-row
+// bucket of the mask extent: two polls with a different valid tail land on
+// the same padded shape, the mask carries the valid range (-inf rows), and
+// the view never leaves the ring cells of the stream.
+static void test_tail_pad_shapes() {
+    printf("T28: gh #122 padded tail view shape stability across polls (CPU-only)\n");
+    const int64_t PAD = llama_kvq_store::KVQ_TAIL_PAD;
+    CHECK(PAD == 256, "the pad bucket matches the cache n_kv pad bucket");
+
+    // two polls at a different valid tail (n_tail_raw 600 vs 640), same mask
+    // extent: identical padded shape -> the graph cache can reuse
+    const int64_t mask_rows = 768;
+    const int64_t t1 = llama_kvq_store::kvq_test_pad_tail(600, mask_rows - 0, 33024);
+    const int64_t t2 = llama_kvq_store::kvq_test_pad_tail(640, mask_rows - 0, 33024);
+    CHECK(t1 == t2, "polls at a different n_kv inside one bucket share the tail shape");
+    CHECK(t1 == mask_rows, "the pad rides the mask extent (valid range carried by the mask)");
+
+    // a bucket crossing is the only shape move (residual: one rebuild per
+    // bucket, the same cadence the mask input itself forces)
+    const int64_t t3 = llama_kvq_store::kvq_test_pad_tail(800, 1024 - 0, 33024);
+    CHECK(t3 == 1024 && t3 != t1, "a bucket crossing moves the shape once, not per token");
+    CHECK(t3 >= 800, "the pad never truncates valid rows");
+
+    // the mask headroom clamps: a mask tighter than the valid rows falls back
+    // to the raw count (the pre-change behavior, no shape below valid)
+    CHECK(llama_kvq_store::kvq_test_pad_tail(600, 500, 33024) == 600,
+            "a mask smaller than the valid tail keeps the raw rows");
+
+    // the ring capacity clamps: the view never leaves the tail buffer
+    CHECK(llama_kvq_store::kvq_test_pad_tail(600, 5000, 640) == 640,
+            "the pad clamps to the ring cells left of n_coarse");
+    CHECK(llama_kvq_store::kvq_test_pad_tail(0, 0, 4096) == 0,
+            "an empty tail stays empty (published-everything decode)");
+
+    // published decode at depth: raw 600 vs 640 inside the bucket, room for
+    // growth present - the shape stays bucket-stable from the coarse offset
+    const int64_t nc = 16384;
+    CHECK(llama_kvq_store::kvq_test_pad_tail(600, nc + 768, 33024 - nc)
+            == llama_kvq_store::kvq_test_pad_tail(640, nc + 768, 33024 - nc),
+            "published decode: shape stability holds from the coarse offset");
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -1958,6 +2003,7 @@ int main() {
     test_publish_bench();
     test_multipage_publish_cycle();
     test_publish_gate_nonblocking();
+    test_tail_pad_shapes();
     test_loopres_roundtrip();
     test_loopres_delta_widths();
     test_loopres_offpath_identity();
