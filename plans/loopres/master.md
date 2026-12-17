@@ -73,3 +73,8 @@ W3  04-gate-cells           engine-path band re-run at 128K (criterion 3, sim
   8K (pages=1) decodes fine. Multi-page publish/residency cycle at the decode
   boundary is the trigger (refined #113). Filed/comments on #125.
 - NOT loopres-specific: OFF arm (plain --kvq packed store) hangs identically.
+
+## CLOSE-OUT WAVE 1 (2026-12-17, parent)
+
+Issues closed with landed evidence: #122 (tail pad + epoch), #120 (async default), #114 (epoch fix, closed by agent), #113 (CA-44 refuted + async default), #124 (re-measure done, CA-44 refuted), #79 (tuning doc), #125 (engagement chain), #64 (async fix b2ff1a9e7b - stays open pending long-window landed-publish verify). #99/#100/#109/#111/#73 closed by lanes.
+Remaining open: #126 (128K decode stall - gdb attach diagnosis in flight, agent sa-0-982b62c5), #110/#119/#121/#66/#67/#27/#26/#80-83 (perf backlog), #132 epic (upstream rebranch), #64 (long-window verify).
