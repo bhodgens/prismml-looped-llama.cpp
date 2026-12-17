@@ -1094,6 +1094,11 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             p.tier == LLAMA_KVQ_TIER_HOST ? "host" : "vram",
             (long long) pages->n_pages(),
             (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
+    // gh #114: fresh geometry, the next poll may keep the same (seq, nc, tail)
+    // triple - force one rebuild so the new views are baked
+    baked_seq  = -1;
+    baked_nc   = -1;
+    baked_tail = -1;
     return true;
 }
 
@@ -1411,18 +1416,14 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     }
     is_packed = true;
     // gh #114: the epoch is the graph reuse gate, so it must move only when the
-    // geometry a build bakes moves: the sequence, the coarse bound (publish
-    // boundary) or the padded tail view height (gh #122). The per-token p0/p1
-    // ride stays on the shape gates (mask ne[0] == n_kv, kpos ne[0]); freezing
-    // the epoch without the gh #122 pad baked stale tail heights (wrong numerics)
-    const int64_t tail_h = ring && residency
-        ? kvq_test_pad_tail(std::max<int64_t>(0, std::min<int64_t>(p1, n_cell) - q.n_coarse),
-                (n_cell) - q.n_coarse, n_cell - q.n_coarse)
-        : 0;
-    if (seq_id != baked_seq || q.n_coarse != baked_nc || tail_h != baked_tail) {
-        baked_seq  = seq_id;
-        baked_nc   = q.n_coarse;
-        baked_tail = tail_h;
+    // state a build bakes moves: the sequence, the coarse bound (publish
+    // boundary) or a tail window outgrowing the gh #122 padded bake. The
+    // per-token p0/p1 ride stays on the shape gates (mask/kpos ne[0] == n_kv);
+    // freezing the epoch without the gh #122 pad baked stale tail heights
+    // (wrong numerics). build_decode_graph records the exact bake in baked_tail.
+    const int32_t nc_cur = residency ? q.n_coarse : 0;
+    const int64_t raw = ring ? std::max<int64_t>(0, std::min<int64_t>(p1, n_cell) - nc_cur) : 0;
+    if (kvq_test_epoch_bump(seq_id, nc_cur, raw, baked_seq, baked_nc, baked_tail)) {
         epoch++;
     }
     return true;
@@ -2242,6 +2243,11 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         const int64_t n_tail_raw = std::max<int64_t>(0, std::min<int64_t>(ub_hi[cur], n_cell) - n_coarse_cur);
         const int64_t mask_room  = (in.kq_mask ? (int64_t) in.kq_mask->ne[0] : 0) - n_coarse_cur;
         const int64_t n_tail     = kvq_test_pad_tail(n_tail_raw, mask_room, n_cell - n_coarse_cur);
+        // gh #114: record what this build baked; the poll epoch stays frozen
+        // until the raw window outgrows this padded height (or nc/seq move)
+        baked_seq  = cur;
+        baked_nc   = n_coarse_cur;
+        baked_tail = n_tail;
         const tail_buf & tb = tbufs[l.tbuf];
         const size_t  nb0   = ggml_row_size(tb.k->type, D*G);
         ktail = ggml_view_4d(ctx, tb.k, D, n_tail, G, 1, nb0, ROW, tb.k->nb[1]*n_cell, (size_t) n_coarse_cur*nb0);

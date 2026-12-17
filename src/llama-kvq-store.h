@@ -706,6 +706,25 @@ public:
         return std::max(n_tail_raw, std::min(std::min(pad, mask_room), tail_room));
     }
 
+    // gh #114: the poll epoch is the llm_graph reuse gate, so it moves ONLY when
+    // the state a packed build bakes moves: the sequence, the coarse bound
+    // (publish boundary) or a tail window taller than the gh #122 padded bake.
+    // The per-token n_kv ride stays on the shape gates (mask/kpos ne[0] == n_kv,
+    // llm_graph_input::can_reuse). raw is a floor: build_decode_graph records the
+    // exact padded height it baked into b_tail, so the freeze holds for the whole
+    // bucket. Static inline like kvq_test_pf_place: the graph path and this CPU
+    // cell compile the SAME code (no drift).
+    static bool kvq_test_epoch_bump(int32_t seq, int32_t nc, int64_t raw,
+            int32_t & b_seq, int32_t & b_nc, int64_t & b_tail) {
+        if (seq != b_seq || nc != b_nc || raw > b_tail) {
+            b_seq  = seq;
+            b_nc   = nc;
+            b_tail = raw; // floor until the build records the padded bake
+            return true;
+        }
+        return false;
+    }
+
     // one readback sel entry, filtered for the request bitmap: valid coarse rows
     // pass, stale or padded entries fail (issue #108, store.cpp plan_stream)
     static bool kvq_test_pf_sel_ok(int32_t sel, int32_t n_sink, int32_t n_coarse) {
