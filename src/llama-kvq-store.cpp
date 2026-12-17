@@ -1429,6 +1429,27 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     return true;
 }
 
+// gh #126: publish on the prefill path. The rows below p0 were written into
+// the ring by earlier prefill ubatches' set_rows nodes; a device sync makes
+// them host-visible before the page-mirror copy. ub_lo/ub_hi ride the same
+// slots the decode poll uses (they are re-set on the next poll); is_packed
+// stays false - the prefill graph is dense whatever happens here.
+void llama_kvq_store::prefill_poll(int32_t seq, int32_t p0, int32_t p1) {
+    if (!is_enabled || !ring || seq < 0 || seq >= n_seq()) {
+        return;
+    }
+    seq_state & q = seqs[seq];
+    if (!kvq_test_prefill_publish(is_enabled, ring,
+                pub_state.load(std::memory_order_acquire) == 1,
+                p0, p1, n_cell, q.n_coarse, n_crow)) {
+        return;
+    }
+    ub_lo[0] = p0;
+    ub_hi[0] = p1;
+    synchronize();
+    publish_chunks(seq);
+}
+
 // more requested rows than slots: the n_u rows with the largest max score over the positions stay requested, ties by row
 void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t g, int64_t n_u) {
     uint64_t * rq = q.req.data() + g*n_bmw;

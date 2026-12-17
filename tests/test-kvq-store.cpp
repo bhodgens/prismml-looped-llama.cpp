@@ -658,7 +658,52 @@ static void test_publish_decode_cycle_pending() {
     }
 }
 
-// T16: gh #40 production SCORE_TOPK ctor (leaf 03). CPU-only: build the node
+// T30: gh #126 - the prefill-side publish gate. The decode poll never sees
+// prefill ubatches (packable refuses n > 64), so at 128K the whole 15-chunk
+// fit used to fire on the FIRST decode token: decode stayed dense at
+// n_coarse = 0 while the fit overran the token budget (0.2 t/s, no "published"
+// line, chunks_fit = 0 at teardown). The gate drives the new prefill_poll:
+// publish on the prefill ubatch that crossed the boundary, skip while a fit
+// is in flight, skip past the ring wrap, never republish below n_coarse.
+static void test_prefill_publish_gate() {
+    printf("T30: gh #126 prefill publish gate (CPU-only)\n");
+
+    const int32_t n_crow = 8192;
+    const int64_t n_cell = 131072;
+
+    // first prefill ubatch deep in the prompt: the boundary crossed long ago
+    CHECK(llama_kvq_store::kvq_test_prefill_publish(true, true, false,
+                120000, 122048, n_cell, 0, n_crow),
+            "prefill: the first ubatch past a boundary publishes");
+    // no republish until the boundary moves again (n_coarse catches up)
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(true, true, false,
+                122048, 124096, n_cell, 114688, n_crow),
+            "prefill: below the published bound nothing republishes");
+    CHECK(llama_kvq_store::kvq_test_prefill_publish(true, true, false,
+                122048, 124096, n_cell, 0, n_crow),
+            "prefill: a moved bound with n_coarse behind publishes again");
+    // a fit in flight on the worker: the poll skips (gh #64 gate 0)
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(true, true, true,
+                122048, 124096, n_cell, 0, n_crow),
+            "prefill: an in-flight fit skips the publish");
+    // the ring wrap: everything stays precise (the poll contract, unchanged)
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(true, true, false,
+                130000, 131073, n_cell, 0, n_crow),
+            "prefill: past n_cell the window wraps, no publish");
+    // disabled store or non-ring tier: never
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(false, true, false,
+                120000, 122048, n_cell, 0, n_crow),
+            "prefill: disabled store never publishes");
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(true, false, false,
+                120000, 122048, n_cell, 0, n_crow),
+            "prefill: non-ring tier never publishes");
+    // pre-prompt ubatches below the first boundary: nothing to publish
+    CHECK(!llama_kvq_store::kvq_test_prefill_publish(true, true, false,
+                0, 2048, n_cell, 0, n_crow),
+            "prefill: below the first boundary nothing publishes");
+}
+
+
 // with ggml_kvq_score_topk, prove the C1 res view layout, the C1b op_params,
 // that the graph validator accepts it (forward_expand runs it), and that the
 // anchor build reads it exactly like the KIND_PREFETCH callback does.
@@ -2042,6 +2087,7 @@ int main() {
     test_pf_trigger_wiring();
     test_pf_anchor_join_full_undo();
     test_publish_decode_cycle_pending();
+    test_prefill_publish_gate();
     test_score_topk_ctor();
     test_state_flags();
     test_publish_bit_identity();

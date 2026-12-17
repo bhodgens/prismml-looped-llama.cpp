@@ -116,6 +116,25 @@ public:
         return n_coarse == 0 ? 0 : (n_pub == 0 ? 1 : 2);
     }
 
+    // gh #126: what one prefill ubatch publishes. The decode poll never sees
+    // prefill ubatches (packable() refuses n > 64), so at long prompts the
+    // whole multi-chunk fit fell into the decode window: decode stayed dense
+    // (n_coarse = 0) at ring-pull speed while the fit overran any -n budget.
+    // The prefill path publishes the whole chunks below each prefill ubatch
+    // instead, so residency is already armed when decode starts. 0 = skip.
+    static bool kvq_test_prefill_publish(bool enabled, bool ring, bool fit_in_flight,
+            int64_t ub_lo, int64_t ub_hi, int64_t n_cell, int32_t n_coarse,
+            int32_t n_chunk_rows) {
+        if (!enabled || !ring || fit_in_flight) {
+            return false;
+        }
+        if (ub_hi > n_cell) {
+            return false; // the window wraps: everything stays precise
+        }
+        const int32_t bound = kvq_test_publish_boundary((int32_t) ub_lo, n_chunk_rows);
+        return bound > n_coarse;
+    }
+
     // publish boundary (CA-16 rows-not-chunks): only whole chunks entirely below
     // the current ubatch go coarse - the rows this graph writes stay precise
     static int32_t kvq_test_publish_boundary(int32_t ub_lo, int32_t n_chunk_rows) {
@@ -782,6 +801,13 @@ public:
     // host-side bookkeeping before each packed graph (C7 contract, CA-29);
     // true when the graph being built is a packed one
     bool poll(const llama_ubatch & b, llama_kv_cache & kv);
+
+    // gh #126: the prefill-side publish. poll() only accepts decode ubatches
+    // (n <= 64), so during a long prefill nothing publishes and the whole
+    // multi-chunk fit lands in the decode window. Called by the context for
+    // every prefill ubatch: publishes the whole chunks below its positions.
+    // Never arms the packed path - the prefill graph stays dense.
+    void prefill_poll(int32_t seq, int32_t p0, int32_t p1);
 
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
     void set_n_coarse(int32_t seq, int32_t n);
