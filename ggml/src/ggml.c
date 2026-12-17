@@ -6760,6 +6760,16 @@ struct ggml_tensor * ggml_kvq_attn(
     // the f16 resident tiles ride together or not at all
     GGML_ASSERT((mode & GGML_KVQ_F16_TILES) == 0 || (tk16 && tv16));
     GGML_ASSERT((mode & GGML_KVQ_F16_TILES) != 0 || (!tk16 && !tv16));
+    // gh #114: fixed-capacity tail (TAIL_CAP flag). The q8_0 src[5]/src[6] views
+    // keep a BUILD-TIME shape (the full tail capacity, ne[1] = cap16) so the packed
+    // graph's topology is stable across tokens; the live extent (the number of live
+    // tail rows) rides op_params[13] and the view's first live row op_params[14].
+    // Both are rewritten per ubatch by the store (kvq_set_tail_inputs); the
+    // kernels read them instead of ne[1]. The backward-compat arm: no flag ->
+    // ne[1] is the live extent and slots [13]/[14] stay 0.
+    const bool tail_cap = (mode & GGML_KVQ_TAIL_CAP) != 0;
+    GGML_ASSERT(!tail_cap || (k && v)); // the flag needs a view pair to freeze
+    GGML_ASSERT(!tail_cap || k->ne[1] == v->ne[1]); // frozen K and V, same cap
 
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
@@ -6779,7 +6789,15 @@ struct ggml_tensor * ggml_kvq_attn(
     ggml_set_op_params_i32(result, 2, mode);
     ggml_set_op_params_i32(result, 3, kc ? (int32_t) (kc->ne[1]*kc->ne[3]) : 0); // n_coarse_max
     ggml_set_op_params_i32(result, 4, n_chunk_rows);
-    // op_params[5..12] (per-stream n_coarse) and [13..15] (reserved) stay 0
+    // gh #114 fixed-capacity tail: slots [13] = the live tail extent, [14] = the
+    // view's first live row (reserved-zero in every other ATTN mode; the topk
+    // ctor's n_top/n_sink live in the same slots but only in SCORE_TOPK mode,
+    // which never takes the TAIL_CAP flag). Both are rewritten per ubatch by the
+    // store (kvq_set_tail_inputs); zero in the classic mode (ne[1] is the live
+    // extent there). GGML_MAX_OP_PARAMS = 64 B = 16 slots; [15] is the LAST slot.
+    ggml_set_op_params_i32(result, 13, tail_cap ? (int32_t) (k ? k->ne[1] : 0) : 0);
+    ggml_set_op_params_i32(result, 14, tail_cap ? (int32_t) (k ? k->ne[1] : 0) : 0);
+    // op_params[5..12] (per-stream n_coarse) and [15] (reserved) stay 0
 
     result->op     = GGML_OP_KVQ_ATTN;
     result->src[0] = q;
@@ -6904,8 +6922,15 @@ static void ggml_kvq_attn_validate(const struct ggml_tensor * node) {
     }
 
     const int32_t kvq_mode = ggml_get_op_params_i32(node, 2);
+    // gh #114: slots [13]/[14] carry the tail extent/offset scalars under the
+    // TAIL_CAP flag (ATTN mode only; SCORE_TOPK keeps its n_top/n_sink there);
+    // [15] stays reserved-zero in every mode
+    const bool tail_cap = (kvq_mode & GGML_KVQ_TAIL_CAP) != 0;
     const int i0 = (kvq_mode & 0xff) == GGML_KVQ_SCORE_TOPK ? 15 : 13; // topk uses [13]=n_top [14]=n_sink
     for (int i = i0; i < 16; i++) {
+        if (tail_cap && (kvq_mode & 0xff) == GGML_KVQ_ATTN && i < 15) {
+            continue; // the gh #114 tail scalars
+        }
         GGML_ASSERT(ggml_get_op_params_i32(node, i) == 0); // reserved
     }
 }

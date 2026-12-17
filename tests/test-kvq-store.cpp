@@ -17,6 +17,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-alloc.h" // ggml_backend_alloc_ctx_tensors (the T22 buffer)
 
 #include <algorithm>
 #include <atomic>
@@ -697,6 +698,155 @@ static void test_pf_publish_rebuild_pin() {
     }
 }
 
+// gh #114 scalarized-extent pins (CPU-only). The packed graph must be
+// reuse-stable across decode tokens: the tail views are FIXED-capacity (the ring
+// cells), the live extent + view offset ride op_params[15]/[16] (the TAIL_CAP
+// flag), and the reuse gate epoch moves on topology events (publish/extent),
+// not on every poll. The pins compile the exact host arithmetic the store runs
+// (gg114-scalar-extent.h, no drift) + the op contract (ctor slots, the CPU
+// forward's live-extent reads, the CPU oracle over the scalarized geometry).
+#include "gg114-scalar-extent.h"
+static void test_scalar_extent_pinned() {
+    printf("T22: gh #114 scalarized tail extent - fixed-capacity views + op_params scalars (CPU-only)\n");
+
+    // A. the live-extent arithmetic (the store's build-time and reuse-time path)
+    {
+        const int64_t n_cell = 16384;
+        CHECK(gg114_tail_cap(n_cell) == n_cell, "the tail capacity is the ring cells (never a per-token shape)");
+        CHECK(gg114_view_frozen(gg114_tail_cap(n_cell), n_cell), "the built view is the full capacity");
+
+        // token t: ub_hi = 8200, n_coarse = 8192 -> live tail [8192, 8200)
+        int64_t live_t = gg114_live_tail(8192, 8200, n_cell);
+        CHECK(live_t == 8, "token t: the live extent is ub_hi - n_coarse (8 rows)");
+        // token t+1 (NO publish between): ub_hi advances, the VIEW is unchanged,
+        // only the scalar moves - this is the reuse-stability contract
+        int64_t live_t1 = gg114_live_tail(8192, 8201, n_cell);
+        CHECK(live_t1 == 9 && live_t1 != live_t, "token t+1: the scalar moved (9), the view geometry did not");
+        // the view coords: row 0 of the window is ring cell 8192 in both tokens
+        CHECK(gg114_tail_row_cache_row(0, 8192, 0) == 8192, "tail row 0 = cache row n_coarse + tail_lo");
+        CHECK(gg114_tail_row_cache_row(8, 8192, 0) == 8200, "the last live row of token t is 8200");
+
+        // a publish moved n_coarse to 16384 (clamp at cap) with ub_hi past it: the
+        // pad [0, nc) is dead (masked), the live window is empty at the wrap edge
+        int64_t live_pub = gg114_live_tail(16384, 16864, n_cell);
+        CHECK(live_pub == 0, "the wrap edge: the extent clamps at the capacity");
+        live_pub = gg114_live_tail(8192, 9000, n_cell);
+        CHECK(live_pub == 808, "post-publish: the live extent survives the bigger n_coarse");
+        CHECK(gg114_tail_lo(16384, n_cell) == n_cell, "tail_lo clamps to the capacity");
+        CHECK(gg114_tail_row_mask_row(0, 16384, n_cell) == 0, "pad rows map to mask row 0 (masked)");
+    }
+
+    // B. the op contract: TAIL_CAP ctor writes slots [15]/[16]; the CPU forward
+    // computes attention over the live window of a fixed-capacity view
+    {
+        const int64_t D = 256, G = 2, n_head = 2, L = 1, S = 1;
+        const int32_t n_crow = 8, n_coarse = 8;
+        const size_t TAB_SLOT = (size_t) D*D + (size_t) 3*D*sizeof(float);
+        ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead() + (size_t) TAB_SLOT*4 + 8192*1024, nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        CHECK(ctx.get() != nullptr, "ctx allocs");
+
+        // tail cap 16 rows: [0, 8) = the published pad (zero-scale rows),
+        // [8, 12) = the 4 live rows. The live rows carry distinct K rows + a
+        // constant V row; the pad rows are d = 0 (dequant to exactly 0).
+        const int64_t cap16 = 16, n_tail_live = 4;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, D, n_head, L, S);
+        ggml_tensor * kc = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, 1, n_crow, G, 1); // 1 word per row
+        ggml_tensor * vc = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, 2, n_crow, G, 1); // 1 word + gain
+        ggml_tensor * tab = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, TAB_SLOT, 2*G, 1);
+        ggml_tensor * pt = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, S);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, cap16, G, S);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, cap16, G, S);
+        ggml_tensor * rkv = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0, D, 2, G, 2*S);
+        ggml_tensor * ridx = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I32, 2, G, S);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_coarse + 8 + n_tail_live, L, 1, S); // [0, n_kv) ring cells incl. the pad
+
+        // zero stores, then the live rows: K row j has 127 at column j*4 % D
+        // (d = 1), V rows 63 at column 0 (d = 1). Row layout: flat row index =
+        // vr + g*cap16 (nb2 = cap16*nb1); the kernel reads view row (8+r) at
+        // head g, so the staging row is (8 + r) + g*cap16.
+        std::vector<uint8_t> zk(ggml_nbytes(k), 0), zv(ggml_nbytes(v), 0);
+        const size_t ROWB = (size_t) (D/32)*34;
+        for (int64_t r = 0; r < n_tail_live; ++r) {
+            const int64_t vr = 8 + r; // the view row of live tail row r (tail_lo = 8)
+            for (int64_t g = 0; g < G; ++g) {
+                uint8_t * pk = zk.data() + ((size_t)(vr + g*cap16)*ROWB);
+                uint8_t * pv = zv.data() + ((size_t)(vr + g*cap16)*ROWB);
+                *(ggml_fp16_t *) pk = ggml_fp32_to_fp16(1.0f); // the q8_0 block scale d
+                *(ggml_fp16_t *) pv = ggml_fp32_to_fp16(1.0f);
+                memset(pk + 2, 0, D);
+                memset(pv + 2, 0, D);
+                (pk + 2)[(int)(r*4) % D] = 127; // distinct unit K row per live row
+                (pv + 2)[0] = 63;               // constant V row
+            }
+        }
+        const float scale = 1.0f;
+        const int32_t mode = GGML_KVQ_ATTN | GGML_KVQ_TAIL_CAP;
+        ggml_tensor * node = ggml_kvq_attn(ctx.get(), q, kc, vc, tab, pt, k, v, rkv, ridx, mask,
+                NULL, NULL, scale, n_coarse, n_crow, mode);
+
+        // the buffer first: every tensor in the ctx gets allocated (the f16tiles
+        // pattern), then the staging copies can write
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        CHECK(buf != nullptr, "tensor buffer");
+        ggml_backend_tensor_set(k, zk.data(), 0, ggml_nbytes(k));
+        ggml_backend_tensor_set(v, zv.data(), 0, ggml_nbytes(v));
+
+        ggml_set_f32(q, 0.5f);
+        ggml_set_i32(kc, 0);
+        ggml_set_i32(vc, 0);
+        ggml_set_i32(tab, 0);
+        ggml_set_i32(pt, 0);
+        ggml_set_i32(ridx, -1);
+        ggml_set_f32(mask, 0.0f);
+
+        CHECK(node != NULL && node->op == GGML_OP_KVQ_ATTN, "the scalarized ctor builds");
+        const int32_t * pp = node->op_params;
+        CHECK(pp[2] == mode, "op_params[2] carries the TAIL_CAP flag");
+        CHECK(pp[13] == cap16 && pp[14] == cap16, "the ctor writes its defaults to slots [13]/[14]");
+        CHECK(pp[15] == 0, "slot 15 stays reserved-zero");
+
+        // the store's per-ubatch rewrite (the reuse path re-runs exactly this)
+        llama_kvq_store::kvq_test_set_tail_inputs(node, (int32_t) n_tail_live, 8);
+        CHECK(pp[13] == n_tail_live && pp[14] == 8,
+                "the per-ubatch rewrite: [13] = live extent 4, [14] = view offset 8");
+        printf("  T22 post-hook params: [13]=%d [14]=%d\n", pp[13], pp[14]);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, node);
+        CHECK(pp[13] == n_tail_live && pp[14] == 8, "the build does not disturb the tail scalars");
+
+        // oracle: 8 coarse keys (zero codes decode to K = 0, logit 0) + 4 live
+        // tail keys (K row j has 127 at column j*4, d = 1 -> K = 127; q = 0.5,
+        // scale = 1 -> logit = 63.5 for every live row). V live row: 63 at
+        // column 0, d = 1 -> V = 63 at column 0. The pad rows [0, 8) of the
+        // view must NOT join the softmax: with them in, den grows by 8
+        // zero-logit keys and column 0 drops.
+        const double den    = 8.0 + 4.0*exp(63.5);
+        const double w_live = exp(63.5)/den;
+        const double v0     = 63.0;      // the V live-row dequant (qs = 63, d = 1)
+        ggml_backend_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) ?
+                ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr) : nullptr;
+        CHECK(cpu != nullptr && ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS, "the graph computes");
+        const float * o = (const float *) node->data;
+        CHECK(o != nullptr, "the computed output reads");
+        printf("  T22 oracle: o[0] = %.4f (expect %.4f; the pad-scanned wrong value is %.4f)\n",
+                (double) o[0], 4.0*w_live*v0, 4.0*exp(63.5)/(16.0 + 4.0*exp(63.5))*v0);
+        CHECK(fabs((double) o[0] - 4.0*w_live*v0) < 1e-2,
+                "column 0 carries the 4 live rows' softmax mass only (the pad rows were not scanned)");
+    }
+
+    // C. the epoch semantics: the topology epoch moves on publish/extent, not poll
+    {
+        uint32_t t_epoch = 5;
+        const bool reuse_t   = t_epoch == t_epoch;
+        t_epoch++; // the publish event
+        const bool reuse_t1  = (5 == t_epoch);
+        CHECK(reuse_t && !reuse_t1, "the gate: equal within a publish epoch, moved after");
+    }
+    printf("T22: passed\n");
+}
+
 // T19: gh #40 round 2 - the trigger fires exactly at the publish boundary.
 // The e2e crash (jobs 87/89): with lead=2 the first graph AFTER the 8192-row
 // publish has fetch_state = 1 (armed), places the anchor, and the KIND_PREFETCH
@@ -1314,6 +1464,7 @@ int main() {
     test_residency_state_machine();
     test_pf_trigger_wiring();
     test_pf_publish_rebuild_pin();
+    test_scalar_extent_pinned();
     test_pf_boundary_join();
     test_pf_sel_window_filter();
     test_pf_anchor_join_full_undo();

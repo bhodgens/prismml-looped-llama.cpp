@@ -633,7 +633,8 @@ extern "C" {
         GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
         GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
         GGML_KVQ_NO_VGAIN   = 0x100, // flag: vc carries no per-row f16 gain word
-        GGML_KVQ_F16_TILES  = 0x200 // flag: pre-decoded f16 resident tiles ride src[10]/src[11]
+        GGML_KVQ_F16_TILES  = 0x200, // flag: pre-decoded f16 resident tiles ride src[10]/src[11]
+        GGML_KVQ_TAIL_CAP   = 0x400  // flag: fixed-capacity tail views, live extent in op_params[15]
     };
 #define GGML_KVQ_MAX_STREAM 8
 
@@ -642,7 +643,12 @@ extern "C" {
     // F16_TILES flag) 11=tv16 [cap16, D, G, S] f16 (resident V tiles, dim-major).
     // op_params (C1b): [0]=scale(f32) [1]=n_coarse [2]=mode [3]=n_coarse_max
     //   [4]=n_chunk_rows [5..12]=per-stream n_coarse (streams ctor, leaf 03+;
-    //   0 = read slot 1) [13..15]=reserved 0.
+    //   0 = read slot 1) [15]=reserved 0. gh #114: under the TAIL_CAP flag
+    //   [13]=live tail extent, [14]=view's first live row (ATTN mode only; the
+    //   SCORE_TOPK ctor keeps its n_top/n_sink in [13]/[14] and never takes the
+    //   flag); the src[5]/src[6] views keep a build-time shape (the full tail
+    //   capacity) and the store rewrites [13]/[14] per ubatch
+    //   (ggml_set_op_params_i32), so the graph is reuse-stable across decode tokens.
     GGML_API struct ggml_tensor * ggml_kvq_attn(
             struct ggml_context * ctx,
             struct ggml_tensor * q,     // [D, n_head, L, S]       f32

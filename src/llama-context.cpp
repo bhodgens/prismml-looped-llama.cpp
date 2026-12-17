@@ -2067,6 +2067,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    auto * res = get_gf_res_prev();
+    auto * gf  = res->get_gf();
+
     // kvq (CA-29): host bookkeeping before each graph; the packed path engages
     // only for ubatches poll() accepted (decode shapes; prefills stay dense)
     if (kvq_store) {
@@ -2074,9 +2077,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ? (kvq_store->poll(ubatch, *kvq_kv) ? kvq_store.get() : nullptr)
             : nullptr;
     }
-
-    auto * res = get_gf_res_prev();
-    auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2102,6 +2102,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
         if (chain_stats) {
             mtp_chain_rs.reused++;
+        }
+        // gh #114: the reused graph must read THIS ubatch's tail window. The
+        // scalarized attn nodes carry the live extent + view offset in
+        // op_params[13]/[14]; rewrite them before the compute (the build path
+        // wrote them inside build_decode_graph).
+        if (kvq_gstore) {
+            const int n_lb = ggml_graph_n_nodes(res->get_gf());
+            for (int i = 0; i < n_lb; ++i) {
+                ggml_tensor * nd = ggml_graph_node(res->get_gf(), i);
+                if (nd != nullptr && nd->op == GGML_OP_KVQ_ATTN) {
+                    const int32_t * pp = (const int32_t *) nd->op_params;
+                    if ((pp[2] & GGML_KVQ_TAIL_CAP) != 0) {
+                        kvq_gstore->kvq_set_tail_inputs(nd,
+                                kvq_gstore->test_tail_extent(), kvq_gstore->test_tail_lo());
+                    }
+                }
+            }
         }
     } else {
         if (chain_stats) {
@@ -2133,6 +2150,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (kvq_gstore) {
+            kvq_gstore->kvq_count_build(); // gh #114 pin numerator (packed builds)
+        }
     }
 
     const int64_t t_cs1 = chain_stats ? ggml_time_us() : 0;
