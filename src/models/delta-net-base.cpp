@@ -11,7 +11,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * v,
         ggml_tensor * g,
         ggml_tensor * b,
-        ggml_tensor * s) {
+        ggml_tensor * s,
+        int           il) {
     const int64_t S_k      = q->ne[0];
     const int64_t H_k      = q->ne[1];
     const int64_t n_tokens = q->ne[2];
@@ -336,6 +337,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots
     GGML_ASSERT(cparams.n_rs_seq == 0);
+
+    const int64_t D = S_v * S_v * H_v;
+    const int64_t K = cparams.n_rs_seq + 1;
 
     if (inp->s_rpl_ctrl) {
         // ARC-LAB: rollback by replay (independent implementation of the technique described by llamADALL). One

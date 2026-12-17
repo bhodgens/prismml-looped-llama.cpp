@@ -1,0 +1,11 @@
+# Owner decision ask: #67 round 3 - pre-decoded f16 resident tiles
+
+**Decision requested:** approve round 3 = pre-decode the resident set to f16 fragment tiles at publish time, consumed by a tile-fed RDNA WMMA kernel, gated default-off by env.
+
+**What it costs.** Engineering estimate (pending reconciliation with the landed f16-tiles diff): tile store + publish hook + invalidation in llama-kvq-store, a tile-fed kernel consumer + dispatch gate in kvq-attn.cu, env/VRAM plumbing, and a probe extension plus one R9700 e2e cell. Scale is comparable to the wmma-r2 port - hundreds of lines, not thousands. Publish-time marginal cost is negligible: the fit pass already dequantizes every row, so tiles are one extra 4.0 MiB write per unit, under 25 ms against a measured 53.5-116 s page fit. Memory is 256 MiB constant across 16 layer slots (4101 resident rows, K+V), not growing with context.
+
+**What it buys.** The wmma-r2 probe proved the packed kernel is fill-bound, not mma-bound (equivalence exact at nmse 0.0; WMMA ~0.7x SIMT because both paths burn scalar decode per lane). Removing the K/V decode from the hot path is the identified 5x-enabler: the validated fill maps (fragment (L,f) = cell [8*(L/16)+f][L%16], A transposed, D=A*B) collapse to plain f16 loads. Honest caveat: the measured ratio needs the e2e cell - the probe ran at 95-100% GPU contention and no tile-fed timing exists yet; the fill-bound structure conclusion is stable, the 5x number is not yet demonstrated.
+
+**What it does NOT do.** No change to the K2V1 packed bulk tier - codes and tables stay the source of truth; tiles are a derived cache. No capacity change (resident cap stays 4096+4). No whole-chunk tiling (2.50 GiB, 8.8x the current payload - rejected). No CUDA/sm_80 or sm_70 (V100) path changes.
+
+**Recommendation: GO, gated and staged.** Gate default-off (`GGML_KVQ_PREDECODE_TILES`), dense-path identity verified with the gate off, per-page generation counter falls back to packed decode on any stale tile. Stage 1 is the probe-extension timing gate on an idle gfx1201 (>= 2x over the r2 WMMA number before integration); stage 2 is the R9700 127K e2e cell, which produces the honest measured ratio. Rollback is unsetting the env. The downside is bounded (one derived cache); the upside is the only identified path to the AMD decode-speed story.

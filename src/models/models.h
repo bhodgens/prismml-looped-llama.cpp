@@ -43,7 +43,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * v,
                 ggml_tensor * g,
                 ggml_tensor * b,
-                ggml_tensor * s);
+                ggml_tensor * s,
+                        int   il = -1);
 
     // read conv state from cache, concat with qkv_mixed, write back (single slot or per-token)
     // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns conv_input: (kernel_size + n_seq_tokens - 1, channels, n_seqs)
@@ -96,6 +97,30 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        s,
             int                  il,
             ggml_tensor *        state_rows = nullptr);
+    // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
+    // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
+    // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
+    // blk picks one, and hist_rows are the rows of the ubatch cells (build_rs) shared by the blocks, nullptr gathers them
+    ggml_tensor * build_conv_state_replay(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        x,
+            int64_t              n_conv,
+            int64_t              channels,
+            int                  il,
+            ggml_tensor *        hist_rows = nullptr,
+            int64_t              blk       = 0);
+
+    ggml_tensor * build_recurrent_attn_replay(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            ggml_tensor *        q,
+            ggml_tensor *        k,
+            ggml_tensor *        v,
+            ggml_tensor *        g,
+            ggml_tensor *        b,
+            ggml_tensor *        s,
+            int                  il);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -3007,6 +3032,8 @@ struct llama_model_qwen35 : public llama_model_base {
         enum no_build { no_build_tag };
         graph(const llama_model & model, const llm_graph_params & params, no_build);
 
+        const llama_model & model;
+
         // device-dependent path choices, scanned once per graph build (not per layer)
         bool gdn_state_rows_dev_ok = true; // every GPU device is Metal: fused GDN may read state rows in place
         bool gdn_raw_gates_dev_ok  = true; // every device is CPU/Metal/CUDA/ROCm/MUSA: fused GDN takes raw gates
@@ -3018,6 +3045,14 @@ struct llama_model_qwen35 : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor * inp_out_ids,
+                            int   il);
+
+        // looped override: same attn path but with explicit YaRoPE sections (looped_qwen35)
+        ggml_tensor * build_layer_attn_sect(
+        llm_graph_input_attn_kv * inp_attn,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -3065,12 +3100,9 @@ struct llama_model_qwen35_looped;
 #include "qwen35-looped.h"
 
 
-// Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
-struct llama_model_clef : public llama_model_qwen35 {
-    llama_model_clef(const struct llama_model_params & params) : llama_model_qwen35(params) {}
-    void load_arch_hparams(llama_model_loader & ml) override;
-    void load_arch_tensors(llama_model_loader & ml) override;
 
+// joint decision head of clef, on top of the final hidden states of a backbone evaluated without memory
+struct llama_clef_head {
     struct attn {
         ggml_tensor * wq = nullptr;
         ggml_tensor * bq = nullptr;
@@ -3144,6 +3176,8 @@ private:
     ggml_tensor * build_head_attn(const llm_graph_context & ctx, ggml_tensor * q, ggml_tensor * kv, const attn & a, ggml_tensor * kq_mask = nullptr) const;
     ggml_tensor * build_head_ffn (const llm_graph_context & ctx, ggml_tensor * cur, const head_layer & layer) const;
 };
+
+// Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
 
 // Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
 struct llama_model_clef : public llama_model_qwen35 {
@@ -3363,6 +3397,14 @@ struct llama_model_qwen35moe : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor * inp_out_ids,
+                            int   il);
+
+        // looped override: same attn path but with explicit YaRoPE sections (looped_qwen35)
+        ggml_tensor * build_layer_attn_sect(
+        llm_graph_input_attn_kv * inp_attn,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(

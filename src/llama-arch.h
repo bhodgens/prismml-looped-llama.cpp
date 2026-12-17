@@ -966,6 +966,7 @@ enum llm_tensor {
     LLM_TENSOR_HRM_Z_L_INIT,
     LLM_TENSOR_FC,
     LLM_TENSOR_D2T,
+    LLM_TENSOR_FC_NORM,
     // dspark drafter tensors. The decoder blocks reuse the standard
     // LLM_TENSOR_ATTN_* / LLM_TENSOR_FFN_* / LLM_TENSOR_OUTPUT_NORM /
     // LLM_TENSOR_OUTPUT / LLM_TENSOR_TOKEN_EMBD names; these are the
@@ -986,6 +987,10 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MARKOV_W1,
     LLM_TENSOR_DSPARK_MARKOV_W2,
     LLM_TENSOR_DSPARK_CONF_PROJ,
+    LLM_TENSOR_DSPARK_JOINT_PROJ,
+    LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,
+    LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
+    LLM_TENSOR_DSPARK_MASK_EMBD,
     LLM_TENSOR_DSPARK_LOG_SNR_FC1,
     LLM_TENSOR_DSPARK_LOG_SNR_FC2,
     LLM_TENSOR_DFLY_LAYER_FUSION,
@@ -1038,6 +1043,7 @@ enum llm_tensor {
     LLM_TENSOR_ROUTER_OUT,
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
+    LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
 
     // qwen35_looped loop overlay (master C2)
     LLM_TENSOR_QW35_LOOP_WS_ENTRY_A,

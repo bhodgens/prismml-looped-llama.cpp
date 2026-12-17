@@ -155,13 +155,13 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        return std::make_unique<graph_mtp>(params);
+        return std::make_unique<graph_mtp>(*this, params);
     }
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_qwen35::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params) {
+llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_params & params) :
+    llm_build_delta_net_base(params), model(model) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -449,6 +449,95 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     return cur;
 }
 
+ggml_tensor * llama_model_qwen35::graph::build_layer_attn_sect(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int *                     sections,
+        int                       il) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+
+    // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
+
+    // Qwen3Next uses a single Q projection that outputs query + gate
+    auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+            n_embd_head * 2, n_head,
+            n_embd_head,     n_head_kv,
+            n_embd_head,     n_head_kv,
+            il, false);
+    // qwen35_looped issue #19: self_attn q/k/v overlays. The fused q slice
+    // (head*2 per head) IS the reference q_proj output: the q-gate doubling is
+    // inside q_proj, so Qcur_full needs no per-slice handling here.
+    Qcur_full = loop_lora_apply("q_proj", Qcur_full, cur, il);
+    Kcur      = loop_lora_apply("k_proj", Kcur,      cur, il);
+    Vcur      = loop_lora_apply("v_proj", Vcur,      cur, il);
+    cb(Qcur_full, "Qcur_full", il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+        ggml_element_size(Qcur_full) * n_embd_head * 2,
+        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
+    cb(Qcur, "Qcur_reshaped", il);
+
+    // Apply Q normalization
+    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Qcur, "Qcur_normed", il);
+
+    // Apply K normalization
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Kcur, "Kcur_normed", il);
+
+    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+        ggml_element_size(Qcur_full) * n_embd_head * 2,
+        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+        ggml_element_size(Qcur_full) * n_embd_head);
+    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    cb(gate, "gate_reshaped", il);
+
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    // Apply MRoPE
+    Qcur = ggml_rope_multi(
+            ctx0, Qcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
+
+    Kcur = ggml_rope_multi(
+            ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow
+            );
+
+    cb(Qcur, "Qcur", il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    // Attention computation
+    const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    cur = build_attn(inp,
+                nullptr, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    cb(cur, "attn_pregate", il);
+
+    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    cb(gate_sigmoid, "gate_sigmoid", il);
+
+    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cb(cur, "attn_gated", il);
+
+    // qwen35_looped issue #19: self_attn.o_proj overlay (gate applied after, per reference)
+    cur = loop_lora_apply("o_proj",
+            build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s), cur, il);
+    cb(cur, "attn_output", il);
+
+    return cur;
+}
+
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
@@ -477,7 +566,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
             build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s), cur, il);
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
-    cb(alpha, "alpha", il);
 
     ggml_tensor * beta_raw = beta;
 
@@ -750,6 +838,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN35 MTP requires n_layer_nextn > 0");
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "QWEN35 MTP currently only supports a single MTP block");
+    int sections[4];
+    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     // issue #21: the looped draft consumes the staged looped final hidden directly,
     // no nextn decoder block is re-run in the draft ctx
@@ -873,11 +963,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
                 ext_factor, attn_factor, beta_fast, beta_slow);
 
         // the store half of build_attn(): same optional cache rotations, same expand order (v, k, then the copies)
-        if (inp_attn->self_k_rot) {
-            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot);
+        if (inp_attn->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
         }
-        if (inp_attn->self_v_rot) {
-            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot);
+        if (inp_attn->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
         }
         ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Kcur);
@@ -1421,12 +1511,12 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
                 ext_factor, attn_factor, beta_fast, beta_slow);
 
         // build_attn() for this step's rows: same rotations, same expand order, store, then attend
-        if (inp_attn->self_k_rot) {
-            Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp_attn->self_k_rot);
-            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot);
+        if (inp_attn->self_k_rot[il]) {
+            Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp_attn->self_k_rot[il]);
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
         }
-        if (inp_attn->self_v_rot) {
-            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot);
+        if (inp_attn->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
         }
         ggml_build_forward_expand(gf, Qcur);
         ggml_build_forward_expand(gf, Vcur);
@@ -1438,12 +1528,12 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         ggml_build_forward_expand(gf, kvc->cpy_k(ctx0, Kcur, k_idxs, il));
         ggml_build_forward_expand(gf, kvc->cpy_v(ctx0, Vcur, v_idxs, il));
 
-        cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), nullptr, kq_mask,
-                nullptr, nullptr, 0, kq_scale, il,
+        cur = build_attn_mha(Qcur, kvc->get_k_n(ctx0, il, n_kv_s), kvc->get_v_n(ctx0, il, n_kv_s), kq_mask,
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il,
                 pm_chain ? sin[s].kpos : nullptr, pm_chain ? sin[s].qpos : nullptr, pm ? pm->n_window : 0);
         cb(cur, "kqv_out", il);
-        if (inp_attn->self_v_rot) {
-            cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot);
+        if (inp_attn->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp_attn->self_v_rot[il]);
         }
         cb(cur, "mtp_attn_pregate", il);
 
@@ -1458,7 +1548,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "mtp_attn_post_norm", il);
 
-        cur = build_ffn(cur,
+        cur = build_ffn_s(cur,
                 layer.ffn_up,   nullptr, layer.ffn_up_s,
                 layer.ffn_gate, nullptr, layer.ffn_gate_s,
                 layer.ffn_down, nullptr, layer.ffn_down_s,

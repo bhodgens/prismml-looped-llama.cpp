@@ -1270,6 +1270,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     ggml_vec_dot_t const vec_dot      = ggml_cpu_vec_dot(src0);
     enum ggml_type const vec_dot_type = ggml_cpu_vec_dot_type(src0);
+    // stores a BF16 result; an F32 result is stored by ggml_deinterleave_f32
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1668,6 +1670,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     ggml_vec_dot_t    const vec_dot      = ggml_cpu_vec_dot(src0);
     enum ggml_type    const vec_dot_type = ggml_cpu_vec_dot_type(src0);
+    // stores the result: F32 is copied, BF16 is rounded
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;

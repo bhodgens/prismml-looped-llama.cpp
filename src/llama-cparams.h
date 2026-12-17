@@ -18,6 +18,11 @@ struct llama_cparams {
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
+    bool     fused_gdn_ar;    // use fused gated delta net (autoregressive)
+    bool     fused_gdn_ch;    // use fused gated delta net (chunked)
+    bool     auto_fgdn;
+    bool     fused_lid;       // use fused lightning indexer
+    bool     auto_flid;
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation
@@ -99,4 +104,7 @@ struct llama_cparams {
     // No existing field carried it (the loop overlay only expands hparams at
     // load); the looped graph ctor sets it before any attention layer builds.
     int32_t loop_passes = 1;
+
+    // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+    struct llama_context * ctx_state_src;
 };

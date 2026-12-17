@@ -145,6 +145,25 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_gdn_ar_probe = {
+    /*.op               =*/ LLM_FUSED_OP_GDN_AR,
+    /*.name             =*/ "fused Gated Delta Net (autoregressive)",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_gdn_ch_probe = {
+    /*.op               =*/ LLM_FUSED_OP_GDN_CH,
+    /*.name             =*/ "fused Gated Delta Net (chunked)",
+    /*.n_tokens_per_seq =*/ 16,
+};
+
+static const llm_fused_op_probe llm_fused_op_lid_probe = {
+    /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER,
+    /*.name             =*/ "Lightning Indexer",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -3212,6 +3231,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         auto * t_logits  = res->get_logits();
+    auto * t_embd_span = res->get_embd_span();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
@@ -3971,6 +3991,11 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.layer_inp_dev =*/ nullptr,
+        /*.layer_inp_src =*/ nullptr,
+        /*.h_nextn_dev   =*/ nullptr,
+        /*.h_nextn_src   =*/ nullptr,
+        /*.w_scales    =*/ nullptr,
         /*.prec_policy =*/ &model.prec_policy,
         /*.dspark_ctx  =*/ &dspark_ctx,
         /*.dspark_has_context =*/ !dspark_ctx.v_ctx_feat.empty(),
@@ -4348,12 +4373,13 @@ public:
         for (const auto & rinfo : rinfos) {
             if (scrub_nonfinite && rinfo.tensor->type == GGML_TYPE_F32) {
                 const size_t n = rinfo.size / sizeof(float);
+                const uint8_t * rp = base_ptr + rinfo.data_offset;
                 if (n * sizeof(float) != rinfo.size) {
-                    ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+                    ggml_backend_tensor_set(rinfo.tensor, rp, rinfo.offset, rinfo.size);
                     continue;
                 }
                 // copy, sanitize, write (the source blob is const/host-side)
-                tmp.assign((const float *) rinfo.ptr, (const float *) rinfo.ptr + n);
+                tmp.assign((const float *) rp, (const float *) rp + n);
                 size_t n_fixed = 0;
                 for (size_t i = 0; i < n; ++i) {
                     if (!std::isfinite(tmp[i])) {

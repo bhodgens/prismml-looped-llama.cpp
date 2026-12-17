@@ -1,0 +1,54 @@
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index f60189cc93..0108a66300 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -504,6 +504,16 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
+     return x;
+ }
+ 
++// same butterfly as warp_reduce_sum(float); only_lane0_is_used matches the upstream flag - when true, only lane 0 is guaranteed correct
++template<int width = WARP_SIZE, bool only_lane0_is_used = false>
++static __device__ __forceinline__ float warp_reduce_sum_flag(float x) {
++#pragma unroll
++    for (int offset = width/2; offset > 0; offset >>= 1) {
++        x += __shfl_xor_sync(0xffffffff, x, offset, width);
++    }
++    return x;
++}
++
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+ #pragma unroll
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 56bbcc95f7..366277d983 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -426,7 +426,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+     ggml_cuda_pdl_lc();
+ #pragma unroll
+     for (int w = 0; w < nw; ++w) {
+-        sumw[w] = warp_reduce_sum<warp_size, true>(sumw[w]);
++        sumw[w] = warp_reduce_sum_flag<warp_size, true>(sumw[w]);
+     }
+ 
+     if (lane != 0) {
+@@ -460,8 +460,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+ }
+ #endif // !defined(GGML_USE_HIP)
+ 
+-template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
+-    typename T_dst = float>
++template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
+ static void mul_mat_vec_f_switch_fusion(
+         const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+         const int64_t ncols, const uint3 nchannels_y,
+@@ -528,8 +527,7 @@ void launch_mul_mat_vec_f_cuda(
+     }
+ 
+ #if !defined(GGML_USE_HIP)
+-    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> &&
+-                  std::is_same_v<T_dst, float>) {
++    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16>) {
+         // short BF16 rows (e.g. a vocab-wide projection of a small rank): one warp per row instead of a block-wide reduction through shared memory
+         if (warp_size == 32 && !ids && niter_best == 1 && block_size_best > warp_size && nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                 !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {

@@ -3823,6 +3823,18 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    const int n_fuse = ggml_metal_op_mul_mat_impl(ctx, idx);
+
+    GGML_ASSERT(ggml_get_src_scale(op, 0) == nullptr || n_fuse == 1);
+
+    ggml_metal_op_mul_mat_scale(ctx, op);
+
+    return n_fuse;
+}
+
 // scratch for the Q1_0 word-parallel verify path: int8 activation bit-planes, one
 // record per (column, 128-element block). Only the small-batch shapes that path
 // serves are padded, so prefill dst buffers are unaffected.

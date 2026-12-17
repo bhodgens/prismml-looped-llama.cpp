@@ -1,0 +1,40 @@
+=== BUILD ===
+26c9b1074 wip: hard arg guard in the tile row write
+build_rc=0
+BUILD_DONE_MARK
+version: 0.7.0-dev (build 12602, commit 26c9b1074)
+built with GNU 13.3.0 for Linux x86_64
+=== ARM1 llama-bench --kvq -c 131072 -n 128 (tier default) ===
+arm1_rc=0
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | ROCm       |  -1 |          1 |   1 |           tg128 |         56.63 ± 0.02 |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | ROCm       |  -1 |          0 |   1 |        pp131072 |        270.82 ± 0.08 |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | ROCm       |  -1 |          0 |   1 |          pp4096 |        873.06 ± 0.31 |
+| qwen35 27B PTQ1_0 - 1.75 bpw ternary (group 128) |   5.57 GiB |    26.90 B | ROCm       |  -1 |          0 |   1 |           tg128 |         56.62 ± 0.02 |
+
+build: 26c9b1074 (12602)
+arm1_kvq_store_lines=0
+=== ARM2 external llama-server --kvq -c 131072 tier-2, chat crossing publish ===
+arm2_server_up=yes
+arm2_req1_curl_rc=52 server_alive=no
+arm2_published_lines=0
+0.01.739.834 I kvq: store enabled, tier=host, pages=16, pinned=5434 MiB
+0.02.857.637 I kvq_store_init: kvq: store enabled, tier=host, pages=16, device=ROCm0
+0.05.105.709 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.05.106.076 I slot   operator(): id  0 | task 0 | new prompt, n_ctx_slot = 131072, n_keep = 0, task.n_tokens = 127506
+0.05.106.087 I slot   operator(): id  0 | task 0 | cached n_tokens = 0, memory_seq_rm [0, end)
+0.05.929.721 I slot   operator(): id  0 | task 0 | cached n_tokens = 42, memory_seq_rm [42, end)
+=== ARM3 llama-cli --kvq -c 131072 run1 ===
+arm3_run1_rc=139
+arm3_run1_published=0
+0.01.880.927 I kvq: store enabled, tier=host, pages=16, pinned=5434 MiB
+0.02.131.782 I kvq_store_init: kvq: store enabled, tier=host, pages=16, device=ROCm0
+0.02.757.790 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.02.758.154 I slot   operator(): id  0 | task 0 | new prompt, n_ctx_slot = 131072, n_keep = 0, task.n_tokens = 127506
+0.02.758.236 I slot   operator(): id  0 | task 0 | cached n_tokens = 0, memory_seq_rm [0, end)
+=== ARM3 llama-cli --kvq -c 131072 run2 ===
+arm3_run2_rc=139
+arm3_run2_published=0
+=== ARM4 llama-cli --kvq -c 65536 ===
+arm4_rc=0
+arm4_published=0
+=== ARMS DONE ===
