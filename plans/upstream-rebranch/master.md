@@ -88,7 +88,7 @@ host-parallel verification cells.
 | master.md | COMPLETE (authoring) | (this commit) |
 | p0-prep.md | COMPLETE (2026-12-17, report .scratch/rebranch-rehearsal-2026-12-17.md; merge feasible, 114 files/~327 hunks; CUDA build cell deferred to P1/P3 lane - no CUDA toolkit on macOS host) | bff46e1438 |
 | p1-merge.md | COMPLETE (2026-12-17, merge of ggml/master e2dd959dea committed on rebranch/merge-1; CPU gate build green - ggml+libllama+llama-common-base zero errors; fix log .scratch/rebranch-p1-fix-log.md; resolution log .scratch/rebranch-p1-resolution-log.md; exception: common/speculative.cpp fork-WIP -> issue #134; graph_mistral_large4 GGML_ABORT stub -> P2) | ecda97b88f |
-| p2-kvq-loader.md | PENDING | - |
+| p2-kvq-loader.md | COMPLETE (2026-12-17, PQ2_0M rows re-planted on upstream fattn-vec-quant seam; fork dup bodies removed from fattn-common; seam map + fix log committed 0b29283b44; CPU gate green throughout; determinism holds by construction - byte-identical dequant re-plant; GPU cells PENDING-GPU: sm_86 equivalence, determinism md5s, CUDA compile, runtime CA-2 precedence, R9700 tile cells) | 0b29283b44 |
 | p3-verification.md | PENDING | - |
 | p4-gate-decision.md | PENDING | - |
 Status values: PENDING | IN_PROGRESS | REVIEWED | COMPLETE | BLOCKED | STOPPED-WITH-EVIDENCE
