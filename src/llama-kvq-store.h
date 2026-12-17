@@ -119,7 +119,22 @@ public:
     // publish boundary (CA-16 rows-not-chunks): only whole chunks entirely below
     // the current ubatch go coarse - the rows this graph writes stay precise
     static int32_t kvq_test_publish_boundary(int32_t ub_lo, int32_t n_chunk_rows) {
-        return ub_lo/n_chunk_rows*n_chunk_rows;
+        return (ub_lo/n_chunk_rows)*n_chunk_rows;
+    }
+
+    // gh #64: what one poll does with the chunk publish. 0 = a fit is in flight
+    // on the worker: the poll fits nothing, the boundary rows stay precise; 1 =
+    // hand the fit off to the worker (the default); 2 = a finished fit waits:
+    // join it first, extend on this or the next poll; 3 = the inline fit
+    // (LLAMA_KVQ_SYNC_PUBLISH), the old decode-thread stall.
+    static int32_t kvq_test_publish_gate(int32_t pub_state, bool asy) {
+        if (pub_state == 1) {
+            return 0;
+        }
+        if (pub_state != 0) {
+            return 2;
+        }
+        return asy ? 1 : 3;
     }
 
     // decode one q8_0 row, the block formula the kernels use (block = {f16 d; int8 qs[32]})
@@ -977,6 +992,10 @@ private:
     bool    ring       = false; // CA-29: rebind_cache() ran, the cells are the pinned host ring
     bool    cut_warn  = false;
     bool    residency  = false; // T=1: chunks fitted + published, the fetch path is live
+    // gh #64: the chunk fit runs on the worker thread (default); a finished fit
+    // is applied at the next poll's publish_chunks. LLAMA_KVQ_SYNC_PUBLISH
+    // restores the old inline fit on the decode thread.
+    bool    asy_publish = getenv("LLAMA_KVQ_SYNC_PUBLISH") == nullptr;
     std::vector<int32_t> test_geom; // LLAMA_KVQ_TEST_GEOM overrides (crow, prefetch_n, cap)
 
     // T=1 residency stats (n_pf_fires/n_pf_rows/n_chunks_fit, report)
