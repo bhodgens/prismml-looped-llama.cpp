@@ -531,6 +531,133 @@ static void test_pf_trigger_wiring() {
     }
 }
 
+// T21: gh #100 - the anchor-placement orphan join must run the FULL drop()
+// undo. Graph rebuilds discard the old KIND_PREFETCH callback, so the target
+// layer sits with pending set AND a planned fetch (place() already committed
+// a slot host-side at callback time). The pre-placement join (gh #109) only
+// wait(l)s: pending clears, but the plan row stays in ridx/res, so the
+// re-placed anchor double-holds the row. This pins the plan-undo side: forget
+// per fetch + fetch.clear() before re-place.
+static void test_pf_anchor_join_full_undo() {
+    printf("T21: gh #100 anchor-placement join must undo the orphan plan (CPU-only)\n");
+
+    const int32_t n_sink = 2, cap = 6;
+    const int32_t cap_tot = n_sink + cap + 1;
+    const int64_t n_bmw = 1;
+    std::vector<int32_t> ridx((size_t) cap_tot, -1);
+    std::vector<uint64_t> res((size_t) n_bmw, 0);
+    std::vector<uint32_t> stamp((size_t) cap_tot, 0);
+    std::vector<int32_t> free_s(cap + 1), pick(cap + 1);
+    std::vector<uint8_t> age(cap + 1);
+    std::vector<int32_t> oslot, orow;
+    std::vector<uint64_t> req((size_t) n_bmw, 0);
+
+    // graph N: the orphan callback planned row 40 into slot s (state at the
+    // placement join of graph N+1: pending set, fetch non-empty)
+    req[0] = 1ull << 40;
+    llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+            req.data(), stamp.data(), 1, free_s.data(), age.data(), pick.data(), oslot, orow);
+    CHECK(oslot.size() == 1 && orow[0] == 40, "graph N: the orphan plan holds row 40");
+    const int32_t slot = oslot[0];
+    ridx[(size_t) slot] = 40;
+    res[0] |= 1ull << 40;
+
+    // the placement join of graph N+1, the FULL undo contract: forget the row
+    // (ridx -1 + bitmap bit clear), then the plan list empties (fetch.clear())
+    ridx[(size_t) slot] = -1;
+    res[0] &= ~(1ull << 40);
+    oslot.clear();
+    orow.clear();
+
+    // graph N+1 re-places the SAME row: it must land in a free slot again, not
+    // be silently swallowed by the bitmap that the wait-only join left dirty
+    req[0] = 1ull << 40;
+    llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+            req.data(), stamp.data(), 1, free_s.data(), age.data(), pick.data(), oslot, orow);
+    CHECK(oslot.size() == 1 && orow[0] == 40,
+            "after the full undo: the re-placed anchor holds the row in a live slot");
+
+    // NON-VACUITY (the gh #100 defect): a wait-only join leaves the plan row in
+    // ridx/res; the re-place of the same row then allocates NOTHING (the row
+    // counts as already resident) - the anchor runs with an empty plan while
+    // the orphan slot is never served, the state #100 aborted on
+    {
+        std::vector<int32_t> ridx2((size_t) cap_tot, -1);
+        std::vector<uint64_t> res2((size_t) n_bmw, 0);
+        std::vector<uint32_t> stamp2((size_t) cap_tot, 0);
+        std::vector<int32_t> free_s2(cap + 1), pick2(cap + 1);
+        std::vector<uint8_t> age2(cap + 1);
+        std::vector<int32_t> oslot2, orow2;
+        std::vector<uint64_t> req2((size_t) n_bmw, 0);
+        // the orphan plan is still committed (the wait-only state)
+        ridx2[(size_t) slot] = 40;
+        res2[0] = 1ull << 40;
+        req2[0] = 1ull << 40;
+        llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx2.data(), res2.data(),
+                req2.data(), stamp2.data(), 1, free_s2.data(), age2.data(), pick2.data(), oslot2, orow2);
+        CHECK(oslot2.empty(),
+                "wait-only join: the committed row blocks the re-place (the #100 hazard)");
+    }
+}
+
+// T29: gh #99/#100/#109 - the publish -> decode -> publish -> decode cycle
+// must never present a pending layer to the next anchor placement. Drives the
+// fetch-state arithmetic of two consecutive publish boundaries (the two-publish
+// shape of the GPU cells): boundary 1 arms the target (state 1), the anchor
+// places, the orphan join of the rebuild undoes the plan, boundary 2 fires
+// mid-decode (state 1 again, NOT 2 - the published bound moved but no fetch
+// uploaded yet), and the second placement is legal with pending clear. The
+// T20/T21 shapes lock the single-boundary join; this locks the cycle.
+static void test_publish_decode_cycle_pending() {
+    printf("T29: gh #99/#100/#109 two-publish cycle leaves no pending layer (CPU-only)\n");
+
+    const int32_t n_crow = 8192;
+    const int32_t il = 3, lead = 2;
+
+    const int32_t n_sink = 2, cap = 6;
+    const int32_t cap_tot = n_sink + cap + 1;
+    const int64_t n_bmw = 1;
+
+    for (int32_t boundary = 1; boundary <= 2; boundary++) {
+        const int32_t bound = boundary*n_crow;
+
+        // decode ubatch ends at the chunk edge: publish fires for this boundary
+        CHECK(llama_kvq_store::kvq_test_publish_boundary(bound, n_crow) == bound,
+                "cycle: ub ends at the chunk edge, publish fires");
+        const int32_t state = llama_kvq_store::kvq_test_fetch_state(bound, 0);
+        CHECK(state == 1, "cycle: the boundary publish arms the target (state 1, no fetch yet)");
+
+        // the placement gate of the graph rebuild at layer il: legal at every
+        // boundary (a refused placement here would stall the fetch path; a
+        // placement over a still-pending layer would trip the ONE-in-flight
+        // assert - the pre-placement join runs the full drop contract instead)
+        CHECK(llama_kvq_store::kvq_test_pf_place(il, il + lead, lead, state, false),
+                "cycle: the anchor places at the post-publish rebuild");
+
+        // the orphan join undoes the plan of the dropped callback, so the
+        // re-placed anchor gets a live slot every cycle (the #100 double-hold)
+        std::vector<int32_t> ridx((size_t) cap_tot, -1);
+        std::vector<uint64_t> res((size_t) n_bmw, 0);
+        std::vector<uint32_t> stamp((size_t) cap_tot, 0);
+        std::vector<int32_t> free_s(cap + 1), pick(cap + 1);
+        std::vector<uint8_t> age(cap + 1);
+        std::vector<int32_t> oslot, orow;
+        std::vector<uint64_t> req((size_t) n_bmw, 0);
+        req[0] = 1ull << (boundary*8);
+        llama_kvq_store::kvq_test_place_rows(n_sink, cap, n_bmw, ridx.data(), res.data(),
+                req.data(), stamp.data(), 1, free_s.data(), age.data(), pick.data(), oslot, orow);
+        CHECK(oslot.size() == 1,
+                "cycle: the re-placed anchor holds its planned row in a live slot");
+
+        // mid-chunk decode step between the boundaries: no republish
+        const int32_t mid = bound + n_crow/2;
+        CHECK(llama_kvq_store::kvq_test_publish_boundary(mid, n_crow) == bound,
+                "cycle: mid-chunk decode does not republish");
+        CHECK(llama_kvq_store::kvq_test_fetch_state(bound, 0) == 1,
+                "cycle: the target stays armed through the decode steps");
+    }
+}
+
 // T16: gh #40 production SCORE_TOPK ctor (leaf 03). CPU-only: build the node
 // with ggml_kvq_score_topk, prove the C1 res view layout, the C1b op_params,
 // that the graph validator accepts it (forward_expand runs it), and that the
@@ -1770,6 +1897,8 @@ int main() {
     test_enable_constraints();
     test_residency_state_machine();
     test_pf_trigger_wiring();
+    test_pf_anchor_join_full_undo();
+    test_publish_decode_cycle_pending();
     test_score_topk_ctor();
     test_state_flags();
     test_publish_bit_identity();
