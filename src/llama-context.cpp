@@ -2075,6 +2075,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         kvq_gstore = kvq_store->packable(ubatch) && kvq_kv
             ? (kvq_store->poll(ubatch, *kvq_kv) ? kvq_store.get() : nullptr)
             : nullptr;
+        // gh #126: the decode poll never sees prefill ubatches (n > 64), so a
+        // long prompt used to carry its whole multi-chunk publish into the
+        // decode window; publish the chunks below each prefill ubatch instead
+        if (!kvq_gstore && kvq_store->ring_tier() && ubatch.n_tokens > 1) {
+            kvq_store->prefill_poll(ubatch.seq_id[0][0],
+                    (int32_t) ubatch.pos[0], (int32_t) ubatch.pos[ubatch.n_tokens - 1] + 1);
+        }
     }
 
     auto * res = get_gf_res_prev();
