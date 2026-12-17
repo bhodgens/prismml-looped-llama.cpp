@@ -2157,12 +2157,20 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         const auto it_t = layer_of_il.find(il_t);
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t), ring)) {
             layer & lt = layers[it_t->second];
-            // gh #109: an anchor emitted in an earlier graph whose callback was
-            // dropped by a graph rebuild leaves l.pending set (the join copy
-            // callback never ran). Re-emitting while pending trips the ONE
-            // in-flight assert in the KIND_PREFETCH callback, so join first.
+            // gh #109/#100: an anchor emitted in an earlier graph whose callback
+            // was dropped by a graph rebuild leaves lt pending AND its plan
+            // committed (place() ran at callback time). wait() alone clears
+            // pending but leaves the fetched rows in ridx/res, so the re-placed
+            // anchor double-holds them. Complete the prefetch host-side (the
+            // drop() contract) before re-placing.
             if (lt.pending) {
                 wait(lt);
+                work->mark_joined(lt);
+                work->wait_mirror(lt);
+                for (const auto & f : lt.fetch) {
+                    layer::forget(ls(ub_seq[f.st], lt), f.g, f.slot, cap_tot, n_bmw);
+                }
+                lt.fetch.clear();
             }
             layer_tensors & tt = lt.t;
             // the node is built in THIS call's ctx; the anchor gates on the local
