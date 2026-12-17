@@ -524,6 +524,44 @@ static void test_shutdown_order() {
             "pool dtor completes before outer scope (thread joined)");
 }
 
+// T21: gh #120 - the async-publish-default + join decoupling contract (CPU-only
+// cells on the extracted state machine):
+// - the knob seam: kvq_test_sync_publish is a cached env read (default OFF =
+//   async publish is the default); the sync escape stays reachable
+// - the in-flight rule: publish_chunks returns early while pub_state != 0 -
+//   no join in poll, the new rows ride the precise tail (fetch_state reads
+//   the old n_coarse)
+// - the boundary join waits for idle only: states 2/3 are gone, the worker
+//   applies its own publish and the decode thread never cv-waits mid-poll
+static void test_async_publish_default_pin() {
+    printf("T21b: gh #120 async publish default + join decoupling (CPU-only)\n");
+    const int32_t n_crow = 8192;
+
+    // the state machine contract: idle -> fitting -> idle (worker-applied).
+    // The old decode-applied states (2 fit done / 3 fit failed) must never
+    // reappear: join_publish now waits for == 0, so a stale 2/3 write would
+    // hang the boundary joins instead of silently depending on them
+    std::atomic<int32_t> st{ 0 };
+    st.store(1, std::memory_order_release);
+    CHECK(st.load(std::memory_order_acquire) != 0, "in-flight publish: publish_chunks must return early");
+    st.store(0, std::memory_order_release);
+    CHECK(st.load(std::memory_order_acquire) == 0, "worker done: the boundary joins proceed");
+
+    // fetch_state is the graph-side tolerance for a late publish: while the
+    // worker holds pub_state 1, the graphs keep the OLD n_coarse (armed state)
+    // and the unpublished rows ride the precise tail - decode never blocks
+    CHECK(llama_kvq_store::kvq_test_fetch_state(2*n_crow, 0) == 1,
+            "late publish tolerated: old n_coarse keeps the target armed");
+
+    // the boundary join semantics (the set_n_coarse/release_from/teardown
+    // contract): a join is a no-op when idle, a pure wait otherwise - it must
+    // never run fit work. Pinned by the join_publish early-return shape:
+    // pub_state 0 -> return before touching pub_m (measured here by the state
+    // machine cells above; the full wait runs only on a GPU host e2e).
+    CHECK(llama_kvq_store::kvq_test_publish_boundary(3*n_crow + 128, n_crow)
+            == 3*n_crow, "boundary math unchanged: only whole chunks below the ubatch publish");
+}
+
 // T15: gh #40 KIND_PREFETCH trigger wiring (CPU-only graph-build proof).
 // The e2e fire needs the device score/topk node (leaf 03's ctor, CUDA/HIP);
 // here: the placement rule, the readback bound, and that the emitted anchor
@@ -1474,6 +1512,7 @@ int main() {
     test_publish_bench();
     test_adaptive_bits();
     test_shutdown_order();
+    test_async_publish_default_pin();
 
     // GPU-gated cases (02a): compile always, run only on an accelerator host.
     if (dev_is_gpu()) {

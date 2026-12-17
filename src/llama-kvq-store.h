@@ -142,6 +142,15 @@ public:
         }
     }
 
+    // the publish boundary joins (set_n_coarse/release_from/teardown): wait for
+    // the worker to go idle; LLAMA_KVQ_SYNC_PUBLISH: the default-off A/B escape
+    // that pins the old decode-thread publish (the env read is cached: the knob
+    // must not flip mid-session)
+    static bool kvq_test_sync_publish() {
+        static const bool sync_pub = getenv("LLAMA_KVQ_SYNC_PUBLISH") != nullptr;
+        return sync_pub;
+    }
+
     // the pure state arithmetic behind fetch_state, shared with the unit cells
     static int32_t kvq_test_fetch_state(int32_t n_coarse, int32_t n_pub) {
         return n_coarse == 0 ? 0 : (n_pub == 0 ? 1 : 2);
@@ -1236,18 +1245,21 @@ private:
     // T=1 residency: fit + upload the whole chunks below the current ubatch
     void publish_chunks(int32_t seq);
 
-    // gh #64: the fit fan + uploads (decode or worker thread), the apply step,
-    // and the decode-thread join of a worker publish
+    // gh #64: the fit fan + uploads (decode thread sync path, worker async);
+    // gh #120: finish_publish runs on the worker in async mode, join_publish
+    // only waits for the worker to go idle at the boundary joins
     void publish_fit_range(int32_t nth, double * ph_acc, bool prof, std::atomic<bool> & fit_ok);
     void finish_publish(int32_t bound, int32_t n_chunks, const double * ph_acc, bool prof, double t0, int32_t nth);
     void join_publish();
 
-    // the in-flight async publish (LLAMA_KVQ_ASYNC_PUBLISH): 0 idle, 1 fitting on
-    // the worker, 2 fit done (join applies), 3 fit failed (join warns); pub_m guards
-    // the handoff, pub_state is the cross-thread flag (decode thread applies only)
+    // the in-flight async publish (default ON, gh #64/#120): 0 idle, 1 fitting +
+    // uploading + applying on the worker, then back to 0 (the worker runs
+    // finish_publish itself - the decode thread never applies a publish).
+    // LLAMA_KVQ_SYNC_PUBLISH=1 pins the old decode-thread path (A/B escape).
+    // pub_m guards the handoff, pub_state is the cross-thread flag
     std::atomic<int32_t> pub_state{ 0 };
     std::mutex           pub_m;
-    std::condition_variable pub_cv;
+    std::condition_variable pub_cv; // the worker signals the boundary joins
     std::vector<int32_t> pub_pages; // pages of the chunks of this publish
     std::atomic<bool>    pub_fit_ok{ true };
     int32_t              pub_seq   = 0;
@@ -1258,6 +1270,12 @@ private:
     int32_t              pub_fit_n = 0; // the fan width the worker used
     double               pub_t0    = 0;
     std::vector<double>  pub_ph;
+    // gh #120: worker-owned copy of the auto-bits controller state. The decode
+    // thread owns live auto_st (observe_margin/observe_gap); the worker's
+    // finish_publish decision reads+mutates this snapshot instead - seeded
+    // under pub_m at the handoff, so the decision is off the decode EWMA
+    // without racing it
+    llama_kvq_auto_state pub_auto_st;
 
     bool acquire_pages(int32_t seq, int32_t n, int32_t * pg);
 
