@@ -475,12 +475,16 @@ static void test_shutdown_order() {
 static void test_pf_trigger_wiring() {
     printf("T15: gh #40 KIND_PREFETCH trigger wiring (graph build, CPU-only)\n");
 
-    // placement rule: at layer il, the fetch of il + lead, armed or active only
-    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1), "lead 2: armed target of il+2 places at il");
-    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2), "active target also places");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0), "off target: no trigger (fetch_state >= 1)");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "wrong target layer: no trigger");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 6, 2, 1), "lead 1 rule: target must be il + lead");
+    // placement rule: at layer il, the fetch of il + lead, armed or active only.
+    // ring mode (last arg) never places: the ring join is upload-only and never
+    // joins the worker (gh #126 wedge), so anchors stay off entirely
+    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1, false), "lead 2: armed target of il+2 places at il");
+    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2, false), "active target also places");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0, false), "off target: no trigger (fetch_state >= 1)");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1, false), "wrong target layer: no trigger");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 6, 2, 1, false), "lead 1 rule: target must be il + lead");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1, true), "ring mode: never places (gh #126 worker wedge)");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2, true), "ring mode: no anchor even when the target is active");
 
     // the readback bound assert of copy() KIND_PREFETCH
     CHECK(llama_kvq_store::kvq_test_pf_bounds(64, 4, 1, 1024, 8), "64 ids x G4 x L1 within 1024 x 8");

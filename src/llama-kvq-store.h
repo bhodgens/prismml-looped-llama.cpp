@@ -665,9 +665,14 @@ public:
     // gh #40: the KIND_PREFETCH trigger placement. static inline: the graph path and
     // the CPU unit cell compile the SAME code (no drift), like kvq_test_place_rows.
 
-    // the fetch of target layer il_t is triggered at layer il_t - lead, once armed
-    static bool kvq_test_pf_place(int32_t il, int32_t il_t, int32_t lead, int32_t state) {
-        return state >= 1 && il_t == il + lead;
+    // the fetch of target layer il_t is triggered at layer il_t - lead, once armed.
+    // gh #126: ring mode arms none - the ring KIND_JOIN copy callback is
+    // upload-only (CA-29, the device ridx stays -1) and never runs mark_joined,
+    // so a submitted job wedges the worker at the mir_busy wait and the next
+    // build blocks on the pending layer. Decode stays tail-window only, the
+    // path the pages=1 runs already took (n_coarse 0 never armed an anchor).
+    static bool kvq_test_pf_place(int32_t il, int32_t il_t, int32_t lead, int32_t state, bool ring) {
+        return !ring && state >= 1 && il_t == il + lead;
     }
 
     // the readback bound of the callback's topk assert (store.cpp, KIND_PREFETCH)
