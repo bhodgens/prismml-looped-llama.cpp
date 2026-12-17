@@ -2144,7 +2144,7 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         // An anchor over garbage would abort the plan, so placement stays gated.
         const int32_t il_t = il + params.lead;
         const auto it_t = layer_of_il.find(il_t);
-        if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
+        if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t), ring)) {
             layer & lt = layers[it_t->second];
             // gh #109: an anchor emitted in an earlier graph whose callback was
             // dropped by a graph rebuild leaves l.pending set (the join copy
