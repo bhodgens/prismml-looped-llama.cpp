@@ -643,6 +643,11 @@ target_include_directories(test-kvq-autobits-e2e PRIVATE ${CMAKE_CURRENT_SOURCE_
 llama_build_and_test(test-kvq-scan-mma-dispatch.cpp
     LABEL kvq LINK ggml)
 target_include_directories(test-kvq-scan-mma-dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+# gh #121 two-level coarse scan: CPU pins for the host scoring/selection half
+# (the device phase-2 hook is stubbed; knob default OFF until the GPU cells)
+llama_build_and_test(test-kvq-scan-sel.cpp ../src/llama-kvq-scan-sel.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-scan-sel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

@@ -28,6 +28,7 @@
 #include "llama-kvq-autobits.h"
 #include "llama-kvq-params.h"
 #include "llama-kvq-pool.h"
+#include "llama-kvq-scan-sel.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -50,6 +51,7 @@
 
 struct llama_ubatch;
 struct llama_batch;
+struct ggml_tensor;
 class llama_kv_cache;
 class llama_io_write_i;
 class llama_io_read_i;
@@ -92,6 +94,10 @@ public:
         ggml_tensor * pf_ids = nullptr; // f32 [n_top, G*L*S, 2], the fused score/topk
                                         // result of this layer (gh #40; emitted by
                                         // the leaf-03 score-topk ctor, null until then)
+        // gh #121 two-level scan, phase-1 scratch (phase-2 not wired; knob default
+        // OFF until the recall cell): selected chunk ids of this layer
+        // [n_sel_max, 1] i32, empty plane while the gate is off
+        ggml_tensor * sel_ids = nullptr;
         // issue #67 round 3: pre-decoded f16 resident tiles of this layer, shared
         // device buffer across layers (tk16 row-major [D, cap16, G, S] with the
         // V gain words at tile row cap16; tv16 dim-major [cap16, D, G, S]). Null on a
@@ -1110,6 +1116,11 @@ private:
     llama_kvq_auto_state  auto_st;
     int32_t           bits_cap_k = 0, bits_cap_v = 0;
     int32_t           fit_k = 0, fit_v = 0; // the bits the next publish fits with
+
+    // gh #121: two-level coarse scan gate (LLAMA_KVQ_TWO_LEVEL_SCAN, default
+    // OFF until the recall + token-period GPU cells land; the phase-2 kernel
+    // hook is stubbed - this leaf carries the host scoring/selection half)
+    llama_kvq_scan_cfg scan_cfg;
     int64_t           stat_auto_obs = 0;    // publish events the controller saw
     double            frob_acc = 0.0;       // frob mean accumulator of the event
     int64_t           frob_n = 0;
