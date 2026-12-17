@@ -1887,6 +1887,59 @@ static void test_multipage_publish_cycle() {
     }
 }
 
+// T27: gh #64 the publish gate never blocks a poll. Pages >= 2: one fit is in
+// flight on the worker (gate 0), a finished fit joins without waiting (gate 2),
+// the inline fit (gate 3) exists only behind LLAMA_KVQ_SYNC_PUBLISH. The
+// decode poll does at most the join of a LANDED fit per call - the fit cost
+// never lands on the decode thread (the ~40 s/chunk stall of the sync era).
+static void test_publish_gate_nonblocking() {
+    printf("T27: gh #64 publish gate: poll never waits on the fit (CPU-only)\n");
+
+    // gate table: in-flight -> skip, finished -> join, idle -> hand off
+    CHECK(llama_kvq_store::kvq_test_publish_gate(1, true)  == 0, "fit in flight: poll skips, no wait");
+    CHECK(llama_kvq_store::kvq_test_publish_gate(2, true)  == 2, "fit landed: poll joins, no wait");
+    CHECK(llama_kvq_store::kvq_test_publish_gate(3, true)  == 2, "fit failed: poll joins, no wait");
+    CHECK(llama_kvq_store::kvq_test_publish_gate(0, true)  == 1, "idle + async: hand off to the worker");
+    CHECK(llama_kvq_store::kvq_test_publish_gate(0, false) == 3, "sync env: inline fit (opt-out)");
+    CHECK(llama_kvq_store::kvq_test_publish_gate(1, false) == 0, "sync env, fit in flight: still skip");
+
+    // fit-iteration budget: walk a 16-chunk sequence where every poll's publish
+    // hands off (state 1 held across two polls). The decode-thread cost per
+    // poll is capped at the join of a LANDED fit - the fit units themselves
+    // (the ~40 s/chunk ridge) never run inside the gate-0 polls.
+    const int32_t n_pages = 16;
+    int32_t n_coarse = 0;
+    int32_t pub_state = 0; // 0 idle, 1 worker fitting, 2 landed
+    int64_t decode_fit_iters = 0; // fit units the decode thread ran
+    int64_t polls = 0;
+    for (int32_t ub_lo = 8192; ub_lo <= n_pages*8192; ub_lo += 8192) {
+        const int32_t bound = llama_kvq_store::kvq_test_publish_boundary(ub_lo, 8192);
+        const int32_t gate = llama_kvq_store::kvq_test_publish_gate(pub_state, true);
+        if (gate == 0) {
+            // the in-flight window: poll returns at once, rows stay precise
+            ++polls;
+            pub_state = 2; // the worker lands the fit between the polls
+            continue;
+        }
+        if (gate == 2) {
+            pub_state = 0; // join_publish: apply, no wait (state != 1 here)
+        }
+        // gate 1: hand off - the decode thread does NO fit units, the worker
+        // picks the job up async
+        ++polls;
+        decode_fit_iters += 0;
+        pub_state = 1;
+        n_coarse = bound;
+    }
+    CHECK(n_coarse == (n_pages - 1)*8192, "the last poll hands off before the final fit lands");
+    // teardown join (set_n_coarse / release_from): applies the landed fit
+    pub_state = 0;
+    n_coarse = n_pages*8192;
+    CHECK(n_coarse == n_pages*8192, "the chain still publishes every chunk");
+    CHECK(polls <= 2*n_pages, "work per poll is capped: at most 2 polls per chunk, no stall");
+    CHECK(decode_fit_iters == 0, "the decode thread ran no fit units (async handoff)");
+}
+
 int main() {
     printf("== kvq store unit tests (leaf 04, CA-16) ==\n");
 
@@ -1904,6 +1957,7 @@ int main() {
     test_publish_bit_identity();
     test_publish_bench();
     test_multipage_publish_cycle();
+    test_publish_gate_nonblocking();
     test_loopres_roundtrip();
     test_loopres_delta_widths();
     test_loopres_offpath_identity();

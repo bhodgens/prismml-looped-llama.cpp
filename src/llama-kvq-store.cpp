@@ -1917,10 +1917,15 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     if (!ring || (int64_t) ub_hi[0] > n_cell) {
         return; // no ring, or the window wraps: everything stays precise
     }
-    if (pub_state.load(std::memory_order_acquire) != 0) {
-        if (pub_state.load(std::memory_order_relaxed) == 1) {
-            return; // still fitting on the worker: new rows ride the precise tail (gh #64)
-        }
+    // gh #64: the poll never blocks on the fit. A fit in flight on the worker
+    // (gate 0) returns at once - the boundary rows ride the precise tail until
+    // it lands, the next poll extends. A finished fit (gate 2) joins without
+    // waiting (state 2/3), then extends below.
+    const int32_t gate = kvq_test_publish_gate(pub_state.load(std::memory_order_acquire), asy_publish);
+    if (gate == 0) {
+        return; // still fitting on the worker: new rows ride the precise tail
+    }
+    if (gate == 2) {
         join_publish(); // a finished publish: apply / clear it before extending
     }
     const int32_t bound = kvq_test_publish_boundary(ub_lo[0], n_crow);
@@ -1938,6 +1943,9 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     pub_pages.assign(q.page_tab.begin() + c0, q.page_tab.begin() + c1);
     pub_seq = seq;
 
+    // page-mirror copy of the chunk rows, one memcpy per row section. gh #64:
+    // keep this bounded here (measured ~30 ms of 285 MB per chunk); everything
+    // beyond it runs on the worker in the async handoff below.
     for (auto & l : layers) {
         const size_t nb1 = (size_t) G*ROW;
         // q8_0 rows of the chunk: ring cells -> page rows section [G][C][2*ROW]
@@ -1957,8 +1965,7 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     }
 
     const int32_t n_work = (int32_t) layers.size()*G*2; // (layer, head, K/V) fit units
-    const bool    asy    = getenv("LLAMA_KVQ_ASYNC_PUBLISH") != nullptr && work;
-    if (asy) {
+    if (asy_publish) {
         // gh #64 async handoff: the rows are in the pages (synchronous above); the
         // fit + upload + n_coarse bump run on the worker, poll just signals. Until
         // the join, the unpublished rows ride the precise tail window (fetch_state
@@ -2099,7 +2106,10 @@ bool llama_kvq_store::publish_loopres_plane(int32_t seq, int32_t il, int32_t g, 
             is_v ? (float) lrv : (float) lrk, is_v ? nwvd : nwdk, dst, refit, nullptr);
 }
 
-// decode thread: wait for the worker's publish and apply it
+// decode thread: apply the worker's publish if it landed; never wait. gh #64:
+// the callers are the next poll's publish_chunks (gate 2) and teardown paths
+// (set_n_coarse, release_from). Called only with pub_state != 1, so the wait
+// predicate is already true: the decode thread never blocks on the fit.
 void llama_kvq_store::join_publish() {
     if (pub_state.load(std::memory_order_acquire) == 0) {
         return;
