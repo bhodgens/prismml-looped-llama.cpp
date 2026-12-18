@@ -552,3 +552,49 @@ src/llama-context.cpp (w_scales param)
 - Host-side A/B evidence chain: jobd 683 (:34 still fired - wt patch not yet on host),
   685 (:34 gone; reshape abort at decode), 689 (build_rs fixed; segfault in gdn op),
   695/697 (crash pinned to rows+raw misread as replay), 701 (clean decode).
+
+## issue #146 RESOLVED: PTQ1_0 MMQ tiling pick J_best=0 (mmq.cuh:1837 GGML_ABORT) - mmq_args ODR split
+
+### Root cause (static, diffed against looped-qwen35 + ggml/master; confirmed by the build history)
+- NOT the smpbo/config-filter interaction the issue suspected: the pick loop
+  (ggml_cuda_mmq_pick_tiling, mmq.cu:164) and mmq_get_nbytes_shared are byte-identical to
+  the fork, and the ampere PTQ1_0 rows are unchanged. ggml_cuda_mul_mat_q itself asserts
+  J_best > 0 right after the pick (mmq.cu:297) - the pick can never return {0,0} on sm_86.
+- The real defect: the #135 rebranch created ggml/src/ggml-cuda/mmq-config.cuh (upstream
+  header split, ca230f755e lineage) which DEFINES its own `struct mmq_args` (upstream
+  layout: ..., stride_sample_dst, ntj, J_best, fusion; NO expert_bounds/ncols_max) - and
+  the rebranched mmq.cu includes ONLY mmq-config.cuh. But mmq.cuh (the fork kernel TU
+  header, included by all template-instances/mmq-instance-*.cu) still carried the FORK's
+  `struct mmq_args` (expert_bounds + tile_spec/type_dst + ncols_max + ntj) after the
+  d8d3e3f5c8 splice added tile_spec/ntj to the fork layout instead of adopting upstream's.
+- Consequence: TWO different definitions of the same type - mmq.cu builds 27 initializers
+  for the 27-field upstream struct (J_best at offset 200), while mmq-instance-*.cu define
+  `mul_mat_q_case<...>` against the fork layout (J_best at offset 216, i.e. inside the
+  zero-initialized fusion field of what the caller built). Same mangled symbol links fine:
+  every MMQ launch read args.J_best == 0 from padding -> mul_mat_q_switch_J default ->
+  GGML_ABORT at mmq.cuh:1837. Same ODR class as the #138 mmvq arg-shift, silent at link.
+- Fork contract: mmq.cu + mmq-instance TUs must share ONE mmq_args definition. The
+  worktree kernel already consumed the upstream fields (args.ntj, args.tile_spec,
+  args.type_dst), so the fork-layout struct in mmq.cuh is the residue to remove.
+
+### Fix (working tree, 3 files)
+- mmq.cuh: mmq_args struct := upstream/mmq-config.cuh form verbatim (expert_bounds and
+  ncols_max dropped; tile_spec/type_dst/y_scale in upstream order; ntj before J_best).
+  The two struct definitions are now byte-identical between mmq.cuh and mmq-config.cuh.
+- mmq-pq2-j128.cuh (consumes mmq_args via mmq.cuh): args.expert_bounds -> args.tile_spec;
+  the ncols_max == ncols_dst guard -> ntj == 1 (same condition: J128 stream-k runs only
+  the single-column-tile dense shape); all remaining args.ncols_max -> args.ntj;
+  args.dst cast to (float *) at the pq2_j128 kernel launch (upstream field is void *).
+- mmq.cu: dense init list ntj slot fixed (was `ne1` from the fork layout -> `ntj`);
+  fused_two init list now ends `(int64_t)((dst->ne[1] + tiling.J - 1)/tiling.J), tiling.J`
+  (ntj computed like the dense path; the extra fork-layout ncols_max slot removed).
+
+### Verify (jobd 709, socrates:0 RTX 3090 sm_86, CUDA 12.8, b135 tree re-staged + rebuilt)
+- Build: ggml-cuda + llama-cli RC=0, zero nvcc errors (runs 706/707/708 caught and fixed
+  the three mechanical follow-ups above: int->int64_t ntj, void* dst cast, fused_two ntj).
+- Decode: llama-cli Bonsai-PTQ1_0-stock.gguf -p "The quick brown fox" -n 16 -ngl 99,
+  CUDA_VISIBLE_DEVICES=0: GPU_EXIT=0, 16/16 tokens generated (generation 75.6 t/s,
+  prompt 113.4 t/s), ZERO hits for GGML_ABORT/GGML_ASSERT/SIGSEGV/J_best in the run log.
+  The mmq.cuh:1837 J_best=0 abort is gone; PTQ1_0 GPU decode completes end to end.
+- Evidence: ~/.gpu-jobd/logs/709.log on socrates; /tmp/gh146-verify.log; binary strings
+  confirm no ncols_max symbol remains.
