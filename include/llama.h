@@ -440,6 +440,8 @@ extern "C" {
         int32_t kvq_loopres_bits_k; // delta K avg bits (--kvq-loopres <bk>,<bv>)
         int32_t kvq_loopres_bits_v; // delta V avg bits
 
+        float prefill_block_prune_ratio; // prefill KV block-prune open-ratio R in (0,1]; <= 0 = off [EXPERIMENTAL]
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

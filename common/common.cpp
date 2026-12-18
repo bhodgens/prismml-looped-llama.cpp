@@ -1901,6 +1901,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kvq_loopres_bits_k = params.kvq.loopres_bits_k;
     cparams.kvq_loopres_bits_v = params.kvq.loopres_bits_v;
 
+    // prefill block-prune (issue #143): C API carries the ratio as float
+    // (0 = off default); eligibility and gating run in the kv cache
+    cparams.prefill_block_prune_ratio = params.prefill_block_prune_ratio;
+
     // note: params (and therefore params.kv_mean_center_path) is kept alive by the caller for
     // at least as long as it takes to call llama_init_from_model() with the returned cparams
     cparams.path_kv_mean_center = params.kv_mean_center_path.empty() ? nullptr : params.kv_mean_center_path.c_str();

@@ -100,6 +100,10 @@ struct llama_cparams {
     // kvq.enabled false every path below is untouched.
     llama_kvq_params kvq;
 
+    // prefill block-prune (issue #143): open-ratio R in (0, 1], 0 = off
+    // (absent flag: zero overhead, zero allocation, bit-identical to stock)
+    float prefill_block_prune_ratio = 0.0f;
+
     // kvq (CA-7 surprise 1): loop replay pass count of the active graph build.
     // No existing field carried it (the loop overlay only expands hparams at
     // load); the looped graph ctor sets it before any attention layer builds.

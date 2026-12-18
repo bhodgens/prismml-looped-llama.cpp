@@ -837,6 +837,12 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
     return std::make_unique<llama_kv_cache_context>(this);
 }
 
+void llama_kv_cache::set_context_params(const llama_cparams & cparams) {
+    // prefill block-prune (issue #143): mirror the opt-in ratio once at
+    // context init; 0 (absent flag) keeps the mask punch out
+    bp_ratio = cparams.prefill_block_prune_ratio;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
 
@@ -2432,6 +2438,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    // prefill block-prune: a new ubatch invalidates the previous plan
+    if (bp_state.active) {
+        bp_state.reset();
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2496,6 +2507,46 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        // prefill block-prune (issue #143): after the dense causal fill, punch
+        // pruned middle blocks to -INF. plans are built once per ubatch from
+        // the host-visible K rows; absent flag leaves this whole branch out.
+        // all layers share this one mask, so v1 keeps the UNION of per-layer
+        // keep-sets (keep if any layer wants the block) - conservative.
+        if (n_stream == 1 && causal_attn && !ubatch->is_pos_2d() && llama_blockprune_enabled(bp_ratio)) {
+            const uint32_t n_kv = (uint32_t) dst->ne[0];
+            const uint32_t n_rows_mask = (uint32_t) dst->ne[1];
+
+            // one plan per ubatch: build when the cache has enough full cells,
+            // else stay dense (the plan builder gates and logs its own reasons)
+            if (n_kv >= 64 && n_tokens >= 64) {
+                llama_blockprune_plan(*this, hparams, bp_ratio, v_cells[0],
+                        n_kv, n_tokens, bp_state);
+            }
+
+            if (bp_state.active && bp_state.n_blk == n_kv / 64) {
+                // union keep-set across layers
+                const uint32_t n_blk = bp_state.n_blk;
+                std::vector<uint8_t> keep(n_blk, 0);
+                for (const auto & lp : bp_state.layers) {
+                    if (lp.keep_block.size() == n_blk) {
+                        for (uint32_t b = 0; b < n_blk; ++b) {
+                            keep[b] |= lp.keep_block[b];
+                        }
+                    }
+                }
+                llama_blockprune_layer_plan plan_union;
+                plan_union.keep_block = std::move(keep);
+                for (uint32_t b = 0; b < n_blk; ++b) {
+                    plan_union.n_pruned += plan_union.keep_block[b] ? 0 : 1;
+                }
+
+                const uint64_t changed = llama_blockprune_apply_layer(dst->data,
+                        (size_t) dst->ne[0], n_rows_mask, dst->type == GGML_TYPE_F16, plan_union);
+                LLAMA_LOG_DEBUG("prefill block-prune: punched blocks=%u cells=%llu\n",
+                        plan_union.n_pruned, (unsigned long long) changed);
+            }
         }
 
         //const int64_t t_end = ggml_time_us();

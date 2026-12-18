@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-batch.h"
+#include "llama-blockprune.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
@@ -154,6 +155,10 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+
+    // prefill block-prune (issue #143): mirror the ratio once per update; 0
+    // (absent flag) keeps bp_ratio at the off default and the mask punch out
+    void set_context_params(const llama_cparams & cparams) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -316,6 +321,14 @@ public:
     // ubatch/cell has been seen; the flag lives for the cache instance
     bool posmask_vision_seen() const { return posmask_state.vision_seen; }
 
+    // prefill block-prune (issue #143): per-ubatch keep-set plans, filled at
+    // set_input time and consumed by the mask punch. inactive when the
+    // feature is off (absent flag = zero allocation, zero overhead)
+    const llama_blockprune_state & blockprune_state() const { return bp_state; }
+
+    // mirror the context's opt-in ratio into the cache (set in init_update)
+    void set_blockprune_ratio(float ratio) const { bp_ratio = ratio; }
+
     // posmask (C6): cheap host-side gate - observe the ubatch dims once, then
     // answer whether the 2D ext term in the dense mask can still fire. only
     // consulted when the cache keeps ext cells (mrope / ple).
@@ -443,6 +456,14 @@ private:
 
     // posmask (C6): sticky vision state, observed from const set_input paths
     mutable llama_posmask_state posmask_state;
+
+    // prefill block-prune (issue #143): per-ubatch plans; allocated lazily by
+    // llama_blockprune_plan only when the flag is present
+    mutable llama_blockprune_state bp_state;
+
+    // the open-ratio mirrored from the context cparams (cache has no cparams
+    // member); 0 = off, set once at context init
+    mutable float bp_ratio = 0.0f;
 
     void kpos_reset();    // all cells -> INT32_MAX
     void kpos_refresh();  // rebuild kpos from v_cells (v_cells is the source of truth)

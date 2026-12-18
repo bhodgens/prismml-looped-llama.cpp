@@ -373,6 +373,10 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
+    // prefill block-prune (issue #143): C API carries it as an int32 flag set
+    // (bit 0 = enabled) plus a ratio via common_context_params_to_llama
+    cparams.prefill_block_prune_ratio = params.prefill_block_prune_ratio;
+
     // kvq (plans/kvq C4): mirror the public scalars into the internal params.
     // loop_passes stays 1 here; the looped graph ctor overwrites it per build.
     // auto (issue #83): kvq_bits_k = -1 is the auto sentinel from common (the
@@ -627,6 +631,10 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // prefill block-prune (issue #143): mirror the opt-in ratio into every
+        // kv cache the memory module owns (noop for non-KV memory types)
+        memory->set_context_params(cparams);
 
         if (params.path_kv_mean_center != nullptr) {
             // collect every standard llama_kv_cache the memory module keeps for attention
@@ -5630,6 +5638,7 @@ llama_context_params llama_context_default_params() {
         /*.kvq_loopres_planes          =*/ 0,   // #68 loopres: default OFF
         /*.kvq_loopres_bits_k          =*/ 0,
         /*.kvq_loopres_bits_v          =*/ 0,
+        /*.prefill_block_prune_ratio  =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

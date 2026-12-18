@@ -129,6 +129,12 @@ struct llama_memory_i {
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
 
+    // optional per-context params hook (default noop); llama_kv_cache uses it
+    // to mirror the prefill block-prune ratio (issue #143)
+    virtual void set_context_params(const llama_cparams & cparams) {
+        GGML_UNUSED(cparams);
+    }
+
     // getters
     virtual bool get_can_shift() const = 0;
 

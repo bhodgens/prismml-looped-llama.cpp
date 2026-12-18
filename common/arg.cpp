@@ -1831,6 +1831,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
     add_opt(common_arg(
+        {"--prefill-block-prune"}, "RATIO",
+        "prefill KV block-prune open-ratio R in (0,1]; e.g. 0.15 or 0.12 (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.prefill_block_prune_ratio = std::stof(value);
+            if (params.prefill_block_prune_ratio <= 0.0f || params.prefill_block_prune_ratio > 1.0f) {
+                throw std::invalid_argument(string_format("error: --prefill-block-prune RATIO must be in (0, 1], got '%s'\n", value.c_str()));
+            }
+        }).set_env("LLAMA_ARG_PREFILL_BLOCK_PRUNE"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

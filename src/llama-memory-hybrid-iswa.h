@@ -56,6 +56,8 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    void set_context_params(const llama_cparams & cparams) override;
+
     bool get_can_shift() const override;
 
     void clear(bool data) override;
