@@ -11,6 +11,13 @@
 
 #pragma once
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
+
 #include "kvq-attn.cuh" // common.cuh + the per-cc capability gate (kvq_attn_supported_cc)
 #include "cp-async.cuh" // CP_ASYNC_AVAILABLE (NVIDIA-only, common.cuh:332) for the commit-group shim
 

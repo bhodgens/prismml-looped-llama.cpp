@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <functional>
 #include <vector>
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -86,6 +88,67 @@ struct ggml_cuda_device_info {
 };
 
 const ggml_cuda_device_info & ggml_cuda_info();
+
+// fork: q8_1 layout decision helpers (need ggml_cuda_info(); see common.cuh fork blocks)
+// Host-side wrapper used by both the quantizer call and the kernel switch.
+// Under GGML_CUDA_BATCH_INVARIANT the one-column case must run the same arithmetic as 2-8
+// columns, so it takes the planar layout (the SoA vec-dot sums in a different order).
+// Ampere (sm_80/86, including the 3060/3090/170HX): the #218 PT kernel wins at one column
+// too (+5.9% tg128 vs SoA on a 3060). Turing (sm_75) as well (+13.7% decode on a 2060 SUPER).
+// Ada and newer keep SOA_ISUM at one column (4070 win).
+// Lives here, after ggml_cuda_info(), because the body reads the current device's cc.
+// PQ2_0 multi-column mat-vec (mmvq-pq2_0.cuh): Ada and Hopper, plain 2D (no ids, no batch dims), 3-8 columns.
+// Batch invariance keeps the generic kernel.
+// Smallest column count sent to the PQ2_0 multi-column kernel. On Hopper that includes the 1- and 2-column mat-vecs of
+// plain decode (with the bias / gate+GLU fusion in its epilogue): it needs no per-weight decode and reaches 2.3-2.9 TB/s
+// on the larger projections where the generic tall-row path stops at 1.7-2.2. Elsewhere it starts at 3 columns (not
+// measured below that). GGML_CUDA_PQ2_MC_MIN=n (n >= 1) overrides it: 3 restores the pre-Hopper range, 9 or more sends
+// every column count to the generic kernels; 0 or unset keeps the default.
+static inline int ggml_cuda_pq2_mc_min(int cc) {
+    static const int env = getenv("GGML_CUDA_PQ2_MC_MIN") ? atoi(getenv("GGML_CUDA_PQ2_MC_MIN")) : 0;
+    if (env > 0) {
+        return env;
+    }
+    // A100 (cc 800) and B200 (cc 1000): one-column decode measured +23% / +17%. On B200 the summation order differs
+    // from the generic kernel (KL ~1e-4). RTX PRO 6000 (cc 1200) and RTX 4090 (Ada) were neutral, so they keep 3.
+    return (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_BLACKWELL_DC) ? 1 : 3;
+}
+
+static inline bool ggml_cuda_pq2_multicol(int ncols_dst) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED(ncols_dst);
+    return false;
+#else
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return !ggml_cuda_batch_invariant() && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+           (cc == GGML_CUDA_CC_ADA_LOVELACE || cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_AMPERE ||
+            cc == GGML_CUDA_CC_BLACKWELL_DC) &&
+           ncols_dst >= ggml_cuda_pq2_mc_min(cc) && ncols_dst <= 8;
+#endif
+}
+
+static inline ggml_cuda_q8_1_layout ggml_cuda_q8_1_layout_host(ggml_type type_src0, int ncols_dst, bool has_ids, bool plain_2d = true) {
+    if (type_src0 == GGML_TYPE_PQ2_0 && plain_2d && !has_ids && ggml_cuda_pq2_multicol(ncols_dst)) {
+        return GGML_CUDA_Q8_1_PQ2;
+    }
+    const ggml_cuda_q8_1_layout l = ggml_cuda_q8_1_layout_for(type_src0, ncols_dst, has_ids);
+    if (l == GGML_CUDA_Q8_1_Q1B) {
+        // GGML_CUDA_Q1_BITSERIAL=0 keeps the plain block_q8_1 layout (A/B switch)
+        static const bool q1b_on = getenv("GGML_CUDA_Q1_BITSERIAL") == nullptr || atoi(getenv("GGML_CUDA_Q1_BITSERIAL")) != 0;
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        return q1b_on && !ggml_cuda_batch_invariant() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && cc != GGML_CUDA_CC_DGX_SPARK ? GGML_CUDA_Q8_1_Q1B : GGML_CUDA_Q8_1_AOS;
+    }
+    if (l == GGML_CUDA_Q8_1_SOA_ISUM && ggml_cuda_batch_invariant()) {
+        return GGML_CUDA_Q8_1_PT;
+    }
+    if (l == GGML_CUDA_Q8_1_SOA_ISUM) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && cc < GGML_CUDA_CC_ADA_LOVELACE) {
+            return GGML_CUDA_Q8_1_PT;
+        }
+    }
+    return l;
+}
 
 bool ggml_cuda_pool_debug_enabled();
 
@@ -179,6 +242,98 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+// Fused recurrent-state gather for GATED_DELTA_NET. build_rs materialises GET_ROWS(cache, s_copy)
+// into a temp per layer that only the GDN kernel reads; when the graph evaluator can prove that, it
+// skips the GET_ROWS and records the gather here so the kernel reads cache row ids[seq] directly.
+struct ggml_cuda_gated_delta_net_gather {
+    const float *   base       = nullptr; // cache rows [row_stride floats each]
+    const int32_t * ids        = nullptr; // per-seq row index
+    int64_t         row_stride = 0;       // in floats
+};
+
+// Owned by the backend context that evaluates the graph: registrations are keyed by node pointer,
+// so they are only meaningful for the evaluation that made them. Reset at the start of every
+// graph evaluation/capture; never shared between contexts or threads.
+struct ggml_cuda_gdn_gather_context {
+    std::unordered_map<const ggml_tensor *, ggml_cuda_gated_delta_net_gather> gathers;
+
+    void reset() {
+        gathers.clear();
+    }
+
+    void set(const ggml_tensor * gdn, const ggml_cuda_gated_delta_net_gather & gather) {
+        gathers[gdn] = gather;
+    }
+
+    const ggml_cuda_gated_delta_net_gather * find(const ggml_tensor * gdn) const {
+        const auto it = gathers.find(gdn);
+        return it == gathers.end() ? nullptr : &it->second;
+    }
+};
+
+// GDN decode conv chain fused into one launch (on by default, GGML_CUDA_GDN_FUSION=0 disables it): the conv-state
+// GET_ROWS is skipped and registered under the CONCAT it feeds; the CONCAT launches the fused kernel, which also
+// computes the conv-state CPY, SSM_CONV + SILU and the q/k L2_NORM, and those nodes are marked done. Keyed by node
+// identity, valid for one graph evaluation, owned by the evaluating context (reset with the other per-evaluation
+// registries).
+struct ggml_cuda_gdn_conv_context {
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> gathers; // CONCAT -> the GET_ROWS it replaces
+    std::unordered_set<const ggml_tensor *>                      done;    // nodes computed by a fused launch
+
+    void reset() {
+        gathers.clear();
+        done.clear();
+    }
+};
+
+// A Hadamard transform (MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD, optionally preceded by the sign
+// flip) whose only consumers are PTQ1_0 mat-vecs writes the q8_1-quantized activation into its own
+// output buffer instead of the F32 result (the quantized rows are 9/8 bytes per element, so they
+// fit in the F32 allocation), and the mat-vecs skip their quantize launch. The output buffer's
+// lifetime is exactly the consumers' lifetime, so nothing about allocation changes. Keyed by tensor
+// identity (the transform output and every reshape view of it that a mat-vec consumes), never by
+// data pointer: ggml-alloc recycles a dead output's block for later tensors in the same graph, and a
+// later PTQ1_0 mat-vec whose src1 landed there must not mistake its F32 rows for q8_1. Valid for one
+// graph evaluation.
+struct ggml_cuda_fwht_q8 {
+    ggml_cuda_q8_1_layout layout = GGML_CUDA_Q8_1_AOS;
+    int64_t               ne0    = 0;       // padded row width the quantizer wrote (what the mat-vec expects)
+    int64_t               ncols  = 0;       // rows quantized (src1->ne[1] of every consumer)
+    const void *          data   = nullptr; // the q8_1 rows: the transform's own output buffer, or a pool block
+                                            // held for the rest of the graph when that buffer aliases the input
+};
+
+struct ggml_cuda_fwht_q8_context {
+    std::unordered_map<const ggml_tensor *, ggml_cuda_fwht_q8> entries;
+    std::vector<std::unique_ptr<ggml_cuda_pool_alloc<char>>> held; // released at reset(), newest first (VMM pool is LIFO)
+    // nodes a fusion already computed ahead of their position in the graph (ggml_cuda_try_fuse look-ahead);
+    // the evaluation loop skips them
+    std::unordered_set<const ggml_tensor *> precomputed;
+
+    // the implicit destructor would release `held` oldest first, which the VMM pool asserts on. The
+    // owning context also calls reset() before its pools go away (this member is declared before them).
+    ~ggml_cuda_fwht_q8_context() {
+        reset();
+    }
+
+    void reset() {
+        entries.clear();
+        precomputed.clear();
+        while (!held.empty()) {
+            held.pop_back();
+        }
+    }
+
+    void set(const ggml_tensor * out, const ggml_cuda_fwht_q8 & e) {
+        entries[out] = e;
+    }
+
+    const ggml_cuda_fwht_q8 * find(const ggml_tensor * out) const {
+        const auto it = entries.find(out);
+        return it == entries.end() ? nullptr : &it->second;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -237,6 +392,11 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    // fork: per-evaluation fusion registries (GDN gather/conv, FWHT->q8_1)
+    ggml_cuda_gdn_gather_context gdn_gather_context;
+    ggml_cuda_fwht_q8_context    fwht_q8_context;
+    ggml_cuda_gdn_conv_context   gdn_conv_context;
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
@@ -250,6 +410,12 @@ struct ggml_backend_cuda_context {
     cudaStream_t stream() { return stream(device, curr_stream_no); }
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
+
+    ggml_cuda_gdn_gather_context & gdn_gathers() { return gdn_gather_context; }
+
+    ggml_cuda_fwht_q8_context & fwht_q8() { return fwht_q8_context; }
+
+    ggml_cuda_gdn_conv_context & gdn_conv() { return gdn_conv_context; }
 
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {

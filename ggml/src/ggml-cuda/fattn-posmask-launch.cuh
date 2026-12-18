@@ -456,7 +456,7 @@ static void launch_fattn_posmask_prefill(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
+        launch_fattn_combine_results<DV>(lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

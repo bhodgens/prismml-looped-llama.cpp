@@ -2,8 +2,12 @@
 
 #include "common-float.cuh"
 
-#include "mmq-config.cuh"
 #include "vecdotq.cuh"
+
+// fork mmq.cuh provides its own config machinery; upstream mmq-config.cuh otherwise
+#ifndef GGML_CUDA_MMQ_FORK_CONFIG
+#include "mmq-config.cuh"
+#endif
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
 static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;

@@ -190,6 +190,7 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
 // mirrors:

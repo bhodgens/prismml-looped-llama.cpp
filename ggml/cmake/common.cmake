@@ -128,6 +128,12 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
 
         file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-*.cu")
         list(APPEND SRCS ${MMA_SRCS})
+
+        # fork-era quantized-KV mma instances use the single-type prefix (e.g. q4_0-ncols1_...)
+        if (TYPE_K STREQUAL TYPE_V AND NOT TYPE_K STREQUAL "f16")
+            file(GLOB MMA_SRCS_Q "${DIR}/template-instances/fattn-mma-f16-instance-${TYPE_K}-*.cu")
+            list(APPEND SRCS ${MMA_SRCS_Q})
+        endif()
     endforeach()
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)

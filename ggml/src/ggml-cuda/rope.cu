@@ -817,7 +817,7 @@ static __global__ void rms_norm_mul_rope_f32(
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
-            const T * xc = x + sample*s03 + channel*s02 + row*s01;
+            const float * xc = x + sample*s03 + channel*s02 + row*s01;
 
             const uint32_t mul_row     = fastmodulo(row,     mul_nrows_packed);
             const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
@@ -1037,6 +1037,9 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
             freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
+    };
+    if (dst_type == GGML_TYPE_F32) {
+        launch((const float *) x->data, (float *) dst_d);
     } else if (dst_type == GGML_TYPE_F16) {
         rms_norm_mul_rope_cuda((const float *) x->data, (half *) dst_d,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,

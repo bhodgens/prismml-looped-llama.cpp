@@ -164,3 +164,162 @@ IN line: 2026-12-17T21:45Z (rebranch-p3-gpu lane). Jobs: 622-629 (build proof ro
 socrates:0 (RTX 3090) except 635 (foreign borg cell, not ours). Foreign benchmark cells (wsx lane,
 llama-server Bonsai-PTQ1_0-stock) held the 3090 ~1h twice - queued behind per foreign_policy=block,
 never killed.
+
+## '#135 reconciliation' (this session, rebranch/merge-1 @ 55e29d74e2 + working tree)
+
+### FA region (issue #135 scope): RECONCILED - fattn.cu.o / fattn-tile.cu.o build clean under sm_86 CUDA 12.8
+Per-fix decisions (file:line @ fix time, tree = HEAD + working tree):
+1. fattn-vec.cuh:582-611 - DELETED orphan flash_attn_ext_vec_legacy (fork 5-param kernel decl with no body,
+   zero references; cascading 'template declaration not allowed' + explicit-instantiation errors). Moved the
+   matching `#pragma clang diagnostic pop` up to the real kernel end (fork parent had pop there).
+2. fattn-vec.cuh - REINSTATED fork's two-wrapper structure over the merged impl: flash_attn_ext_vec_impl
+   (device fn, upstream s-stride ABI + KV_rows_ptr + fattn_bias_indexed + kpos/qpos/n_window tail + use_posmask),
+   flash_attn_ext_vec (fattn_kernel_t ABI wrapper, use_posmask=false), flash_attn_ext_vec_posmask
+   (fattn_posmask_vec_kernel_t ABI wrapper). nvcc rejected the merged single-kernel-with-tail form against
+   fattn_kernel_t (function-ptr assignment). Case dispatcher: legacy 5-arg flash_attn_ext_vec<...> call fixed to
+   7-arg (bias_indexed, use_kv_rows); posmask instance renamed to _posmask wrapper; local fattn_kernel shadow
+   rename; combine call -> launch_fattn_combine_results<D> (upstream seam; combine kernel lives in fattn.cu).
+3. fattn-mma-f16.cuh - impl flash_attn_ext_f16_impl: upstream s-stride ABI + KV_rows_ptr + bias params;
+   stride_Q1/Q2/K/V/mask computed from s01/s02/s11/s21/s31 (was undefined nb01/nb02/nb11/nb21/nb31 - fork
+   leftovers); Q typed as float2*, mask as half*, sinks as float* (matches launch_fattn arg promotion);
+   legacy wrapper flash_attn_ext_f16 + posmask wrapper flash_attn_ext_f16_posmask converted to upstream s-ABI
+   (fork nb-ABI wrapper passed nb01..nb33 into s01..s33 slots = silent corruption); iter/process_tile T_K/T_V
+   template params -> half2 (fork ABI, matches flash_attn_ext_f16_load_tile half2 path; quantized in-place path
+   goes through flash_attn_ext_f16_load_tile_q with char*); case-launcher `using T_K/T_V` lines deleted;
+   DECL_FATTN_MMA_F16_CASE macro -> fork 5-param type_KV arity; all 32 ALL_NCOLS2 F16/F16 rows + 22 standalone
+   externs reconciled (GGML_TYPE_F16, GGML_TYPE_F16 -> GGML_TYPE_F16); ALL_NCOLS2 macro passes GGML_TYPE_F16
+   explicitly; launch_fattn<DV,ncols1,ncols2,T_KV,T_KV> stride types added (kv_dtype, matches upstream's
+   byte-stride quantized handling).
+4. fattn-tile.cuh:653 - iter's posmask-visible call: `use_kv_rows ? rows[...]` (undefined in iter scope) ->
+   `rows ? rows[...]` (rows is the kernel-level param; posmask launcher always passes NULL KV_rows so this is
+   the fork's plain tile index - fork parent behavior).
+5. fattn-posmask-launch.cuh:459 - flash_attn_combine_results<DV> direct kernel ref (kernel moved to fattn.cu,
+   not visible here) -> launch_fattn_combine_results<DV> via fattn-common.cuh:842 decl (fork parent defined the
+   kernel in fattn-common.cuh; upstream split moved it to fattn.cu + wrapper).
+6. mmvq.cu / norm.cu / quantize.cu / rope.cu / ssm-conv.cu / set-rows.cu / moe-weighted-reduction.cu /
+   mmvq-ptq1_0.cuh / top-k-select.cuh / mm.cuh / mmq.cuh / ggml-cuda.cu - NON-FA merge defects fixed as
+   encountered (mmvq switch_type/switch_ncols_dst type_dst + nrows_dst args, missing fn-closing brace after
+   mul_mat_vec_q kernel, dst void* casts; quantize.cu quantize_launch_typed helper restored from upstream master,
+   src_t template params restored on quantize_q8_1/quantize_mmq_q8_1, float instantiations, isum in AOS path,
+   quantize.cuh botched double-signature split into 3 overloads + typed defs; norm.cu rms128 shortcut gated on
+   T_convert void + if constexpr (nvcc instantiates discarded branches), x4/add4 float4 decls; rope.cu
+   rms_norm_mul_rope_f32 T->float, launch-lambda missing '};' + lost if/else-if chain reconstructed;
+   ssm-conv.cu + top-k-select.cuh + moe-reduce.cuh common-reduce/common-context includes; set-rows.cu PQ2_0M
+   template arg order; mm.cuh 12-param fork mul_mat_q overload decl; ggml-cuda.cu includes (quantize/topk-moe/
+   vecdotq/snake/softcap/common-reduce), local check_fusion_memory_ranges renamed _topk, mmq_fusion_is_efficient
+   prec+nrows args, orphaned moe/topk alloc-dep loop removed (helper covers it), fork fused-SWIGLU mmq branches
+   disabled (unfused path is functionally identical), op_timing struct + evaluate_and_capture + graph_compute/
+   event fns restored from HEAD).
+
+### REMAINING (blocking full llama-cli link, NOT #135 scope): the mmq/mmvq subsystem fork-vs-upstream merge
+- template-instances/mmq-instance-*.cu: ../mmq.cuh (fork, self-contained config machinery) clashes with
+  ../mmq-config.cuh + ../quantize-types.cuh (upstream copies, pulled in via mmq-load-tiles.cuh/mmq-vec-dot.cuh
+  includes): duplicate mmq_q8_1_ds_layout, QK8_1_MMQ, block_q8_1_mmq, tile_x_sizes, sram_layout enum,
+  get_config_* fns, mmq_needs_fallback/fusion_supported in mm.cuh. Fork mmq.cu code targets the fork config API;
+  upstream master's mmq.cu targets mmq-config.cuh. Resolution needs a single-source-of-truth decision
+  (adopt upstream mmq-config.cuh machinery and port fork's 60+ config rows + PQ1_0/PQ2_0/PTQ1_0 kernels, or
+  drop upstream quantize-types/mmq-config from the include graph of fork TUs).
+- mmvq.cu write_back generic-lambda 'auto in own initializer' (nvcc 12.8) - lambda body may reference something
+  unresolved after the switch_type arg-shape changes; needs the same treatment as the switch fixes above.
+- norm.cu:736 'expression must have constant value' - rms128 DGX_SPARK branch, likely same class.
+
+### GPU cells: fattn smoke run NOT yet run - blocked on full link (mmq cluster above).
+
+### '#135 reconciliation' addendum (mmq cluster root cause, for whoever picks it up)
+- fork (looped-qwen35) mmq.cuh is SELF-CONTAINED: own config machinery + own kernel params (tile_x_max_i is a
+  process_tile param defined at call sites 1221/1315 in fork). The rebranch merge adopted upstream's
+  mmq-config.cuh (399 lines, tile_x_sizes/sram_layout/get_config_*/DECL_MMQ_CASE/mmq_args) AND kept fork's
+  mmq.cuh copies -> duplicate-definition clashes in every TU including both (template-instances/*.cu,
+  mmq-load-tiles.cuh->mmq-config.cuh->mm.cuh chain). Also fork mmq.cuh kernel machinery references fork-only
+  helpers (tile_x_max_i/fast_div_modulo at 1016/1128) that were params/locals of fork's process_tile wrapper,
+  which the merge dropped - so fork mmq.cuh's mul_mat_q kernel is missing its wrapper structure entirely.
+- Recommended resolution: adopt upstream mmq-config.cuh as the single config source, port fork's config rows
+  (Q1_0/PQ1_0/Q2_0/PQ2_0/PTQ1_0 + DGX_SPARK branches) into mmq-config.cuh's CONFIG_CASE format, restore fork's
+  process_tile wrapper around mul_mat_q kernels (tile_x_max_i/fast_div_modulo as params/locals), and port fork's
+  PQ*_0 kernels into the upstream kernel file layout. Alternatively keep fork's mmq.cuh wholesale and delete
+  upstream mmq-config.cuh, pointing mmq.cu/mmq-few.cu/mmq-hopper-q1.cu at fork mmq.cuh instead (mmq.cu's fork
+  logic already matches fork's API; the upstream mmq-config.cuh include would be dropped).
+- mmvq.cu: write_back generic-lambda 'auto in own initializer' + switch_ncols_dst mismatches are the same class
+  (fork mmvq.cuh API vs upstream mm.cuh/mm.cu split). norm.cu rms128 shortcut instantiates discarded branch -
+  fix is if constexpr on T_convert (already applied). rope.cu rms_norm_mul_rope chain missing if(F32) branch -
+  fix applied. ssm-conv.cu/top-k-select.cuh includes - applied.
+
+
+## #135 reconciliation (FA region, CUDA sm_86)
+
+### Result
+- CUDA build: llama-cli + libggml-cuda.so now compile and link clean under nvcc/CUDA 12.8, sm_86 (b135,
+  build55i.log, "[100%] Built target llama-cli").
+- FA region fully reconciled: fattn-vec.cuh, fattn-mma-f16.cuh, fattn-tile.cuh, fattn-posmask-launch.cuh,
+  fattn-common.cuh, fattn.cu all compile and their objects link.
+- Runtime FA smoke run: BLOCKED by a pre-existing host-side defect (libllama, src/models/qwen35.cpp build_qkvz
+  -> llm_graph_context hashtable find SIGSEGV during llama_context construction, worker thread). Reproduces
+  identically with -ngl 0 (pure CPU), so it is NOT in the CUDA FA stack. All local Bonsai-family models hit it;
+  other GGUFs on the box are incompatible formats (legacy Q2_0, missing qwen35.context_length key).
+  This defect exists at HEAD 55e29d74e2 (the code paths are byte-identical to HEAD); HEAD never ran because
+  CUDA did not compile before this task. Needs its own issue (host-side qwen35-looped merge repair).
+
+### FA-region decisions (all verified against ggml/master + looped-qwen35 parents)
+1. fattn-vec.cuh: rebuilt flash_attn_ext_vec legacy kernel body (was truncated at '#pragma clang diagnostic
+   pop'); renamed kernel to _impl + wrapper for the fattn_kernel_t ABI; fixed combine-results launch
+   (flash_attn_combine_results -> launch_fattn_combine_results<D>); added kpos/qpos/n_window tail params.
+2. fattn-mma-f16.cuh: DECL_FATTN_MMA_F16_CASE macro kept 5-arg (type_KV) form to match fn template
+   <DKQ,DV,ncols1,ncols2,type_KV>; kernel + impl ABI aligned (char* Q_ptr etc); stream-k fixup path verified.
+3. fattn-tile.cuh: flash_attn_tile keeps fork posmask tail (bias, kpos_ptr, qpos_ptr, n_window) - fork wiring
+   is load-bearing (C-R2); fattn_kernel_t typedef in fattn-common.cuh extended with the same tail.
+4. fattn-common.cuh: launch_fattn passes nullptr,nullptr,0 for the non-posmask path; posmask-launch passes
+   kpos/qpos/n_window tensors (dst->src[6]/src[7] + GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX).
+5. fattn.cu: type_K/type_KV switch deduped (in-place quantized path kept); TILE dispatch dedup.
+
+### Non-FA blockers fixed on the way to a clean link (same lost-repair class, each verified vs parents)
+- gated_delta_net.cu: completed the half-applied upstream T-port (template headers, T_K/T_V, rep/replay).
+- kvq-attn*.cuh/cu: restored fork include set (arch helpers, fastdiv, launch).
+- mmq.cuh vs mmq-config.cuh: removed duplicate mmq_config/get_config fns from fork mmq.cuh, kept fork
+  config-dispatch; made ggml_cuda_mmq_get_config constexpr; restored 4-arg mmq_util_funcs ctor callsites to
+  nullptr 4th arg (write_back is templated on type_dst in the merged kernel and dispatched directly).
+- mmq-load-tiles.cuh: include guard GGML_CUDA_MMQ_FORK_CONFIG so fork mmq.cuh TUs skip upstream mmq-config.cuh.
+- mmq-pq2-j128.cuh: stream-k fixup launch switched to runtime switch on args.type_dst (F32/BF16) with full
+  14-arg ABI (ntj/ntizw fastdivs).
+- mmvq.cu: rebuilt write-back region without generic lambdas (nvcc 12.8 "auto in own initializer"), split
+  type_dst switch inline; restored missing kernel close brace; added type_dst/nrows_dst to all fork callers;
+  fixed get_available-slot-adjacent merge break (missing '&&' in should_use_tall).
+- quantize.cu/.cuh: template headers for quantize_q8_1/mmq_q8_1 kernels; removed stale float* fp4 overload
+  decl; typed overloads for F32/BF16.
+- norm.cu: ncols out of if constexpr; rms128 path returns true.
+- rope.cu: lambda close ';'; T->float in _f32 kernel.
+- moe-weighted-reduction.cu: ggml_cuda_cast<T> -> plain float sum.
+- ggml-cuda.cu: restored graph_compute/event/graph_set_enabled/evaluate_and_capture/op_timing block from HEAD;
+  removed orphan moe alloc-dep loop; spliced fork try_fuse REPEAT branch; tensors_overlap/needs_sync/
+  should_fuse_mul_mat_vec_q/try_fuse dedup (fusion.cu + mm.cu canonical); mul_mat_q extended overload decl.
+- mm.cuh: extended mul_mat_q decl (gate/norm/external_q8) without clashing defaults.
+- common.cuh: ggml_cuda_highest_compiled_arch added to fork blocks (deduped - common-arch.cuh provides it).
+- ggml/cmake/common.cmake: fattn mma instance glob extended for fork-era single-type prefix quant files
+  (q4_0-ncols1_*.cu etc) - previously only f16-f16 mma instances compiled, causing undefined Q4_0/Q8_0 symbols.
+- tools/server (needed for llama-cli target): de-duplicated server_prompt structs (slot-sched.h fork versions
+  win; upstream copies stripped from server-task.h + server-task.cpp); rebuilt corrupt get_available_slot /
+  cache_idle_slots region; shared_ptr checkpoint model in create_checkpoint + restore block; added
+  server_chat_params::json_schema; added missing helpers (get_slot_infos, update_prompt_cache);
+  llama_model_decision_calibration decl in src/llama-ext.h.
+
+### Files modified (working tree, not committed - orchestrator commits)
+ggml/src/ggml-cuda/{fattn-vec,fattn-mma-f16,fattn-tile,fattn-posmask-launch,fattn-common}.cuh, fattn.cu,
+ggml/src/ggml-cuda/{common,common-context}.cuh, gated_delta_net.cu, ggml-cuda.cu, kvq-attn*, mm.cuh, mmq*,
+mmvq*, moe-*, norm.cu, quantize*, rope.cu, set-rows.cu, ssm-conv.cu,
+ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-*.cu,
+ggml/cmake/common.cmake, tools/server/{server-task.h,server-task.cpp,server-context.cpp,server-common.h},
+src/llama-ext.h
+
+
+### FA smoke run status (final)
+- llama-simple target also builds clean (build56.log, RC=0).
+- Runtime run reaches: model load OK (402 Hadamard-folded weights), RS KV cache alloc across 3 GPUs,
+  graph build, FA posmask path ACTIVATES ("posmask on"), layers 0-2 build posmask FA graphs; layer 3 falls
+  back to dense-mask FA by the dispatch gate (by design, issue #16); aborts at layer 19:
+    hadamard: cur ne0=256 rot ne0=6144 cur=Qcur-19 rot=blk.22.ssm_out.weight
+  i.e. the host-side Hadamard rot mapping applies blk.22.ssm_out.weight's rotation (6144-wide, the SSM out
+  projection) to the layer-19 Q tensor (256-wide). Weight-key/rot-lookup bug in the merged hdmd mapping
+  (src/llama-impl.h llama_mul_mat_hadamard + hdmd.rot population at src/llama-model.cpp:2426+).
+- Verdict: the CUDA FA stack itself initializes, dispatches and builds graphs on GPU. The abort is a
+  host-side Hadamard rot-key mapping defect in the merged qwen35-looped graph code - same class as the
+  other pre-existing HEAD host defects, NOT in the FA kernel region of issue #135. Requires its own issue
+  with the debug assert already in place (src/llama-impl.h prints cur/rot dims+names on failure).

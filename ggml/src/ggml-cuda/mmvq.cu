@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
+#include "convert.cuh"
 #include "mmvq.cuh"
 #include "l2-hint.cuh"
 #include "mmvq-ptq1_0.cuh"
@@ -826,8 +827,6 @@ static __global__ void mul_mat_vec_q(
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
-    // dst rows are contiguous; with ids the per-slot row stride is stride_channel_dst, not stride_col_dst
-    const uint32_t nrows_dst = ids ? stride_channel_dst : stride_col_dst;
 
     constexpr bool use_gate = has_gate;
     bool use_bias = false;
@@ -954,7 +953,7 @@ static __global__ void mul_mat_vec_q(
             }
         }
         if (lane == 0 && row_ok) {
-            float * dst_row = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + warp;
+            float * dst_row = (float *) dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + warp;
             [[maybe_unused]] const uint32_t channel_bias = ids ? channel_x : channel_dst;
             [[maybe_unused]] const int64_t  bias_off     = sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row0 + warp;
 #pragma unroll
@@ -1030,7 +1029,7 @@ static __global__ void mul_mat_vec_q(
                 acc_gate = warp_reduce_sum<warp_size>(acc_gate);
             }
             if (lane == 0 && row_ok) {
-                float * dst_row = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + warp;
+                float * dst_row = (float *) dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + warp;
                 [[maybe_unused]] const uint32_t channel_bias = ids ? channel_x : channel_dst;
                 [[maybe_unused]] const int64_t  bias_off     = sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row0 + warp;
                 float result = acc;
@@ -1291,8 +1290,11 @@ static __global__ void mul_mat_vec_q(
     const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
 
     // sum up partial sums and write back result, dst_row0 is of the type of dst
-    const auto write_back = [&](auto * dst_row0) {
-        typedef std::remove_pointer_t<decltype(dst_row0)> dst_t;
+    switch (type_dst) {
+        case GGML_TYPE_F32: {
+            typedef float dst_t;
+            float * dst_row0 = (float *) dst + offset_dst;
+        
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
@@ -1327,7 +1329,6 @@ static __global__ void mul_mat_vec_q(
                         }
                         result += x_biases[j];
                         if (use_gate) {
-                            float gate_value = tmp_gate[j][i];
                             if constexpr (type == GGML_TYPE_NVFP4) {
                                 gate_value *= gate_scales;
                             }
@@ -1356,22 +1357,93 @@ static __global__ void mul_mat_vec_q(
             }
         }
     };
-    switch (type_dst) {
-        case GGML_TYPE_F32:
-            write_back((float *) dst + offset_dst);
-            break;
-        case GGML_TYPE_BF16:
-            write_back((nv_bfloat16 *) dst + offset_dst);
-            break;
-        default:
-            __trap(); // the host code allows F32 and BF16 results only
-    }
+    
 
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
+    }
+        } break;
+        case GGML_TYPE_BF16: {
+            typedef nv_bfloat16 dst_t;
+            nv_bfloat16 * dst_row0 = (nv_bfloat16 *) dst + offset_dst;
+            
+        
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+            for (int l = 0; l < nwarps-1; ++l) {
+                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                if constexpr (has_fusion) {
+                    if constexpr (has_gate) {
+                        tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
+                    }
+                }
+            }
+            tmp[j][i] = warp_reduce_sum<warp_size>(tmp[j][i]);
+            if constexpr (has_fusion) {
+                if constexpr (has_gate) {
+                    tmp_gate[j][i] = warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                }
+            }
+
+            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
+                float result = tmp[j][i];
+                if constexpr (has_fusion) {
+                    if constexpr (type == GGML_TYPE_NVFP4) {
+                        result *= x_scales;
+                    }
+                    result += x_biases[j];
+                    if constexpr (has_gate) {
+                        float gate_value = tmp_gate[j][i];
+                        if constexpr (type == GGML_TYPE_NVFP4) {
+                            result *= x_scales;
+                        }
+                        result += x_biases[j];
+                        if (use_gate) {
+                            if constexpr (type == GGML_TYPE_NVFP4) {
+                                gate_value *= gate_scales;
+                            }
+                            gate_value += gate_biases[j];
+                            switch (active_glu) {
+                                case GGML_GLU_OP_SWIGLU:
+                                    result *= ggml_cuda_op_silu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_GEGLU:
+                                    result *= ggml_cuda_op_gelu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_OAI:
+                                    result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_CLAMP:
+                                    result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                                    break;
+                                default:
+                                    result = result * gate_value;
+                                    break;
+                            }
+                        }
+                    }
+                    dst_row0[j*stride_col_dst + i] = ggml_cuda_cast<dst_t>(result);
+                }
+            }
+        }
+    };
+    
+
+    if constexpr (!has_fusion) {
+        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
+    }
+    if constexpr (type != GGML_TYPE_NVFP4) {
+        GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
+    }
+        } break;
+        default:
+            __trap(); // the host code allows F32 and BF16 results only
     }
 }
 
@@ -1642,12 +1714,12 @@ static void mul_mat_vec_q_switch_fusion(
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             if (fusion.gate != nullptr) {
                 mul_mat_vec_q_launch<type, c_ncols_dst, true, true, small_k, halve_iters, tall>(y_soa, y_pt, launch_params,
-                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     vx, vy, ids, fusion, dst, type_dst, ncols_x, c_ncols_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                      channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                      sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
             } else {
                 mul_mat_vec_q_launch<type, c_ncols_dst, true, false, small_k, halve_iters, tall>(y_soa, y_pt, launch_params,
-                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     vx, vy, ids, fusion, dst, type_dst, ncols_x, c_ncols_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                      channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                      sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
             }
@@ -1659,7 +1731,7 @@ static void mul_mat_vec_q_switch_fusion(
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
     mul_mat_vec_q_launch<type, c_ncols_dst, false, false, small_k, halve_iters, tall>(y_soa, y_pt, launch_params,
-        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+        vx, vy, ids, fusion, dst, type_dst, ncols_x, c_ncols_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
@@ -1733,7 +1805,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         if (y_layout == GGML_CUDA_Q8_1_PQ2) {
             // layout_host only picks PQ2 for plain 2D calls; bias / gate fusion is applied in the kernel's epilogue
             GGML_ASSERT(!ids && nchannels_dst == 1 && nsamples_dst == 1);
-            mul_mat_vec_pq2_0_mc_switch(vx, vy, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream, fusion);
+            mul_mat_vec_pq2_0_mc_switch(vx, vy, (float *) dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream, fusion);
             return;
         }
     }
@@ -1744,7 +1816,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // applies, otherwise the generic kernel below. WS38: the planar kernel now also builds and
         // runs on HIP/RDNA (hardware v_perm_b32 digit walk, sdot4/sudot4 dp4a, CUDA-semantics
         // byte-perm verified on gfx1151); on HIP it only takes 2-8 columns, 1 stays on AoS vec_dot.
-        if (!ids && !y_soa && mul_mat_vec_ptq1_0_pt_switch(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst,
+        if (!ids && !y_soa && mul_mat_vec_ptq1_0_pt_switch(vx, vy, fusion, (float *) dst, ncols_x, nrows_x, ncols_dst,
                                                  stride_row_x, stride_col_y, stride_col_dst,
                                                  nchannels_dst, nsamples_dst, stream)) {
             return;
@@ -1752,7 +1824,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         // plain 2D one column on Hopper: K-block-stationary kernel, bit-exact with the generic one below
         if (!ids && y_soa && ncols_dst == 1 && nchannels_dst == 1 && nsamples_dst == 1 &&
-            mul_mat_vec_ptq1_0_ks_switch(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream)) {
+            mul_mat_vec_ptq1_0_ks_switch(vx, vy, fusion, (float *) dst, ncols_x, nrows_x, stride_row_x, stream)) {
             return;
         }
 #endif
@@ -1888,7 +1960,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                       nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters, c_tall);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters, c_tall>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    vx, vy, ids, fusion, dst, type_dst, ncols_x, c_ncols_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, y_soa, y_pt,
                     stream);
@@ -1985,19 +2057,19 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_PQ1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_PQ1_0>
-                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, y_layout, stream);
             break;
         case GGML_TYPE_PQ2_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_PQ2_0>
-                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, y_layout, stream);
             break;
         case GGML_TYPE_PTQ1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_PTQ1_0>
-                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, y_layout, stream);
             break;
@@ -2260,7 +2332,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), y_layout, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), y_layout, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -2286,7 +2358,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00, ne1,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, y_layout, stream);
@@ -2318,7 +2390,7 @@ void ggml_cuda_op_mul_mat_vec_q(
     ggml_cuda_mm_fusion_args_device fusion_local{};
     const ggml_cuda_q8_1_layout y_layout = ggml_cuda_q8_1_layout_host(src0->type, (int) src1_ncols, false);
     mul_mat_vec_q_switch_type(
-        src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
+        src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, dst->type, ne00, row_diff, src1_ncols, row_high - row_low, stride_row_x, stride_col_y, nrows_dst,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, y_layout, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);

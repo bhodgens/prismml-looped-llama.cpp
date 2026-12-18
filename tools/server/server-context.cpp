@@ -1890,7 +1890,9 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
+                /* media_allow_private_urls */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* json_schema          */ params_base.sampling.json_schema,
                 /* reasoning_effort_allow    */ params_base.reasoning_effort_allow,
                 /* reasoning_effort_fallback */ params_base.reasoning_effort_fallback,
                 /* reasoning_max_tok_floor   */ params_base.reasoning_max_tokens_floor
@@ -1971,108 +1973,7 @@ private:
         }
     }
 
-    server_slot * get_available_slot(const server_task & task) {
-        server_slot * ret = nullptr;
-
-    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
-        if (!params_base.cache_idle_slots) {
-            return;
-        }
-
-        for (auto & slot : slots) {
-            if (slot.id != id_slot_keep && !slot.is_processing()) {
-                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                if (slot.prompt_save(*prompt_cache)) {
-                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
-                }
-
-                if (params_base.kv_unified) {
-                    // [TAG_IDLE_SLOT_CLEAR]
-                    slot.prompt_clear();
-                }
-            }
-        }
-    }
-
-            if (ret != nullptr) {
-                const float f_keep = ret->prompt.tokens.size() > 0 ?
-                    (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size() : 0.0f;
-
-        const int64_t t_start = ggml_time_us();
-
-        slot.prompt_save(*prompt_cache);
-
-        const auto lora = get_task_lora(task);
-
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-            slot.prompt_clear();
-
-            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
-
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
-
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
-                }
-            }
-        }
-
-        prompt_cache->update();
-
-            if (!free_slots.empty()) {
-                ret = free_slots[0];
-
-                SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt.n_tokens(), ret->t_last_used);
-
-                update_cache = true;
-            }
-        }
-
-        if (ret) {
-            update_cache = prompt_cache && !task.is_stateless() &&
-                (update_cache || prompt_cache->has_better(ret->prompt, task.tokens));
-
-            if (update_cache) {
-                SRV_TRC("%s", "updating prompt cache\n");
-
-                const int64_t t_start = ggml_time_us();
-
-                ret->prompt_save(*prompt_cache);
-
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
-                    ret->prompt_clear();
-
-                    if (params_base.kv_unified && params_base.cache_idle_slots) {
-                        cache_idle_slots(ret->id);
-
-                        SLT_INF(*ret, "%s", "retrying prompt restore after clearing idle slots\n");
-                        if (!ret->prompt_load(*prompt_cache, task.tokens)) {
-                            ret->prompt_clear();
-                        }
-                    }
-                }
-
-                prompt_cache->update();
-
-                SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
-            }
-        }
-
-        return ret;
-    }
-
-    // return true if at least one slot has been cleared
-    // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
-    bool try_clear_idle_slots() {
+        bool try_clear_idle_slots() {
         bool res = false;
 
         if (!params_base.kv_unified) {
@@ -2838,6 +2739,33 @@ private:
         return free_slots;
     }
 
+    std::vector<server_slot_info> get_slot_infos() const {
+        std::vector<server_slot_info> infos;
+        infos.reserve(slots.size());
+        for (const auto & slot : slots) {
+            server_slot_info info;
+            info.id           = slot.id;
+            info.task         = slot.task.get();
+            info.is_processing = slot.is_processing();
+            info.t_last_used  = slot.t_last_used;
+            info.prompt       = &slot.prompt;
+            info.n_ctx        = slot.n_ctx;
+            infos.push_back(std::move(info));
+        }
+        return infos;
+    }
+
+    // save the slot state to the prompt cache, then load the best match for the task
+    void update_prompt_cache(server_slot & slot, const server_task & task) {
+        if (!slot.prompt_save(*prompt_cache)) {
+            return;
+        }
+
+        if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
+            SLT_WRN(slot, "%s", "failed to load the best prompt cache match after saving\n");
+        }
+    }
+
     // launch multiple slots for parent + child tasks
     bool launch_slots_with_parent_task(server_slot & parent_slot, std::vector<server_slot *> & child_slots, server_task && parent_task) {
         GGML_ASSERT(!parent_slot.is_processing());
@@ -2900,11 +2828,12 @@ private:
         const int id_task = slot.task->id;
 
         // the buffers of an evicted checkpoint go to the new one: a fresh vector is zero-filled by resize()
+        // checkpoints are shared (const) - their buffers are copied out before eviction
         std::vector<uint8_t> spare_tgt;
         std::vector<uint8_t> spare_dft;
-        const auto keep_spare = [&](common_prompt_checkpoint & ckpt) {
-            spare_tgt = std::move(ckpt.data_tgt);
-            spare_dft = std::move(ckpt.data_dft);
+        const auto keep_spare = [&](const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+            spare_tgt.assign(ckpt->data_tgt.begin(), ckpt->data_tgt.end());
+            spare_dft.assign(ckpt->data_dft.begin(), ckpt->data_dft.end());
         };
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
@@ -2914,22 +2843,23 @@ private:
         for (auto it = slot.prompt.checkpoints.begin();
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
-            if (it->id_task != id_task && last >= 0 && it->n_tokens <= last + checkpoint_min_spacing()) {
+            if ((*it)->id_task != id_task && last >= 0 && (*it)->n_tokens <= last + checkpoint_min_spacing()) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
+                        (*it)->pos_min, (*it)->pos_max, (*it)->n_tokens, (float) (*it)->size() / 1024 / 1024);
 
                 keep_spare(*it);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
+            ++it;
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            auto & cur = slot.prompt.checkpoints.front();
+            const auto & cur = slot.prompt.checkpoints.front();
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                    cur->pos_min, cur->pos_max, cur->n_tokens, (float) cur->size() / 1024 / 1024);
 
             keep_spare(cur);
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
@@ -2953,8 +2883,8 @@ private:
 
         cur.id_task = id_task;
 
-        cur.data_tgt = std::move(spare_tgt);
-        cur.data_dft = std::move(spare_dft);
+        cur.data_tgt.assign(spare_tgt.begin(), spare_tgt.end());
+        cur.data_dft.assign(spare_dft.begin(), spare_dft.end());
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -4450,12 +4380,17 @@ private:
                                 const bool same_seq_reuse =
                                     hybrid_reuse_bypass && llama_model_is_hybrid(model_tgt);
 
+                                // a state or a checkpoint is useful when its pos_min is below this threshold
+                                const auto pos_eval = pos_next - (has_new_tokens ? 0 : 1);
+                                const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+
                                 if (pos_min >= pos_min_thold && !same_seq_reuse) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
                                         slot.prompt.checkpoints.rend(),
-                                        [&](const auto & cur) {
+                                        [&](const auto & ckpt_ptr) {
+                                            const auto & cur = *ckpt_ptr;
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
@@ -4464,24 +4399,35 @@ private:
                                             }
                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
                                         }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
-                                        reuse = {};
-                                    } else {
-                                        // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                    );
 
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                    if (it != slot.prompt.checkpoints.rend()) {
+                                        const auto & cur = **it;
+
+                                        // restore the checkpoint state into the slot, then truncate the KV to it
+                                        if (cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+                                            (!ctx_dft || cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
+                                            slot.mem.seq_rm(slot.id, cur.pos_max + 1, -1);
+
+                                            pos_next = std::min(pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+                                            n_past   = std::min((int) slot.prompt.tokens.size_up_to_pos(pos_next), (int) cur.n_tokens);
+
+                                            // restore the draft's speculative state
+                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+
+                                            SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_past, (float) cur.size() / 1024 / 1024);
+                                        } else {
+                                            // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                        }
                                     }
                                 }
 
-                                if (reuse.n_past == 0 && !reuse.ckpt) {
+                                if (n_past == 0) {
                                     SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
 
-                                pos_next = reuse.pos_next;
-                                n_past   = reuse.n_past;
                             }
 
                             {
@@ -4695,7 +4641,7 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + checkpoint_min_spacing()) {
+                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + checkpoint_min_spacing()) {
                                 break;
                             }
                         }
@@ -4754,7 +4700,7 @@ private:
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message, we are near the end of the prompt, or --checkpoint-every-nt is due
                         const bool every_nt_due = params_base.checkpoint_every_nt > 0 &&
-                            n_tokens_start >= (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back().n_tokens) +
+                            n_tokens_start >= (slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens) +
                                               params_base.checkpoint_every_nt;
                         if (arch_qwen35_looped) {
                             // gh95b: stock splits at every checkpoint-eligible point; mirror
@@ -4783,7 +4729,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back().n_tokens + checkpoint_min_spacing());
+                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + checkpoint_min_spacing());
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

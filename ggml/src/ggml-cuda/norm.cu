@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
+#include "convert.cuh"
 #include "norm.cuh"
 #include "fwht.cuh"
 #include <cstdint>
@@ -225,7 +226,9 @@ static __global__ void rms_norm_f32(const T *     x,
 
             if constexpr (do_vec) {
                 const int      ncols4 = ncols / 4;
+                const float4 * x4     = (const float4 *) xc;
                 const float4 * mul4   = (const float4 *) mulc;
+                const float4 * add4   = (const float4 *) addc;
 
                 float4 xs[vpt];
                 float  tmp = 0.0f;
@@ -730,10 +733,11 @@ static bool rms_norm_f32_dispatch(
         const char * env = getenv("GGML_CUDA_GB10_RMS128");
         return !env || std::atoi(env) != 0;
     }();
-    if (!do_add && !do_scale && rms128_enabled && ncols <= 128 &&
-            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_DGX_SPARK) {
+    if constexpr (!do_add && !do_scale && std::is_void_v<T_convert>) {
+        if (ncols <= 128 && rms128_enabled && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_DGX_SPARK) {
         RMS_NORM_LAUNCH(128, 1, false);
-        return;
+        return true;
+        }
     }
     const int n4 = ncols / 4;
     if constexpr (!std::is_void_v<T_convert>) {

@@ -52,6 +52,14 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
+// fork: fused GB10 prefill overload - quantizes src1 on the fly (optionally sharing the q8 buffer
+// across consumers), applies the GLU/normalization prologue, and takes external row scales.
+void ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * gate,
+        const ggml_tensor * norm_weight, const ggml_tensor * norm_scale,
+        void * external_q8, bool quantize_external, const float * external_norm_scale,
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.

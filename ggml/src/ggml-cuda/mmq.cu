@@ -2,6 +2,10 @@
 #include "common-context.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
+
+#ifndef MMQ_PTQ1_0_MAX_BATCH_SIZE
+#define MMQ_PTQ1_0_MAX_BATCH_SIZE (1 << 30)  // MMQ at every batch unless GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH lowers it
+#endif
 #include "mmid.cuh"
 
 #include <climits>
@@ -271,7 +275,7 @@ void ggml_cuda_mul_mat_q(
 
     // With fusion dst is the GLU output, not a MUL_MAT; the fused types always quantize src1 to Q8_1.
     // TODO support for Q4 precision if both tensors allow it
-    const ggml_prec prec_src1 = gate_weight ? GGML_PREC_Q8 : ggml_cuda_mmq_get_prec_src1(src0, dst, cc);
+    const ggml_prec prec_src1 = gate_weight ? GGML_PREC_Q8 : ggml_cuda_mmq_get_prec_src1(src0->type, GGML_PREC_UNDEFINED, cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
@@ -314,7 +318,7 @@ void ggml_cuda_mul_mat_q(
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                    quantize_mmq_fp4_cuda(src1_d, nullptr, src1_q8_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                    quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_ptr, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else {
@@ -323,17 +327,17 @@ void ggml_cuda_mul_mat_q(
                     GGML_ASSERT(ggml_is_contiguous(norm_weight));
                     GGML_ASSERT(external_norm_scale || (ggml_is_contiguous(norm_scale) &&
                                 ggml_nelements(norm_scale) >= ggml_nrows(src1)));
-                    quantize_mmq_q8_1_rms_cuda(src1_d, (const float *) norm_weight->data,
+                    quantize_mmq_q8_1_rms_cuda((const float *) src1->data, (const float *) norm_weight->data,
                                                external_norm_scale ? external_norm_scale : (const float *) norm_scale->data,
                                                src1_q8_ptr, src0->type,
                                                ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                 } else if (gate) {
                     GGML_ASSERT(ggml_are_same_shape(src1, gate));
                     GGML_ASSERT(ggml_is_contiguous(gate));
-                    quantize_mmq_q8_1_swiglu_cuda(src1_d, (const float *) gate->data, src1_q8_ptr, src0->type,
+                    quantize_mmq_q8_1_swiglu_cuda((const float *) src1->data, (const float *) gate->data, src1_q8_ptr, src0->type,
                                                   ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                 } else {
-                    quantize_mmq_q8_1_cuda(src1_d, nullptr, src1_q8_ptr, src0->type, ne10, s11, s12, s13, ne10_padded,
+                    quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_ptr, src0->type, ne10, s11, s12, s13, ne10_padded,
                                            ne11, ne12, ne13, stream);
                 }
             }
@@ -354,7 +358,7 @@ void ggml_cuda_mul_mat_q(
         }
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) src1_q8_ptr, nullptr, nullptr, dst_d, dst->type,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
@@ -434,6 +438,8 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+    // MoE path: the fused gate/GLU prologue is dense-only (fork #218); MoE keeps the unfused quantization.
+    ggml_cuda_mm_fusion_args_device fusion_device = {};
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
         src1_scale.ptr,
@@ -508,6 +514,7 @@ void ggml_cuda_mul_mat_q_fused_two(
         const size_t ts0 = ggml_type_size(src0->type);
         const mmq_args args = {
             (const char *) src0->data, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, (float *) dst->data,
+            dst->type,
             nullptr,
             src0->ne[0], src0->ne[1], dst->ne[1], (int64_t)(src0->nb[1]/ts0), ne11, (int64_t)(dst->nb[1]/sizeof(float)),
             src0->ne[2], ne12, (int64_t)(src0->nb[2]/ts0), stride_q_channel, (int64_t)(dst->nb[2]/sizeof(float)),
@@ -685,7 +692,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     if (J_best == 0) {
         return false;
     }
-    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
+    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_requested).I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;

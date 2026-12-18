@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "common.cuh"
 
 // the C6 per-cc capability seam (plans/kvq leaf 02a): the ONE table entry for a cc family.

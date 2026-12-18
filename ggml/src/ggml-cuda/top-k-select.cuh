@@ -1,3 +1,6 @@
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
+
 #pragma once
 
 // Streaming top-k for wide rows with a small k, e.g. the DFlash2 selector that

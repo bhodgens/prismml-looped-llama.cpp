@@ -22,8 +22,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool use_posmask = false> // D == head size
-__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
-static __global__ void flash_attn_ext_vec(
+static __device__ __forceinline__ void flash_attn_ext_vec_impl(
         const float2 * Q_ptr,
         const char   * K_ptr,
         const char   * V_ptr,
@@ -579,18 +578,19 @@ static __global__ void flash_attn_ext_vec(
 #endif // FLASH_ATTN_AVAILABLE
 }
 
-// Legacy-ABI wrapper: NULL kpos selects the mask branch; launch path via launch_fattn is unchanged (02b shared).
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+// Legacy-ABI wrapper (fattn_kernel_t): NULL kpos selects the mask branch.
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows>
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
-static __global__ void flash_attn_ext_vec_legacy(
-        const char * Q_ptr,
-        const char * K_ptr,
-        const char * V_ptr,
-        const char * mask_ptr,
-        const char * sinks_ptr,
-        const int  * KV_max_ptr,
-        float      * dst_ptr,
-        float2     * dst_meta_ptr,
+static __global__ void flash_attn_ext_vec(
+        const float2 * Q_ptr,
+        const char   * K_ptr,
+        const char   * V_ptr,
+        const half   * mask_ptr,
+        const float * sinks_ptr,
+        const int   * KV_max_ptr,
+        const int   * KV_rows_ptr,
+        float       * dst_ptr,
+        float2      * dst_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -598,14 +598,63 @@ static __global__ void flash_attn_ext_vec_legacy(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
+        const int * __restrict__ kpos_ptr,
+        const int * __restrict__ qpos_ptr,
+        const int n_window) {
+    constexpr bool use_posmask = false;
+    flash_attn_ext_vec_impl<D, ncols, type_K, type_V, use_logit_softcap, bias_indexed, use_kv_rows, use_posmask>(
+        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+        max_bias, m0, m1, n_head_log2, logit_softcap,
+        ne00, ne01, ne02, ne03, s01, s02, s03,
+        ne10, ne11, ne12, ne13, s11, s12, s13, s21, s22, s23,
+        ne31, ne32, ne33, s31, s32, s33, bias,
+        nullptr, nullptr, 0);
+}
 
-
+// Posmask-ABI wrapper (fattn_posmask_vec_kernel_t): kpos/qpos/n_window forwarded, mask NULL by contract.
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+static __global__ void flash_attn_ext_vec_posmask(
+        const float2 * Q_ptr,
+        const char   * K_ptr,
+        const char   * V_ptr,
+        const half   * mask_ptr,
+        const float * sinks_ptr,
+        const int   * KV_max_ptr,
+        const int   * KV_rows_ptr,
+        float       * dst_ptr,
+        float2      * dst_meta_ptr,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
+        const int * kpos_ptr, const int * qpos_ptr, const int n_window) {
+    constexpr bool use_posmask = true;
+    flash_attn_ext_vec_impl<D, ncols, type_K, type_V, use_logit_softcap, false, false, use_posmask>(
+        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+        max_bias, m0, m1, n_head_log2, logit_softcap,
+        ne00, ne01, ne02, ne03, s01, s02, s03,
+        ne10, ne11, ne12, ne13, s11, s12, s13, s21, s22, s23,
+        ne31, ne32, ne33, s31, s32, s33, bias,
+        kpos_ptr, qpos_ptr, n_window);
+}
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif // __clang__
@@ -836,7 +885,7 @@ static void launch_fattn_vec_posmask(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<D>, lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        launch_fattn_combine_results<D>(lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -865,12 +914,12 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     if (dst->src[6] != nullptr) {
         // posmask path (C1): src[6] checked first, so a NULL mask below stays the legacy bias-only meaning
         GGML_ASSERT(dst->src[3] == nullptr);
-        fattn_posmask_vec_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
-        launch_fattn_vec_posmask<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, need_f16_K, need_f16_V);
+        fattn_posmask_vec_kernel_t fattn_kernel_pm = flash_attn_ext_vec_posmask<D, cols_per_block, type_K, type_V, use_logit_softcap>;
+        launch_fattn_vec_posmask<D, cols_per_block, 1>(ctx, dst, fattn_kernel_pm, nwarps, need_f16_K, need_f16_V);
         return;
     }
 
-    fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap>;
+    fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
     constexpr size_t nbytes_shared = 0;
     launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }

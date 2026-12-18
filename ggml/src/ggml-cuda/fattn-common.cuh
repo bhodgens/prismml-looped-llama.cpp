@@ -68,7 +68,10 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias);
+        const fattn_bias_indexed bias,
+        const int * __restrict__ kpos,
+        const int * __restrict__ qpos,
+        const int n_window);
 
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
@@ -358,9 +361,6 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
-    return sum;
-}
-
 // (vec_dot_fattn_vec_KQ_q5_1 / _q8_0 and quantize_q8_1_to_shared live in
 // fattn-vec-quant.cuh upstream since 6b6061a687; fork copies removed at rebranch P2)
 
@@ -541,8 +541,6 @@ struct flash_attn_load_tile_dequant {
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
         const int chunks_per_row = 2*D2 / cpy_nv;
-
-    int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
         auto load_step = [&] __device__ (const int n) {
             const int stride_k = warp_size >> n;
@@ -1186,7 +1184,10 @@ void launch_fattn(
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0},
+        nullptr,
+        nullptr,
+        0
     );
     CUDA_CHECK(cudaGetLastError());
 

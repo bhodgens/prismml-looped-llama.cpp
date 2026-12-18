@@ -649,8 +649,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             if (!oob_check || i_KQ < k_VKQ_sup) {
                 if constexpr (use_posmask) {
                     // posmask (C1): derive the bias, never read kq_mask. Invisible == the mask path's -inf (00T case7).
+                    // rows is the kernel-level row list (sparse/kv_rows); the posmask launcher always passes NULL,
+                    // so this reduces to the plain tile index (fork parent behavior).
                     KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] +=
-                        ggml_cuda_fattn_tile_posmask_visible(kpos, qpos, n_window, j, use_kv_rows ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ) ? 0.0f : -INFINITY;
+                        ggml_cuda_fattn_tile_posmask_visible(kpos, qpos, n_window, j, rows ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ) ? 0.0f : -INFINITY;
                 } else if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA

@@ -30,7 +30,7 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
                               expert_scale != nullptr ? expert_scale[row] : 1.0f;
         sum += (experts[row * n_embd + col] * scale) * weights[row];
     }
-    dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
+    dst[token * n_embd + col] = sum;
 }
 
 template <typename T>

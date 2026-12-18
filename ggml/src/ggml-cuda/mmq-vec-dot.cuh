@@ -2,7 +2,7 @@
 
 #include "common-math.cuh"
 
-#include "mmq-config.cuh"
+// config types come from mmq.cuh (fork) which includes this file
 #include "vecdotq.cuh"
 #include "mma.cuh"
 
