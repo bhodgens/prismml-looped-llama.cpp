@@ -1831,13 +1831,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
-    // fork-side flags shared by the DFlash-family drafters (dspark / dflash2 / lilicorr)
-    bool    is_dflash2          = false;
-    bool    is_lilicorr         = false;
-    int32_t selector_top_k      = 0;
-    int32_t selector_beam_width = 1;
-    int32_t i_draft_beg         = 0;
-
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
 
@@ -1889,6 +1882,7 @@ protected:
         bool    nextn_masked;     // h_nextn is only read at the output rows
     };
 
+public:
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
@@ -2467,77 +2461,8 @@ public:
 
             auto & result = *dp.result;
 
-            if (is_dflash2 || is_lilicorr) {
-                // Both DFlash and LiliCorr greedily walk the candidate lattice.
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-                if (selector_beam_width > 1) {
-                    struct beam_path {
-                        float                score;
-                        std::vector<int32_t> slots;
-                    };
-
-                    std::vector<beam_path> beams = {
-                        { 0.0f, {} }
-                    };
-                    for (int32_t i = 1; i < n_block_tokens; ++i) {
-                        const float *          row = lattice + (size_t) (beg + i) * n_embd_dec;
-                        std::vector<beam_path> expanded;
-                        expanded.reserve(beams.size() * selector_top_k);
-                        for (const auto & beam : beams) {
-                            const int32_t predecessor = beam.slots.empty() ? 0 : beam.slots.back();
-                            const float * scores      = row + selector_top_k + (size_t) predecessor * selector_top_k;
-                            const float   max_score   = *std::max_element(scores, scores + selector_top_k);
-                            float         sum         = 0.0f;
-                            for (int32_t slot = 0; slot < selector_top_k; ++slot) {
-                                sum += std::exp(scores[slot] - max_score);
-                            }
-                            const float log_norm = max_score + std::log(sum);
-                            for (int32_t slot = 0; slot < selector_top_k; ++slot) {
-                                beam_path path = beam;
-                                path.score += scores[slot] - log_norm;
-                                path.slots.push_back(slot);
-                                expanded.push_back(std::move(path));
-                            }
-                        }
-                        std::partial_sort(
-                            expanded.begin(), expanded.begin() + std::min<size_t>(selector_beam_width, expanded.size()),
-                            expanded.end(), [](const beam_path & a, const beam_path & b) {
-                                const float as =
-                                    std::isnan(a.score) ? -std::numeric_limits<float>::infinity() : a.score;
-                                const float bs =
-                                    std::isnan(b.score) ? -std::numeric_limits<float>::infinity() : b.score;
-                                if (as != bs) {
-                                    return as > bs;
-                                }
-                                return a.slots < b.slots;
-                            });
-                        expanded.resize(std::min<size_t>(selector_beam_width, expanded.size()));
-                        beams = std::move(expanded);
-                    }
-                    int32_t predecessor = 0;
-                    for (size_t step = 0; step < beams.front().slots.size(); ++step) {
-                        const float * row    = lattice + (size_t) (beg + step + 1) * n_embd_dec;
-                        const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
-                        const int32_t slot   = beams.front().slots[step];
-                        if (params.p_min > 0.0f) {
-                            float sum = 0.0f;
-                            for (int32_t k = 0; k < selector_top_k; ++k) {
-                                sum += std::exp(scores[k] - scores[slot]);
-                            }
-                            if (1.0f / sum < params.p_min) {
-                                break;
-                            }
-                        }
-                        result.push_back((llama_token) row[slot]);
-                        predecessor = slot;
-                    }
-                    if (result.size() < (size_t) params.n_min) {
-                        result.clear();
-                    }
-                    continue;
-                }
-
+            // bonus-anchor drafts read the mask positions only, like DFlash
+            const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
 
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
@@ -2936,6 +2861,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
 
+    // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
+    // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
+    // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
+    bool    dev_rows    = false;
+    int32_t n_batch_tgt = 0;
+    std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
@@ -3118,6 +3050,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+
+        n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
+        verify_row0.assign(n_seq, -1);
+
+        // shared memory and chained heads keep the host rows
+        if (!is_mem_shared && !chain_heads) {
+            dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+            if (!dev_rows) {
+                llama_set_ctx_state_src(ctx_dft, nullptr);
+                llama_set_embeddings_nextn_dev(ctx_tgt, false);
+            }
+        }
+        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
 
         deferred.assign(n_seq, {});
 
@@ -5047,6 +4992,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash2>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_lilicorr>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
