@@ -598,3 +598,95 @@ src/llama-context.cpp (w_scales param)
   The mmq.cuh:1837 J_best=0 abort is gone; PTQ1_0 GPU decode completes end to end.
 - Evidence: ~/.gpu-jobd/logs/709.log on socrates; /tmp/gh146-verify.log; binary strings
   confirm no ncols_max symbol remains.
+
+## P3 identity + determinism gates (this session, rebranch/merge-1 @ 2343f16462)
+
+Scope: C-R1 default-path greedy identity vs pre-merge baseline (GPU-vs-GPU per CA-10),
+C-R2 packed-route md5 determinism x3 reps (CA-41 recipe: spinner/t-s lines excluded),
+posmask default-path spot check (default ON per CA-2 / p4-gate-decision posture).
+
+### Baseline sourcing (pre-merge build)
+
+- Checked existing socrates builds first:
+  - ~/lcb-gh/repo/build-cuda (looped-qwen35 tree, built Dec 13 20:45): HEAD 3e08aa386 is an
+    ANCESTOR OF 6f20a5451e (verified via merge-base after fetch), so this binary predates
+    the pre-merge tip -> NOT usable as the exact-tip baseline; also no llama-cli in it.
+  - ~/lcb-gh/loopres/repo/build-* : plan/loopres tip builds (different tree).
+- VERDICT: no existing pre-merge-tip build on host. Producing the baseline fresh:
+  `git archive 6f20a5451e` staged at socrates:/home/caimlas/premerge-6f20 (from
+  ~/lcb-gh/repo, branch looped-qwen35, fetched so the tip is present), CUDA sm_86 Release
+  build in b620/ (jobd 726, socrates 3060 - same sm_86 arch family as the rebranch cells;
+  CA-10 rule is GPU-vs-GPU, never cross-backend, satisfied).
+- Model: Bonsai-PTQ1_0-stock.gguf (/home/caimlas/models, present) on both legs.
+
+### Gate execution (2026-12-18, jobs 718-756)
+
+Baseline build (C-R1 precondition):
+- No existing pre-merge-tip binary on host. Staged 6f20a5451e via git archive into
+  /home/caimlas/premerge-6f20, built b620 (CUDA sm_86, 3060 lane, jobs 726/730/732).
+- The pre-merge tip does NOT compile clean under nvcc 12.8 - two fork-tip defects, repaired with
+  upstream-master-aligned, value-preserving fixes (documented in evidence MANIFEST):
+  1. mmvf.cu launch_mul_mat_vec_f_cuda lacked the T_y/T_dst template params its own body
+     references (upstream master added them at mmvf.cu:582). Repair = adopt upstream signature.
+  2. mmvf.cu:429 mul_mat_vec_f_bf16_warp_rows used warp_reduce_sum<warp_size, true> (2-arg
+     only-lane0 form, added upstream later via common-reduce.cuh) against the fork tip's
+     1-arg common.cuh. Repair = 1-arg form; kernel consumes lane 0 only and lane-0 results of the
+     butterfly and only-lane0 variants are bit-identical -> value-preserving.
+- NOTE: this means the pre-merge tip was never CUDA-validated at 6f20a5451e as-committed.
+
+Gate 1 (C-R1 default-path greedy identity): **BREACH - STOPPED, evidence captured**
+- Recipe (identical both legs): llama-cli -m Bonsai-PTQ1_0-stock.gguf -p 'The quick brown fox'
+  -n 16 -ngl 99 -fa on --temp 0 --seed 42, GPU leg per CA-10 (GPU vs GPU, both sm_86 CUDA).
+- BINDING same-device A/B (RTX 3060, 2 reps each, all rc=0, internally deterministic):
+  - rebranch b135: "3333333333333333" (r1 AND r2 identical token streams)
+  - premerge b620: "The user has provided the phrase \"The quick brown fox\". This is the beginning"
+  - Token streams DIFFER -> C-R1 identity gate FAILS on same hardware, same model, same args.
+  NOT re-baselined: the plans forbid silent re-baselining; this is a P1/P2 resolution defect
+  candidate per plans/upstream-rebranch/master.md C-R1 ("Any default-path drift = P1 resolution
+  defect").
+- Cross-model legs (informational only, NOT the gate): 3090 rebranch "SG P 0,:acidade. f:0,:ing ,"
+  vs 3090 premerge "The user has provided...". The rebranch tree also differs across its own
+  3090-vs-3060 legs, i.e. the rebranch default path is not GPU-model-stable either - separate
+  signal, reported for triage.
+- Per hard rules: gate STOPPED at first breach, evidence archived, no re-baseline.
+
+Gate 2 (C-R2 packed-route md5 determinism): **PASS (rebranch-internal) + PARTIAL (pre-merge compare)**
+- Recipe: --kvq --kvq-tier 2 -n 32 -c 8192 -ngl 999 -fa on --temp 0 --seed 42, 3090, 3 reps, rc=0 all.
+- Store engages: `kvq: store enabled, tier=host, pages=1, pinned=479 MiB` in all 3 reps.
+- CA-41-style normalized md5 (timestamps, spinner chars, t/s + timing lines, ports, memory
+  breakdown excluded): ONE md5 across all 3 reps = 1217f2226e4702fe9dcf968672c975fb -> the
+  rebranch packed route is deterministic x3/3.
+- Structural parity vs pre-merge packed build (b620, 3060, 2 reps): kvq-dbg copy-hit lines 544=544,
+  packed-attn-node-built lines 34=34, C6 probe declines identical (dense fallback, explicit WARN
+  both sides), generated token '3' identical across trees.
+- Pre-merge comparison verdict: PARTIAL, honestly documented - full-log normalized md5 differs
+  (merge-era log-structure changes: build strings, node counts 5175 vs 4501, fn renames, FA_QUANTS
+  list), and the historical CA-43 baseline md5s (807fbf90... class) are from a different recipe
+  (-n 64 fresh-baseline runs), not comparable. C-R2's own text limits the pre-merge md5 comparison
+  to merge-independent harnesses (codec/store invariants); rebranch-internal determinism 3/3 is
+  the hard requirement and it PASSES.
+- Also noted: premerge packed route is itself deterministic across its 2 reps.
+
+Gate 3 (posmask default-path spot check, default ON per CA-2): **PASS (engagement + completion),
+stream diff = same C-R1 breach**
+- Rebranch b135 3090 (-v): `posmask on` x26 at DEFAULT (no posmask flag), explicit by-design
+  layer-3 decline (issue #16 dispatch gate WARN), decode completes rc=0, 16/16 tokens.
+- Premerge b620 3060 (-v): `posmask on` x26 at default, same explicit layer-3 decline, rc=0.
+- Posmask path parity: engagement + completion behavior identical across trees.
+- Greedy stream diff vs premerge shows the SAME divergence as Gate 1 (expected - same dense path).
+
+### Evidence bundle
+- socrates:/home/caimlas/rebranch-p3-evidence/ (14 cell logs + rm-p3.txt source manifest + MANIFEST.md)
+- Raw log md5s recorded in jobd jobs 755/756 outputs; jobd ledger this session: 718-756, all
+  socrates, foreign_policy default (fit), no foreign lanes touched, nothing killed.
+- Local: .scratch/p3/ghcmp-manifest.txt (HEAD source manifest used for build provenance proof).
+
+### Verdict for the orchestrator
+- C-R1: **BREACH** (same-device 3060 A/B, deterministic x2 on each side, streams differ).
+  Do NOT fast-forward looped-qwen35 / do NOT close P3 identity exit criterion. Root-cause triage
+  belongs to the P1/P2 fix owners; candidate suspects: the FA-region reconciliation (#135) and/or
+  mmvq/mmq arg-shift repairs changing reduction orders, or a host-side graph change (hadamard/
+  GDN) - NOT diagnosable further from this gate's evidence alone.
+- C-R2: rebranch-internal determinism PASS (3/3 one md5); pre-merge comparison PARTIAL with the
+  limitation documented above.
+- posmask spot check: PASS on engagement + completion; stream contents inherit the C-R1 breach.
