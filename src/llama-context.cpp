@@ -4056,7 +4056,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ nullptr,
         /*.h_nextn_dev   =*/ nullptr,
         /*.h_nextn_src   =*/ nullptr,
-        /*.w_scales    =*/ nullptr,
+        /*.w_scales    =*/ &model.w_scales,
         /*.prec_policy =*/ &model.prec_policy,
         /*.dspark_ctx  =*/ &dspark_ctx,
         /*.dspark_has_context =*/ !dspark_ctx.v_ctx_feat.empty(),

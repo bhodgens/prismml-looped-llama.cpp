@@ -1481,19 +1481,19 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 }
 
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
-    std::vector<ggml_tensor *> res;
-    res.reserve(layers.size());
-    for (const auto & layer : layers) {
-        res.push_back(layer.k_rot);
+    // indexed by model layer id: layers without KV stay nullptr, the graph indexes by il
+    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
+    for (const auto & [il, idx] : map_layer_ids) {
+        res[il] = layers[idx].k_rot;
     }
     return res;
 }
 
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
-    std::vector<ggml_tensor *> res;
-    res.reserve(layers.size());
-    for (const auto & layer : layers) {
-        res.push_back(layer.v_rot);
+    // indexed by model layer id: layers without KV stay nullptr, the graph indexes by il
+    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
+    for (const auto & [il, idx] : map_layer_ids) {
+        res[il] = layers[idx].v_rot;
     }
     return res;
 }

@@ -323,3 +323,45 @@ src/llama-ext.h
   host-side Hadamard rot-key mapping defect in the merged qwen35-looped graph code - same class as the
   other pre-existing HEAD host defects, NOT in the FA kernel region of issue #135. Requires its own issue
   with the debug assert already in place (src/llama-impl.h prints cur/rot dims+names on failure).
+
+## issue #137 hadamard fix
+
+### Root cause (verified against ggml/master + looped-qwen35)
+- llama_kv_cache::get_k_rot()/get_v_rot() returned a COMPACTED vector (push_back over cache
+  layers only). The rebranch graph (upstream-master shape) indexes inp->self_k_rot[il] by MODEL
+  layer id in build_attn (llama-graph.cpp:4215+). qwen35_looped is hybrid: recurrent (GDN) layers
+  have no KV and are skipped in the cache layers vector, so the vector is shorter and offset vs
+  model il -> self_k_rot[19] is an OUT-OF-BOUNDS read; the garbage pointer was a model weight
+  (blk.22.ssm_out.weight, ne0=6144), served to Qcur-19 (ne0=256) -> the GGML_ABORT in
+  llama_mul_mat_hadamard. Layers 0-2 "worked" only because they are the first compacted entries.
+  upstream ggml/master get_k_rot() sizes the vector hparams.n_layer_all and translates via
+  map_layer_ids - the merge dropped that.
+- Fix: src/llama-kv-cache.cpp get_k_rot/get_v_rot := upstream form (res(n_layer_all, nullptr),
+  fill via map_layer_ids).
+
+### Blockers found and fixed on the way (each verified against upstream ggml/master)
+- llm_graph_context ctor init list lost w_scales/layer_inp_dev/layer_inp_src/h_nextn_dev/
+  h_nextn_src (upstream llama-graph.cpp ctor has all five; members have no default init in the
+  header) -> uninitialized-pointer deref: SIGSEGV in _Hashtable::find via get_input_scale from
+  build_lora_mm <- build_qkvz (the #135-session "qkvz hashtable SIGSEGV", present pre- and
+  post-rot-fix, A/B verified: HEAD d8d3e3f5c8 without the init crashes identically).
+  llama-context.cpp passed nullptr for w_scales instead of &model.w_scales (upstream :3366).
+  Fix: restore the five init entries + pass &model.w_scales.
+
+### Verify (socrates, Bonsai-PTQ1_0-stock.gguf, jobd jobs 661-682)
+- GPU ngl 99, 1/2/3 devices: model load OK (402 folded weights), RS KV alloc, FULL graph build
+  (past layer 19 - the hadamard abort does NOT fire in any config), CUDA graph execution starts.
+  NO 'hadamard:' abort anywhere (CPU -ngl 0 identical).
+- Decode does not complete yet - NEW issues, both outside #137 scope (hadamard):
+  a. GPU runtime: GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE) at ggml/src/ggml-cuda/mmvq.cu:1796
+     (fork PTQ1_0 MMVQ routing reaches the kernel switch with ncols_dst > 8; host routing gate
+     should_use_mmvq allows ne11 <= 8/4, so the ncols_dst derivation (ids ? ne2 : ne1) disagrees
+     with the gate for some node shape). Needs its own issue + fix.
+  b. CPU (-ngl 0): GGML_ASSERT(s->ne[0] == S_v && ...) at src/models/delta-net-base.cpp:34 during
+     graph_reserve (GDN state-shape assert, reserve ubatch n_tokens=1). Needs its own issue.
+  c. llama-cli on bonsai-looped-f32.gguf SIGSEGV'd at "Loading model" pre-fix; after the ctor-init
+     repair the PTQ model loads fine through cli_server - c may be the same root cause.
+
+### Files modified (working tree, not committed - orchestrator commits)
+src/llama-kv-cache.cpp (get_k_rot/get_v_rot), src/llama-graph.cpp (ctor init list),
+src/llama-context.cpp (w_scales param)
