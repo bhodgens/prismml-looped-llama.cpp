@@ -1568,6 +1568,20 @@ class MODEL_TENSOR(IntEnum):
     DSPARK_JOINT_PROJ      = auto()  # rnn markov head
     DSPARK_MASK_EMBD       = auto()  # per-slot mask embeddings
     DSPARK_MARKOV_CTX_MIX  = auto()  # rnn markov head: target feature mix
+    # names referenced in TENSOR_NAMES / block lists but missing enum members
+    DSPARK_MARKOV_HEAD_A   = auto()  # rnn markov head head-a
+    DSPARK_MARKOV_HEAD_B   = auto()  # rnn markov head head-b
+    DSPARK_CONFIDENCE_HEAD = auto()  # confidence head tensor
+    DSPARK_FC              = auto()  # dspark fusion layer
+    DSPARK_HIDDEN_NORM     = auto()  # dspark per-feature normalization
+    # dragonfly (dfly)
+    DFLY_LAYER_FUSION      = auto()  # dragonfly layer fusion
+    DFLY_CTX_NORM          = auto()  # dragonfly context norm
+    DFLY_HC_HIDDEN_NORM    = auto()  # dragonfly hidden correction hidden norm
+    DFLY_HC_EMBED_NORM     = auto()  # dragonfly hidden correction embed norm
+    DFLY_HC_GATE           = auto()  # dragonfly hidden correction gate
+    DFLY_HC_UP             = auto()  # dragonfly hidden correction up
+    DFLY_HC_DOWN           = auto()  # dragonfly hidden correction down
     DSPARK_MARKOV_CTX_NORM = auto()  # rnn markov head: target feature norm
     ENGRAM_KV              = auto()
     ENGRAM_GATE            = auto()
@@ -2641,14 +2655,13 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.NEXTN_HC_HEAD_UP:          "blk.{bid}.nextn.hc_head_up",
     MODEL_TENSOR.FC:                        "fc",
     MODEL_TENSOR.FC_NORM:                   "fc_norm",
+    # dspark drafter
+    MODEL_TENSOR.DSPARK_FC:                 "dspark.fc",
+    MODEL_TENSOR.DSPARK_HIDDEN_NORM:        "dspark.hidden_norm",
+    MODEL_TENSOR.DSPARK_MARKOV_HEAD_A:      "dspark.markov_head_a",
+    MODEL_TENSOR.DSPARK_MARKOV_HEAD_B:      "dspark.markov_head_b",
+    MODEL_TENSOR.DSPARK_CONFIDENCE_HEAD:    "dspark.confidence_head",
     MODEL_TENSOR.DSPARK_MARKOV_W1:          "markov_w1",
-    MODEL_TENSOR.DFLY_LAYER_FUSION:         "layer_fusion",
-    MODEL_TENSOR.DFLY_CTX_NORM:             "context_norm",
-    MODEL_TENSOR.DFLY_HC_HIDDEN_NORM:       "hidden_correction.hidden_norm",
-    MODEL_TENSOR.DFLY_HC_EMBED_NORM:        "hidden_correction.embed_norm",
-    MODEL_TENSOR.DFLY_HC_GATE:              "hidden_correction.gate",
-    MODEL_TENSOR.DFLY_HC_UP:                "hidden_correction.up",
-    MODEL_TENSOR.DFLY_HC_DOWN:              "hidden_correction.down",
     MODEL_TENSOR.DSPARK_MARKOV_W2:          "markov_w2",
     MODEL_TENSOR.DSPARK_CONF_PROJ:          "conf_proj",
     MODEL_TENSOR.DSPARK_JOINT_PROJ:         "joint_proj",
