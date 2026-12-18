@@ -11646,8 +11646,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t state_seq_stride = src_rows ? 0 : (int64_t) (src_state->nb[3] / sizeof(float));
     const int64_t state_row_size   = src_rows ? (int64_t) (src_state->nb[1] / sizeof(float)) : 0;
 
-    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
-    const ggml_tensor * src_pk    = dst->src[6];
+    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext).
+    // replay nodes set src[9] (n_rep); the rows variant also uses src[6] (state rows) but never src[9],
+    // and its param1 carries the raw-gates flag - so gate the block on src[9], not on src[6].
+    const ggml_tensor * src_pk    = dst->src[9] ? dst->src[6] : nullptr;
     const ggml_tensor * src_pv    = dst->src[7];
     const ggml_tensor * src_pgb   = dst->src[8];
     const ggml_tensor * src_n_rep = dst->src[9];

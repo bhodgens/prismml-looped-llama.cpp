@@ -405,11 +405,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         res->add_fused_node({LLM_FUSED_OP_GDN_AR, gdn_out, il});
     }
 
-    auto attn_out = build_delta_net(q, k, v, g, b, s);
-    ggml_tensor * output    = attn_out.first;
-    ggml_tensor * new_state = attn_out.second;
+    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+        S_v, H_v, n_seq_tokens, n_seqs,
+        ggml_row_size(gdn_out->type, S_v),
+        ggml_row_size(gdn_out->type, S_v * H_v),
+        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+        0);
     cb(output, "attn_output", il);
-    cb(new_state, "new_state", il);
 
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;

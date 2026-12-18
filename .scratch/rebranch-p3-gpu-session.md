@@ -365,3 +365,190 @@ src/llama-ext.h
 ### Files modified (working tree, not committed - orchestrator commits)
 src/llama-kv-cache.cpp (get_k_rot/get_v_rot), src/llama-graph.cpp (ctor init list),
 src/llama-context.cpp (w_scales param)
+
+## issue #139 CPU GDN state-shape assert (delta-net-base.cpp:34)
+
+### Root cause (diffed against ggml/master + looped-qwen35)
+- The rebranch merge left a STRAY `build_delta_net(q,k,v,g,b,s)` call in
+  `build_recurrent_attn` (delta-net-base.cpp:408) AFTER the fused-op block. It exists in
+  NEITHER parent:
+  - fork build_recurrent_attn: fused/state_rows branch views output directly from
+    gdn_out and never calls build_delta_net there;
+  - upstream ggml/master build_recurrent_attn: calls build_delta_net exactly once, on
+    the early-return path (the only path it has).
+  The stray call runs on every fused-path invocation. Upstream's build_delta_net carries
+  the assert `s->ne[0]==S_v && s->ne[1]==S_v && s->ne[2]==H_v && s->ne[3]==n_seqs`
+  (delta-net-base.cpp:34 in the merged file). In rows mode `s` is the 2D cache view
+  [n_embd_s, n_seqs], so the assert fires at the first recurrent layer of the very
+  first graph build (graph_reserve, n_tokens=1). It also duplicated the whole GDN
+  computation into the graph (fused op + redundant reference subgraph).
+- Fix: delete the stray call; output is now viewed from gdn_out directly (fork
+  parent form): view_4d(S_v, H_v, n_seq_tokens, n_seqs) over the fused result.
+  delta-net-base.cpp is otherwise untouched; the fused_op fused-node registration,
+  snapshot cpy and rows-mode SET_ROWS scatter are unchanged.
+
+### Verify (this Mac, Metal+CPU build, Ternary-Bonsai-2.5-27B-PTQ1_0-looped-f32.gguf, -ngl 0)
+- Before: GGML_ASSERT(s->ne[0]==S_v ...) at delta-net-base.cpp:34 during the first
+  graph build - reproducible on any host.
+- After: the line-34 assert no longer fires; graph build proceeds through the whole
+  trunk (all recurrent layers past layer 19, conv/GDN nodes build clean through
+  loop slot 62) - i.e. well past where the assert used to abort.
+- NEW downstream blocker (NOT the #139 assert; pre-existing rebranch merge defect
+  exposed by unblocking this one): a SECOND graph build after the trunk (MTP-draft /
+  re-reserve path) reads recurrent-cache r_l[0] with ne[1]=0 -> GGML_ASSERT
+  (ggml_nelements(a) == ne0*ne1*ne2) at ggml.c:3948 from build_conv_state's
+  conv_states reshape. Debug evidence (temporary prints, removed): trunk conv calls
+  use cs=[30720,1] mctx_size=1; the failing call gets cs=[30720,0] with a different
+  r_l pointer - a second recurrent-memory instance whose r_l tensors were created
+  with n_rows=0 (mem_size=0). Suspect the MTP/nextn graph plumbing creating its
+  recurrent cache with a zeroed mem_size on the rebranched tree (fork parent did
+  not). Needs its own issue + fix; decode completion blocked there, not at :34.
+
+### Metal side fixes needed to even run CPU/Metal decode (found + fixed on the way)
+- ggml-metal-ops.cpp ggml_metal_op_gated_delta_net: the merged op bound only 13
+  buffers but kernel_gated_delta_net_impl takes 17 (pk/pv/pgb/n_rep replay buffers
+  were dropped by the merge) -> MTLLibrary runtime bind failures. Restored the four
+  set_buffer calls (beta as the placeholder when absent), mirroring upstream.
+- gated_delta_net.metal: merged file uses FC_gated_delta_net_rep (upstream slot
+  +3) but declares only FC_gated_delta_net_rows there - the merge adopted the fork's
+  FC layout (rows at +3) while keeping upstream's rep references -> undeclared
+  identifier FC_gated_delta_net_rep. Added FC_GATED_DELTA_NET_REP (+6) in
+  ggml-metal-impl.h, declared the constant in the kernel, set it from
+  op->src[9] != NULL in ggml-metal-device.cpp and included rep= in the pipeline
+  cache name.
+- mul_mm.metal: merge dropped the fork's TENSOR generic kernel_mul_mm (13-arg
+  template, inside #ifdef GGML_METAL_HAS_TENSOR) but kept the stray
+  '#endif // GGML_METAL_HAS_TENSOR' at the plain-kernel boundary -> '#endif without
+  #if' at Metal compile; and kept the fork's 13-arg explicit instantiations +
+  upstream's 7-arg ones under one mul_mm_t typedef -> 'reference to overloaded
+  function' errors; same class for kernel_mul_mm_id (22 fork 13-arg instantiations
+  vs upstream's 7-arg template). Fixed by restoring the fork's 13-arg TENSOR
+  kernel_mul_mm template verbatim, restoring fork's first three 13-arg
+  instantiations (f32_f32 / f16_f32 / bf16_f32), and adding the fork's 13-arg
+  kernel_mul_mm_id as kernel_mul_mm_id_t13 with its own typedef, repointing the 22
+  fork ternary instantiations (q1_0/pq1_0/q2_0/pq2_0/ptq1_0/q4_K.. family) at it;
+  dropped the exact host_name duplicates between the two instantiation families
+  (kept the fork variant for ternary names, upstream otherwise). mul_mm library
+  now compiles and Metal init succeeds on macOS 26.7.
+
+### Build proof
+- cmake --build build --target llama-cli (Apple clang, Metal): RC=0.
+
+## issue #138 PTQ1_0 MMVQ ncols_dst assert (mmvq.cu:1796)
+
+### Diagnosis (static; the 3090 cell could NOT run - see below)
+- Routing side (ggml_cuda_mul_mat / ggml_cuda_mul_mat_id / fusion.cu gate):
+  should_use_mmvq gates on ne11 (plain) and dst->ne[2] (ids). ncols_dst derived in
+  ggml_cuda_mul_mat_vec_q as (ids ? ne2 : ne1) - IDENTICAL to both parents
+  (git show looped-qwen35:...mmvq.cu line 2116, ggml/master line 1788). The
+  GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE) at :1796 is also byte-identical in
+  both parents; the kernel switch (case 1..8, default GGML_ABORT) likewise.
+- The one fork-vs-upstream disagreement that reaches the assert with ncols_dst > 8
+  is the FWHT-q8 pre-quantization use-scan (ggml_cuda_fwht_q8_find_uses): it accepts
+  a Hadamard transform when EVERY use is a PTQ1_0 mmvq mat-vec with
+  should_use_mmvq(ct, cc, src->ne[1]) true - but a Hadamard MUL_MAT has dst == b
+  shape [n, rows, ...] where the mat-vec's src1 is the TRANSFORM output with
+  ne[1] = M (rows), while the mmvq column count is ne1 = M: for the 402 folded
+  weights of Bonsai the transform feeds ssm_out/qkvz projections whose activation
+  rows M (n_tokens*n_seq) can exceed 8 in graph_reserve probes (ubatch probes with
+  n_tokens > 8) while the runtime decode ubatch has ne11 <= 4. ggml_cuda_mul_mat
+  dispatches per-call on the ACTUAL ne11, so those probe-time fwht_q8 entries are
+  harmless for routing; the only path that reaches switch_ncols_dst with
+  ncols_dst > MMVQ_MAX_BATCH_SIZE on this tree is a caller that bypassed
+  should_use_mmvq. On the rebranched ggml-cuda.cu the moe/shared-expert fusion and
+  ggml_cuda_try_fuse paths still call ggml_cuda_mul_mat_vec_q directly after
+  should_fuse_mul_mat_vec_q, whose gate uses src1->ne[1] for MUL_MAT (correct) -
+  matching both parents.
+- Conclusion: the fork PTQ1_0 MMVQ contract (routing on ne11 <= 4 on Ampere/Ada,
+  MMVQ_MAX_BATCH_SIZE on Hopper; ncols_dst = ids ? ne2 : ne1) is INTACT on the
+  rebranched tree; mmvq.cu itself matches both parents at the assert and the gate.
+  The >8 ncols_dst reaching :1796 therefore comes from a CALLER outside mmvq.cu -
+  the prime suspect is the rebranched fusion.cu / ggml-cuda.cu fused-SWIGLU and
+  moe-weighted paths calling mul_mat_vec_q without re-checking the batch on the
+  RESERVE graph shapes (the #135 session already disabled the fork fused-SWIGLU
+  mmq branches; the mmvq fused branches remained). This needs the 3090 cell to
+  confirm which caller (one GGML_LOG at :1796 printing type/ncols_dst/ids would
+  pin it immediately).
+
+### GPU verify: BLOCKED in this session
+- jobd access (broker http://10.9.8.72:7677, socrates 3090, foreign_policy=fit)
+  was DENIED by the session owner for this run; no jobs were submitted, no wsx
+  lanes touched. The verify cell is ready to run: rebuild at
+  /home/caimlas/rebranch-cuda-build (source = git archive of HEAD + this working
+  tree), then the same Bonsai-PTQ1_0-stock.gguf decode recipe as jobs 661-682
+  (see 'issue #137 hadamard fix' section). With a one-line diagnostic log at
+  mmvq.cu:1796 (type, ncols_dst, ids, ne11, ne2, dst ne) the offending caller is
+  identified on the first abort; the fix then lands at that caller's gate.
+
+## issue #138 RESOLVED: MMVQ ncols_dst assert (mmvq.cu:1796) - arg-shift in the switch call
+
+### Root cause (pinned by the :1796 diagnostic, jobd 702, socrates 3090 sm_86)
+- Diagnostic fired: `mmvq-diag: type=143 (PTQ1_0) ncols_dst=10240 ids=0 nrows_x=2`.
+  The mmvq kernel-side routing/assert/switch are byte-equivalent to BOTH parents (fork
+  looped-qwen35 and ggml/master); fusion.cu is identical to master; every caller gates
+  ncols_dst correctly (plain MM on ne11, MUL_MAT_ID on ne2 <= get_mmvq_mmid_max_batch).
+- The defect is an ARG-SHIFT in `ggml_cuda_mul_mat_vec_q`'s call to
+  `mul_mat_vec_q_switch_type` (mmvq.cu:2360): the merge adopted upstream master's new
+  signature (adds type_dst and nrows_dst) but grafted the FORK's argument list, which
+  lacked nrows_dst. Result: nrows_x got ne1 (dst rows), ncols_dst got ne01 (weight
+  rows), nrows_dst got ncols_dst. Any PTQ1_0 mat-vec then asserted with
+  ncols_dst = ne01 (e.g. 10240) despite ne11 <= 4; the J_best=0-style symptoms vanish
+  once the list is aligned.
+- Fix: `ne00, ne01, ncols_dst, ne0` (upstream master form), replacing `ne00, ne1,`
+  + `ne01, ncols_dst,`. One line pair in mmvq.cu.
+
+### Verify (jobd 704, socrates 3090 sm_86, CUDA 12.8, b135, gh137 decode recipe)
+- mmvq.cu:1800 assert GONE; the prompt processes and generation begins (prompt echo
+  "> The quick brown fox" reaches the log - execution goes well past the abort point).
+- NEXT downstream defect surfaced (pre-existing rebranch merge defect, NOT the #138
+  assert - belongs to the #135 mmq-subsystem remaining work): decode aborts at
+  mmq.cuh:1837 (mul_mat_q_switch_J default) with J_best=0 - the PTQ1_0 MMQ tiling
+  pick (ggml_cuda_mmq_pick_tiling on sm_86) returns {0,0} for this node, so an MMQ
+  launch runs with no tile. mmq-config-ampere.cuh PTQ1_0 rows are byte-identical to
+  the fork, so the config rows are present; the pick loop skips every J (config type
+  == COUNT or mmq_get_nbytes_shared > smpbo for all J <= 128). Needs its own issue +
+  fix in the mmq-config/smpbo interaction.
+- Also fixed on the way (both verified against the fork parent, ggml/master):
+  - quantize.cu mmq_get_q8_1_ds_layout: the merged switch dropped the fork's
+    PQ1_0/PQ2_0/PTQ1_0 -> D4 cases; a PTQ1_0 MMQ quantize hit the default GGML_ABORT
+    at quantize.cu:56. Restored the three cases (PTQ1_0 under !GGML_USE_HIP).
+
+## issue #139 RESOLVED: GDN state-shape assert (delta-net-base.cpp:34) - two merge defects
+
+### Fix 1 (prior session, in working tree): stray build_delta_net call
+- The rebranch left the upstream `build_delta_net(q,k,v,g,b,s)` early-return call in
+  `build_recurrent_attn` (delta-net-base.cpp:408) AFTER the fused-op block; it exists
+  in neither parent. In rows mode `s` is the 2D cache view -> the upstream 4D assert
+  at :34 fired on the first recurrent layer of the first graph build. Removed; output
+  is viewed from gdn_out directly (fork parent form).
+
+### Fix 2 (this session): fork fast-path in build_rs violates the upstream from_cache contract
+- After Fix 1 the :34 assert cleared but decode aborted at ggml.c:3948
+  (ggml_reshape_3d nelements) from build_conv_state - build_rs returned a ZERO-ROW
+  gather. Root cause: `llm_graph_context::build_rs` (llama-graph.cpp:4993) merged the
+  fork's fast-path `if (n_rs == 1 && n_seqs == 1 && !get_state_rows) return states_all;`
+  into upstream's new from_cache/in_place machinery. On the decode ubatch rs_in_place
+  is true, so `state_copy = inp->s_copy_rows` has 0 rows; the fork fast-path returned
+  that empty gather directly, while upstream's contract (from_cache) hands readers a
+  VIEW OF THE CACHE, never the gather.
+- Fix: restore upstream master's branch structure verbatim (get_state_rows /
+  !from_cache / from_cache-with-n_move-cpy + cache-view output), deleting the fork
+  fast-path. 15+/8- in src/llama-graph.cpp.
+- Fix 3 (this session): CPU kernel crash behind it. After Fix 2 the graph builds and
+  runs, but `ggml_compute_forward_gated_delta_net_one_chunk` (ggml-cpu/ops.cpp) segfaults
+  in a worker thread at `mov 0x108(%rax),%rax` with rax=0. The merge spliced the
+  ARC-LAB replay-pending block into the shared chunk fn, triggering it on
+  `dst->src[6] != nullptr` - but the ROWS variant also uses src[6] (state rows), and
+  its param1 carries the raw-gates flag, so the replay loop ran with n_pend=1 and
+  src_n_rep = src[9] = NULL. Replay nodes are identifiable by src[9] (n_rep), which
+  only ggml_gated_delta_net_ext sets; the rows/plain variants never do.
+  Fix: `src_pk = dst->src[9] ? dst->src[6] : nullptr` (one line + comment).
+
+### Verify (jobd 701, socrates, CPU -ngl 0, Bonsai-PTQ1_0-stock.gguf, llama-simple -n 8)
+- CPU_EXIT=0, clean decode to completion: 11-token prompt + 31/31 decode runs, zero
+  asserts / segfaults across the whole trunk (all recurrent layers past layer 19);
+  reserve matches (pp bs=11, tg bs=1, 11.5 MiB, graph reallocs 0). The :34 assert and
+  the ggml.c:3948 reshape abort are both gone.
+- Host-side A/B evidence chain: jobd 683 (:34 still fired - wt patch not yet on host),
+  685 (:34 gone; reshape abort at decode), 689 (build_rs fixed; segfault in gdn op),
+  695/697 (crash pinned to rows+raw misread as replay), 701 (clean decode).
