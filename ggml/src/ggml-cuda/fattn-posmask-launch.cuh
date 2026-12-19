@@ -407,8 +407,8 @@ static void launch_fattn_posmask_prefill(
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
-        int32_t(nb11 / sizeof(half)), int32_t(nb12 / sizeof(half)), int64_t(nb13 / sizeof(half)),
-        int32_t(nb21 / sizeof(half)), int32_t(nb22 / sizeof(half)), int64_t(nb23 / sizeof(half)),
+        int32_t(nb11 / sizeof(half2)), int32_t(nb12 / sizeof(half2)), int64_t(nb13 / sizeof(half2)),
+        int32_t(nb21 / sizeof(half2)), int32_t(nb22 / sizeof(half2)), int64_t(nb23 / sizeof(half2)),
         0, 0, 1, 0, (int64_t) 0, (int64_t) 0,
         fattn_bias_indexed{nullptr, nullptr, 0, 0, 0},
         (const int *) kpos->data, (const int *) qpos->data, (int) n_window);

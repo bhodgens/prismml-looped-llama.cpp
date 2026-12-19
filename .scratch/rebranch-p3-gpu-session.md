@@ -859,3 +859,120 @@ top-k-select.cuh,internal-ops.cu}; jobs/{p3bench.sh,p3perf-ab.sh,p3r9700.sh}.
 socrates b135 full llama-cli rebuild after the dp4a-include + 24-site FULL_THREAD_MASK + quantize-types
 changes: [100%] Built target llama-cli, zero error lines (build-verify-maskfix.log), runtime decode
 smoke rc=0. The mask fix is CUDA-value-neutral (uint32 cast of 0xffffffffffffffffULL = 0xffffffff).
+
+## Debug build matrix leg (2026-12-19, submitter p3-debug-cuda, this session)
+
+Scope: the P3 build-matrix leg that no lane ran (Leg 3 of 'P3 remaining legs': Debug CUDA build of
+the rebranch tree, i.e. the FA-region static_assert / debug-assert / uninitialized-member
+warnings-as-errors compile check plus a tiny Debug decode).
+
+- Provenance: source = git archive of rebranch/merge-1 d5b6ddfca1afbd48d7844356efafee08b638baa5
+  (NOTE: the brief's HEAD 93839b177a was stale - one commit landed after the brief was cut: d5b6ddfca1
+  'plans(upstream-rebranch): P4 draft'). ggml-impl.h sha256 9ff398d0452ea532... matches the HEAD marker
+  recorded in the Leg-4 R9700 manifest.
+- Transport: origin does NOT carry rebranch/merge-1 (ls-remote: only plans/upstream-rebranch); the
+  initial `git push origin rebranch/merge-1` from the Mac did not complete (no consent for direct
+  socrates writes / bundle path). Stage used a jobd job fetching directly from the Mac clone over
+  SSH (git+ssh://caimlas@10.9.8.199/Users/caimlas/git/prismml-looped-llama.cpp rebranch/merge-1),
+  then `git archive <tip> | tar -x` into ~/rebranch-cuda-build/src-dbg (9392 files). jobs/
+  p3-debug-build.sh (stage|configure|build phases) is the reusable driver.
+- CARRIED working-tree fix (applied on top of the tip via jobs/p3-dbg-carried.patch, jobd 880
+  'CARRIED_PATCH_APPLIED'): ggml/src/ggml-cuda/fattn-posmask-launch.cuh launch_fattn_posmask_prefill
+  K/V s-stride args nb11/nb12/nb13 + nb21/nb22/nb23 divided by sizeof(half2) instead of sizeof(half).
+  Both-parents verification: the posmask prefill kernel ABI (fattn_posmask_prefill_kernel_t,
+  fattn-posmask-launch.cuh:105) uses upstream's s-stride convention (int32_t s11/s12/s13...), i.e.
+  strides in half2 UNITS for F16 K/V (matches launch_fattn fattn-common.cuh:1177
+  `nb11 / sizeof(T_K_stride)` with T_K_stride=half2 for F16, and fattn-mma-f16.cuh:2226 which
+  reconverts `stride_K = s11 * sizeof(half2)`). The committed launcher divided by sizeof(half),
+  i.e. passed 2x the element stride -> every posmask prefill read strided 2x. Fork parent
+  (6f20a5451e / 4187838eab) never had this launcher (its fattn kernel call passes raw nb in BYTES
+  against the fork nb-ABI); the merged s-ABI form is upstream-shaped, so upstream master is the
+  reference parent and the fix restores its convention. This is a CORRECTNESS fix the Debug build
+  would not catch (silent wrong-stride, not an assert) - found by static diff during the debug-leg
+  pre-flight, logged here for the orchestrator to commit with the leg.
+- Configure (jobd 882, socrates, CUDA 12.8 /usr/local/cuda nvcc, gcc 13.3.0):
+  cmake src-dbg -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Debug -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_APP=OFF
+  -DCMAKE_CUDA_ARCHITECTURES=86 -> CMAKE_RC=0, b135-dbg/ build dir (first Debug-configured CUDA
+  build dir on any lane).
+- Build (jobd 886, cpu queue pinned to socrates - compilation needs no GPU; the gpu-queue submit 883
+  sat behind foreign job 874 (gh149 bench build+repro, another session) under foreign_policy=fit;
+  never preempted, never killed): cmake --build b135-dbg --target llama-cli -j 8. Progress +
+  verdict appended below when terminal.
+
+
+## '#149 RESOLVED: llama-bench pp>=512 illegal access - posmask launcher passed half-unit strides to the half2-ABI FA kernels
+
+### Root cause (compute-sanitizer + SASS + fork-vs-rebranch ABI diff, jobs 847-874, socrates 3090 sm_86)
+- memcheck on b135 pp512 n4: 7x `Invalid __global__ read of size 16` in `flash_attn_ext_f16_posmask<256,256,64,1,false,false,F16>`
+  via `ggml_cuda_flash_attn_ext_mma_f16_case`, reads ~12.3 KB past a 32 MiB K-cache allocation, i.e. rows past the
+  last (z_KV, row) of the cache: the kernel walked K/V rows at 2x the correct stride.
+- Root cause: `launch_fattn_posmask_prefill` (fattn-posmask-launch.cuh:410-411) passed the K/V strides as
+  `nb11/sizeof(half)` etc. - the FORK convention (fork kernel took raw byte strides and divided in-kernel).
+  The #135/#148 reconciliation put the posmask mma/tile KERNELS on the upstream ABI (`fattn_posmask_prefill_kernel_t`
+  = upstream fattn_kernel_t + kpos/qpos/n_window tail; kernel does `stride_K = s11` in half2 units for F16, matching
+  launch_fattn fattn-common.cuh:1177 `nb11 / sizeof(T_K_stride)` with T_K_stride = half2) but the launcher kept the
+  fork's sizeof(half) division -> every K/V row/head/sequence read landed at 2x offset. In-bounds for small n_kv
+  (pp128 read adjacent cache memory silently), faulted once 2x-strided z_KV/rows crossed the allocation end
+  (pp>=512 n>=4). llama-cli "unaffected" was luck of allocation layout (it faulted too at pp2048, job 850).
+- Fix (1 line pair): divide nb11/nb12/nb13 + nb21/nb22/nb23 by sizeof(half2) in the posmask launcher.
+  Upstream master is the reference parent for the s-ABI form; fork never had this launcher.
+- Provenance: staged src fattn-posmask-launch.cuh sha256 5aea4e02cfee1ff05b83ac4e1c9eddd8888b2b15ee33bcb1de2099aebcef8066
+  (was ec9248033d...), rebuilt in b135 (BUILD_RC=0, jobd 874).
+
+### Verify (jobd 874 + 889, socrates:0 RTX 3090, CUDA 12.8, b135)
+- pp512 n4 r1 repro: RC=0, 361.04 t/s pp512 (was GGML_ABORT/core dump, repro x4 before).
+- Full sweep pp64..pp2048 n128 r3 + b620 premerge (jobd 889): both RC=0, zero sanitizer-visible faults.
+  Evidence: socrates:~/rebranch-p3-evidence/gh149-150/bench-b{135,620}-full.md.
+- llama-bench is unblocked: full pp-shape coverage restored on the rebranch build.
+
+## '#150 ASSESSED: prefill regression triage + re-measurement (post-#149 fix, jobs 889-893, socrates 3090)
+
+### Fused-SWIGLU MMQ re-enable assessment: NOT the regression source - no re-enable needed
+- The '#135 disabled the fork fused-SWIGLU MMQ branches' concern does not apply to this model:
+  ggml_cuda_mmq_fusion_supported (mm.cuh) lists Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4 only - it NEVER covered
+  GGML_TYPE_PTQ1_0 on the fork either (fork mmq.cuh:455 identical list minus NVFP4). The Bonsai PTQ1_0
+  FFN gate/up GLU MMQ fusion could not have fired on any tree. The disabled branches are dead for PTQ1_0
+  and re-enabling them is a no-op for this workload.
+- The paths that DO fire for PTQ1_0 prefill on Ampere: GGML_CUDA_FWHT_MMQ(+_GLU) fused rotation
+  (quantize-once for MMQ consumers, ggml_cuda_try_glu_fwht_mmq + fwht_mmq_d4 external-q8 in mmq.cu),
+  gated by ggml_cuda_prefill_opt which is ON for Ampere on BOTH trees (identical code, looped-qwen35
+  common.cuh:82 == rebranch common.cuh:302). The fork's PTQ1_0 J128 prefill kernel is sm_90+ only
+  (cc >= GGML_CUDA_CC_HOPPER gate, identical in both) - not a factor on the 3090.
+
+### Re-measurement vs premerge b620 (medians of 3, -ngl 999 -fa 1, same card, post-#149 build)
+| cell        | rebranch b135(+fix) | premerge b620 | delta   |
+|-------------|---------------------|---------------|---------|
+| bench pp64  | 894.60 +- 66.16     | 1025.95       | -12.8%  |
+| bench pp128 | 1239.73 +- 18.30    | 1369.03       | -9.4%   |
+| bench pp256 | 1397.28 +- 31.74    | 1533.28       | -8.9%   |
+| bench pp512 | 1499.53 +- 6.49     | 1568.01       | -4.4%   |
+| bench pp1024| 1498.40 +- 17.64    | 1203.84(±609) | b620 noisy |
+| bench pp2048| 1495.83 +- 6.90     | 1469.07       | +1.8%   |
+| bench tg128 | 89.10 +- 0.26       | 89.04         | +0.1%   |
+| cli pp (~2k)| 430.1 (243.9/430.1/436.5) | 440.8 (440.8/383.5/460.2) | -2.4% - INSIDE the 5% gate (was -16%) |
+| cli tg8     | ~43 t/s             | ~44 t/s       | -2%     |
+
+- PREFILL GATE (cli ~600-2k-token depth): PASSES after the #149 fix (-2.4% vs the prior -16%).
+  The old -16% cli number was measured THROUGH the corrupted-posmask path (2x-strided reads = garbage
+  attention for every kv head at prefill depths, plus retry/cache thrash); the -2.6% bench pp128 was
+  real but small.
+- Remaining bench-side gap at small pp (-9..-13% pp64-256): A/B'd with GGML_CUDA_FWHT_MMQ=0 (jobd 892/893):
+  - b620 FMQ=0: pp128 collapses to 209 t/s (the rotation IS the fork's small-pp prefill engine).
+  - b135 FMQ=0: pp128 423 t/s (degrades but survives on the upstream-shaped mmq path), and cli pp is
+    unchanged (430 -> 440 median, noise).
+  => The rotation is the dominant small-pp path on BOTH trees and is enabled by default on both; the
+  residual bench gap is the rebranch rotation's efficiency vs the fork's at pp64-256 (fork quantizes
+  once for fewer consumer launches at those shapes), NOT a disabled branch. Quantified best recovery
+  without new work: none from re-enabling (nothing is disabled); the pp128 gap needs a per-shape
+  rotation-efficiency fix (fork-side tile schedule) - separate perf task, does not block the P3 exit
+  gate as defined (cli prefill depth is the gate).
+- Correctness note: the #149 stride fix CHANGES prefill numerics (the old build computed 2x-strided
+  garbage attention at pp>=512); C-R1/C-R2 gates were verified at decode depths and remain valid, but
+  any prefill-depth token-stream comparisons against pre-#149 builds are invalid.
+
+### Final #149 verification cell (jobd 895, socrates:0 3090)
+- C-R1 decode binding recipe: rc=0 (decode path unaffected by the launcher stride fix).
+- pp512 r3: 1528.12 +- 15.94 t/s; pp2048 r3: 1501.60 +- 8.09; tg128 r3: 88.03 +- 0.47 - vs b620
+  pp512 1568.01 / pp2048 1469.07 / tg128 89.04. pp512 now -2.5% (was unmeasurable), pp2048 +2.2%.
+- All b135 numbers from the fixed build supersede the P3 Leg-1 table: llama-bench full pp-shape
+  coverage restored, no illegal-access aborts at any shape, bench + cli both clean.
