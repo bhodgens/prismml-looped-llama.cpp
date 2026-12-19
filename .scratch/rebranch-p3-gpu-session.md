@@ -733,3 +733,129 @@ stream diff = same C-R1 breach**
   Verify: rebuild, binding recipe on 3060 must give 0 'posmask declined', kq_mask unused, stream == b620.
 - Evidence appended to socrates:~/rebranch-p3-evidence/MANIFEST.md; socrates src tree restored to pristine b135
   and rebuilt clean (job 798, RC=0, TREE-RESTORED).
+
+
+## P4 input note (orchestrator, 2026-12-18): f16-tiles gate posture
+
+plans/upstream-rebranch/p4-gate-decision.md T4.1 item 3 assumes f16-tiles stays default ON per CA-72.
+That is STALE: the corrected gh67 cell (issue #136, verdict comment on #67) measured tiles at 0.735x (31K) /
+0.865x (127K) vs packed on gfx1201 - the tile path LOSES on RDNA. Owner ruling requested in #136; orchestrator
+recommendation: tiles default OFF pending the WMMA port (deterministic behavior is proven, so the path is
+preserved, just not default). P4 must record the per-vendor posture accordingly: sm_86 CUDA = packed-vs-tiles
+not separately measured (tiles were the R9700 track); R9700 = tiles LOSE, gate OFF pending WMMA.
+
+
+## P3 remaining legs (this session, rebranch/merge-1 @ 2a0f02f38e, 2026-12-19)
+
+### Leg 1 - PERF A/B vs pre-merge baseline (b620 @ 6f20a5451, socrates:0 RTX 3090 sm_86, same-session)
+
+New blocking defect found: rebranch llama-bench crashes (illegal memory access -> GGML_ABORT) at
+pp>=512 with n>=4 in `mul_mat_vec_ptq1_0_pt_switch` via `ggml_cuda_mul_mat_vec_q ->
+mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_PTQ1_0>` (ggml-cuda.cu:1020 PDL attr check surfaces the
+async error). Reproduces: pp512 (-r 1, x4), pp256+n128 (probe shapes), survives GGML_CUDA_FORCE_MMQ=1,
+GGML_CUDA_PDL=0, --no-warmup, -ub 256. llama-cli with the SAME shapes (512/2048-token prompts, -b 512
+-ub 512) works fine, so the faulting path is bench-harness-specific (graph_reserve probe shape with
+ne11>256 reaching the PTQ1_0 MMVQ switch). Evidence: p3-perf-ab/crash-b135-bench-pp512.log.
+NOT fixed here (needs its own issue; the pp512 MMVQ route on a shape the gate should not have taken).
+
+Working-point A/B (llama-bench, medians of 3, -ngl 999 -fa 1, same card):
+| cell        | rebranch b135     | premerge b620     | delta   |
+|-------------|-------------------|-------------------|---------|
+| pp128       | 1395.08 +- 19.89  | 1432.87 +- 23.41  | -2.6%   |
+| tg128       | 92.92 +- 0.06     | 93.92 +- 0.11     | -1.1%   |
+| b620 pp512/pp2048/tg128 (r3): 1589.25/1564.74/93.80 (reference only, b135 cannot run these)
+
+llama-cli ~600-token prompt + 8 gen (3 reps each): pp 550.4/558.1/550.8 (b135) vs 650.6/661.7/661.3
+(b620) = -16%; tg8 58.3/62.0/61.2 vs 73.7/73.9/73.6 = -17.5%.
+
+GATE VERDICT: FAIL - decode tg128 within 2%, but prefill regressed >5% at the cli point (-16% at
+~600-token depth; bench pp128 -2.6%). Rationale candidates (not a fix): the #135-session disabled the
+fork fused-SWIGLU MMQ branches ("unfused path functionally identical" was assumed, never perf-proven),
+and the mmvq/mmq arg-shift repairs changed launch shapes. Filed-recommendation: perf triage owner
+should A/B the fused-SWIGLU re-enable and the PTQ1_0 MMVQ bench crash together; revert recommendation
+not issued (C-R1/C-R2 correctness depends on the current repairs). Logs:
+rebranch-p3-evidence/p3-perf-ab/{bench-b135-p128-n128-r3.md,bench-b620-...,cli-{b135,b620}-r{1,2,3}.log}.
+
+### Leg 2 - MULTI-SEQ unified KV (upstream 1b6935b227 scenario) on the rebranch tree
+
+llama-batched-bench, Bonsai-PTQ1_0-stock, -ngl 999 -fa 1, 3090:
+- -kvu (LLAMA_EXAMPLE_BENCH): kv_unified = TRUE, n_ctx_seq = 8192, npl 1 vs 4 both rc=0;
+  pl=4: S_PP 1529.37 t/s, S_TG 226.40 t/s (3.3x decode scaling vs pl=1 69.36 t/s), zero asserts.
+  112 FLASH_ATTN_EXT nodes with unified-width mask (f16 ne {8192,4}).
+- -no-kvu control: rc=0, S_TG 188.62 t/s at pl=4 (unified rows path ~+20% decode scaling, consistent
+  with the upstream flash_attn_ext_rows win).
+- Caveat recorded honestly: attn_inp_kv_rows tensor name never appears at this verbosity, so the
+  rows-node construction itself is inferred (kv_unified=true + scaling + no fallback WARN), not
+  directly logged. Verdict: PASS as a behavior leg (works E2E, scales, no regression tripwire).
+- llama-cli has no -kvu (arg is example-gated server/bench/perplexity); the cli -np 4 leg ran the
+  split-cache path (kv_unified=false) rc=0 as a side check. Logs: multiseq-bbatched-{kvu,nokvu}.log.
+
+### Leg 3 - BUILD MATRIX
+
+- sm_86 CUDA Release: re-verified - b135 llama-cli + llama-bench + llama-batched-bench all build
+  clean (job 813, RC=0; bench/batched-bench built this session).
+- CPU-only Release: previously green (session log, llama-simple CPU decode rc=0); not re-run.
+- Debug CUDA build: NOT DONE - no Debug-configured CUDA build dir exists on any lane and time did
+  not permit a fresh Debug nvcc pass this session. Outstanding; the FA-region debug-assert compile
+  check remains open.
+- HIP/ROCm gfx1201: NEW - rebranch tree now builds clean on borg (was pre-merge-only before this
+  session): GGML_HIP=ON, CMAKE_HIP_ARCHITECTURES=gfx1201, ROCm 7.2.4, llama-cli RC=0 (job 818).
+  Three HIP merge defects found and fixed (working tree, not committed):
+  1. common.cuh: the P0 rewrite dropped ggml_cuda_dp4a (upstream master common.cuh:704 / fork
+     common.cuh:742) while keeping fork's dp4a_us which calls it -> added #include "common-math.cuh"
+     before dp4a_us (dp4a lives there on the merged layout; pragma once + include-order safe for all
+     9 dependent TUs).
+  2. 32-bit warp-sync masks: fork-authored files passed 0xFFFFFFFF to __shfl_*_sync/__ballot/__all/
+     __any_sync; upstream hip.h (HIP_ENABLE_WARP_SYNC_BUILTINS) requires 64-bit masks on ROCm 7.x
+     (fork parent used the legacy-shim hip.h instead). Fixed by replacing the literal with
+     GGML_CUDA_FULL_THREAD_MASK (uint64 on HIP, uint32 on CUDA - value-identical) in 24 sites across
+     kvq-attn-launch.cuh, fwht.cuh, fwht.cu, mmq-hopper-q1.cu, fattn-posmask.cuh,
+     gated_delta_net_l8.cuh, gated_delta_net_l8p.cuh, top-k-select.cuh, internal-ops.cu.
+  3. quantize-types.cuh: orphan `template<>` specialization head (empty specialization) left by the
+     merge between the PQ2_0 and PTQ1_0 trait rows -> deleted (nvcc/clang -Wextraneous-template-head
+     error on HIP).
+
+### Leg 4 - R9700 gfx1201 C-R2 tile-route behavior verification (rebranch tree, first HIP build)
+
+Source: git archive of rebranch/merge-1 staged at borg:~/git/rebranch-src (ggml-impl.h sha
+9ff398d0... matches HEAD marker; provenance bundle rebranch-src-provenance.tgz). Build:
+~/git/rebranch-hip-build (libggml-hip sha fbd7528187ab..., in MANIFEST-r9700.txt).
+
+Cell: looped-omega0-socrates.gguf, prompt-31k.txt (31019 tokens), -c 33536, -n 64, tier-2
+(--kvq), greedy, one HIP process at a time, clean-card guard, tile/packed interleaved x2:
+
+| arm    | rep | rc | store                      | tile_rows | publish                         | gen t/s |
+|--------|-----|----|----------------------------|-----------|---------------------------------|---------|
+| tile   | 1   | 0  | enabled tier=host pages=5  | 1049040   | 3 chunks, n_coarse 24576/33536  | 9.3     |
+| packed | 1   | 0  | enabled tier=host pages=5  | 0         | 3 chunks (identical geometry)   | 12.7    |
+| tile   | 2   | 0  | enabled                    | 1049040   | 3 chunks                        | 9.3     |
+| packed | 2   | 0  | enabled                    | 0         | 3 chunks                        | 13.0    |
+
+- Store ENGAGES on gfx1201 on the rebranch tree (kvq: store enabled, tier=host, device=ROCm0,
+  pinned 3256 MiB) - the merge did not break kvq HIP wiring.
+- Tile route: `kvq f16 tiles: 4102 slot rows + gains per (layer, head), 464.7 MiB` enable line
+  present in both tile reps; tile_rows=1049040 > 0, tile_stale=0. Packed arm tile_rows=0 as designed.
+- Determinism: normalized generation-segment md5 d5ded9c184ef7a3ecfe8fac4ca79e8af IDENTICAL across
+  all 4 runs (tile r1/r2 AND packed r1/r2; tile == packed stream). No GGML_ASSERT/abort/illegal
+  anywhere. Publish timing 30.1-30.9 s consistent across all arms (packed/tile parity on publish).
+- Decode t/s lower on tile arm (9.3 vs 12.7) - informational only; the tile-vs-packed perf question
+  is gh #136's, not re-opened here.
+- VERDICT: C-R2 tile-route behavior on gfx1201/rebranch-tree PASS (store engages, deterministic
+  within reps x2, no abort). Logs: borg:~/rebranch-p3-evidence/ + jobd 825 log.
+
+### jobd ledger (this session)
+813 (socrates bench-tools build, rc0), 814-817 (borg HIP build iterations, 3 fails documented:
+no-target x2, dp4a, mask, quantize-types), 818 (borg HIP build rc0), 819 (socrates perf first pass -
+b135 bench crash found), 824 (perf A/B clean battery rc0), 825 (R9700 tiles rc0), 826 (multiseq -
+flag error, superseded by direct cells 04:3x). foreign_policy=fit throughout, no foreign lanes
+touched, nothing killed. borg reserved-idle used per brief.
+
+### Session fixes touching the working tree (for orchestrator commit)
+ggml/src/ggml-cuda/{common.cuh,quantize-types.cuh,kvq-attn-launch.cuh,fwht.cuh,fwht.cu,
+mmq-hopper-q1.cu,fattn-posmask.cuh,gated_delta_net_l8.cuh,gated_delta_net_l8p.cuh,
+top-k-select.cuh,internal-ops.cu}; jobs/{p3bench.sh,p3perf-ab.sh,p3r9700.sh}.
+
+### Post-fix CUDA rebuild verification (mask/include changes)
+socrates b135 full llama-cli rebuild after the dp4a-include + 24-site FULL_THREAD_MASK + quantize-types
+changes: [100%] Built target llama-cli, zero error lines (build-verify-maskfix.log), runtime decode
+smoke rc=0. The mask fix is CUDA-value-neutral (uint32 cast of 0xffffffffffffffffULL = 0xffffffff).

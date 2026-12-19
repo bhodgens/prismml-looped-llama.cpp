@@ -204,22 +204,22 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    const unsigned int m = __ballot_sync(GGML_CUDA_FULL_THREAD_MASK, empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+        return __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, s, __ffs(m) - 1, WARP_SIZE);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+        const int64_t score_o = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, score, offset, WARP_SIZE);
+        const int     src_o   = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
 }
 

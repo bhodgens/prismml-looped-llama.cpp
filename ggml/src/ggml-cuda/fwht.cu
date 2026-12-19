@@ -408,7 +408,7 @@ __global__ void fwht_quantize_mmq_d4_block(const T * src, fwht_q8_1_mmq_d4 * y, 
         amax = fmaxf(amax, fabsf(xi.w));
 #pragma unroll
         for (int offset = 32/8; offset > 0; offset >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, warp_size));
+            amax = fmaxf(amax, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, amax, offset, warp_size));
         }
         const float d_inv = 127.0f / amax;
         char4 q;

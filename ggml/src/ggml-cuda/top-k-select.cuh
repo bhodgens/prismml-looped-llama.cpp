@@ -54,7 +54,7 @@ static __device__ __forceinline__ uint64_t topk_select_warp_max(uint64_t v) {
 #else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        const uint64_t w = __shfl_xor_sync(0xffffffff, v, offset);
+        const uint64_t w = __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, v, offset);
         v = w > v ? w : v;
     }
     return v;
@@ -151,14 +151,14 @@ topk_select_partial(const float * src, uint64_t * part, const int ncols, const i
         int prefix = count; // inclusive prefix over the warp
 #pragma unroll
         for (int d = 1; d < 32; d *= 2) {
-            const int p = __shfl_up_sync(0xffffffff, prefix, d);
+            const int p = __shfl_up_sync(GGML_CUDA_FULL_THREAD_MASK, prefix, d);
             if (lane >= d) {
                 prefix += p;
             }
         }
-        const int total = __shfl_sync(0xffffffff, prefix, 31);
+        const int total = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, prefix, 31);
         int base = lane == 0 ? atomicAdd(&compact_count, total) : 0;
-        base = __shfl_sync(0xffffffff, base, 0) + prefix - count;
+        base = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, base, 0) + prefix - count;
 #pragma unroll
         for (int j = 0; j < TOPK_SELECT_PER_THREAD; ++j) {
             if (v[j] != 0 && v[j] >= threshold) {

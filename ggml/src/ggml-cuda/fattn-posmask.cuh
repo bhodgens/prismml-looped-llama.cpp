@@ -9,7 +9,7 @@
 static __device__ __forceinline__ int ggml_cuda_fattn_posmask_warp_max_i32(int x) {
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        x = max(x, __shfl_xor_sync(0xFFFFFFFF, x, offset, WARP_SIZE));
+        x = max(x, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, WARP_SIZE));
     }
     return x;
 }
@@ -17,7 +17,7 @@ static __device__ __forceinline__ int ggml_cuda_fattn_posmask_warp_max_i32(int x
 static __device__ __forceinline__ int ggml_cuda_fattn_posmask_warp_min_i32(int x) {
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        x = min(x, __shfl_xor_sync(0xFFFFFFFF, x, offset, WARP_SIZE));
+        x = min(x, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, WARP_SIZE));
     }
     return x;
 }

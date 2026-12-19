@@ -317,6 +317,10 @@ static inline bool ggml_cuda_batch_invariant() {
     return enabled;
 }
 
+// ggml_cuda_dp4a lives in common-math.cuh (upstream split); the fork dp4a_us helper
+// below calls it, so pull the include in here (safe: pragma once, and everything
+// common-math needs from common.cuh is defined above this line).
+#include "common-math.cuh"
 
 static __device__ __forceinline__ int ggml_cuda_dp4a_us(const unsigned int a, const int b, int c) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
