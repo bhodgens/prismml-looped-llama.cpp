@@ -899,6 +899,111 @@ warnings-as-errors compile check plus a tiny Debug decode).
   never preempted, never killed): cmake --build b135-dbg --target llama-cli -j 8. Progress +
   verdict appended below when terminal.
 
+### Debug build result: PASS - llama-cli (Debug CUDA sm_86) links clean, zero compiler errors
+
+- All 379 compile objects (ggml-cuda + FA instance TUs + src Unity TUs + tools) compiled with ZERO
+  nvcc/gcc errors under Debug (-g, asserts live: GGML_ASSERT present x36 in libllama.so, x211 in
+  libggml-cuda.so; binary 'with debug_info, not stripped'). The Debug-only failure classes the leg
+  was hunting (static_asserts, uninitialized-member warnings-as-errors, debug-only asserts in the
+  FA/kvq region) did NOT fire - the P1 reconciliation tree is Debug-clean apart from the two
+  mechanical issues below. Pre-existing warnings only (-Wunused-variable qwen35-looped.cpp:730,
+  -Wcast-qual kvq-store), same class as Release.
+- Build NOT clean on the first pass. Two non-Debug-specific defects found and fixed (both
+  verified against both parents / both fixes already exist on sibling branches):
+  1. (BUILD MACHINERY, jobd 886) cmake_symlink_library race under -j8 duplicated the libggml link
+     rule; the dangling bin/libggml.so.1 -> deleted .so.1.3.0 then broke the libllama link with
+     'No rule to make target'. Not a tree defect. Fixed by removing dangling symlinks + rebuild
+     (jobd 901).
+  2. (REAL BUILD DEFECT, jobd 901 -> 902 -> 911) 65 undefined refs at link: 64x
+     ggml_cuda_flash_attn_ext_mma_f16_case<..., (ggml_type)2/8> (Q4_0/Q8_0 KV mma instances) +
+     1x ggml_cuda_should_use_mmvf(ggml_type, int, int, int64_t*, size_t*, int64_t) (6-arg form).
+     ROOT CAUSE (both-parents diffed):
+     a. ggml/cmake/common.cmake ggml_cuda_fattn_instances: the fork-era single-type-prefix mma
+        glob was gated on `TYPE_K STREQUAL TYPE_V` using the stale foreach TYPE_K/TYPE_V loop
+        variables (last iteration = pq2_0m-pq2_0m -> gate never true for q4_0/q8_0), so the
+        32 fattn-mma-f16-instance-q4_0-*/q8_0-* TUs never entered the build while fattn.cu kept
+        referencing their symbols. FIX: parse the type pair out of ${COMBINATION} per iteration
+        (COMB_TYPE_K/COMB_TYPE_V). Byte-identical to cherry-pick 9c91e12fc3 on impl/gh138-mmqa
+        (same fix, found there during the #144 gate cells). Applied to the staged src-dbg and
+        reconfigured (jobd 902: DependInfo gains 16 q4_0/q8_0 mma instance targets, jobd 911
+        compiles them clean).
+     b. mmvf.cuh/ggml-cuda.cu ABI split: the tree declares+calls the FORK's 6-arg
+        ggml_cuda_should_use_mmvf(type, cc, warp_size, ne, nb, ne11) in 4 sites of
+        ggml-cuda.cu (2462/2710/2720/5708), but defines+declares upstream master's 8-arg
+        (tensor, type_src1, type_dst, cc, warp_size, ne11, mul_mat_id, nchannels_y) in
+        mmvf.cu:1023/mmvf.cuh:19 (fusion.cu:137/139 use the 8-arg form and link fine).
+        Upstream ggml/master REMOVED the 6-arg form (mmvf.cuh has only the 8-arg decl); fork
+        looped-qwen35 mmvf.cuh has ONLY the 6-arg decl and mmvf.cu ONLY the 6-arg def. The
+        merge kept upstream's definition side and the fork's call side. FIX: pointed the 4
+        stale 6-arg call sites at the 8-arg form (src0 tensor + src1->type + dst->type +
+        mul_mat_id=false). Semantics: the sites gate F32-src1/F32-dst plain-MAT nodes where
+        the 8-arg's BF16/FP8-src1 handling and mul_mat_id rule are no-ops, so routing
+        behavior is identical to the fork parent (value-preserving; same node class takes
+        the same MMVF-vs-MMF route). Applied via jobs/p3-debug-build4.sh python patch
+        (4 replacements, verified by grep; jobd 911 BUILD4_RC=0).
+- NOTE for the orchestrator: fix (a) is already committed on impl/gh138-mmqa as 9c91e12fc3
+  (common.cmake part); fix (b) exists ONLY in this working staging area
+  (/home/caimlas/rebranch-cuda-build/src-dbg/ggml/src/ggml-cuda/ggml-cuda.cu) - it needs to be
+  committed to rebranch/merge-1. Verified linkage facts: the RELEASE b135 build links with no
+  should_use_mmvf undefined ref and its ggml-cuda.cu.o carries UNDEF only for the 8-arg form,
+  i.e. the socrates-local release tree (~/rebranch-cuda-build/src) already carries the 8-arg
+  call sites - while the freshly archived tip d5b6ddfca1af still has the 6-arg call sites
+  (mmvq/mmq files show no diff 2343f16462..d5b6ddfca1af, so the local fix was never committed
+  to the branch). The Debug leg surfaced this drift between the socrates-local release src and
+  the actual branch tip. ORCHESTRATOR ACTION: commit the mmvf 8-arg call-site fix (this
+  session's form) to rebranch/merge-1; a fresh clone of the tip cannot link libggml-cuda.so
+  without it (Rebuild-from-archive proof: jobd 886/901).
+
+### Debug verify: PASS - tiny decode rc=0 (jobd 914, socrates:0 RTX 3090 sm_86)
+
+- Recipe per brief: llama-cli (Debug) -m Bonsai-PTQ1_0-stock.gguf -p test -n 4 -ngl 999 -fa on
+  --temp 0 --seed 42 -> DEBUG_DECODE_RC=0, generation completes ("anmar333", 4/4 tokens,
+  Generation 11.7 t/s), rep 2 DEBUG_DECODE_RC_R2=0. No GGML_ABORT/GGML_ASSERT/CUDA error/SIGSEGV
+  anywhere. Single-GPU (CUDA_VISIBLE_DEVICES=0) reruns: rc=0 x2 more (warm + --no-warmup).
+  -fa off legs: 3090 rc=0 (Generation 18.3 t/s), 3060 rc=0 (20.3 t/s). Evidence:
+  socrates:~/rebranch-p3-evidence/debug-decode-*.log (7 files).
+- The FIRST jobd-914 run (no CUDA_VISIBLE_DEVICES) aborted rc=134 on device 1 (Tesla V100
+  PG500-216, sm_70): 'no kernel image is available' - the Debug build was configured
+  CMAKE_CUDA_ARCHITECTURES=86 ONLY (matching the pre-existing b135 Release convention), so there
+  is no sm_70 cubin for the V100. This is a BUILD-CONFIG scope decision (sm_86-only per the
+  release lane convention), not a Debug-code defect: the identical failure would occur with the
+  Release b135 binary. All prior b135 cells pinned CUDA_VISIBLE_DEVICES=0 (3090). Multi-GPU
+  sched splits onto the V100 at -ngl 999 without the pin; recorded here so future multi-GPU
+  cells either pin the device or build 86;70. Logs:
+  rebranch-p3-evidence/debug-decode-multigpu-kernel-image-issue.log.
+- CPU -ngl 0 legs from an ssh TTY hang in conversation-mode stdin (not a defect; jobd runs with
+  closed stdin complete). Not pursued further; the GPU decode is the brief's verify bar.
+
+### jobd ledger (this leg)
+
+862 (probe), 871/876 (stage: origin lacks rebranch/merge-1 - 'not our ref'), 877 (fetch from Mac
+clone over git+ssh OK), 880 (stage OK, carried posmask patch applied), 882 (configure OK), 883
+(gpu-queue submit, no_fit behind foreign 874, withdrawn by never starting), 886 (build run 1:
+all objects compile 0 errors; cmake symlink race + 65 undef), 901 (symlink fix + undef reveal),
+902 (cmake glob fix + reconfigure + rebuild: only mmvf undef remains), 911 (mmvf call-site fix +
+BUILD_RC=0), 914 (verify cell: rc=0 x2 + follow-ups). foreign_policy=fit throughout; foreign
+jobs (874 gh149 on 3090, 885 on 3060, 820/851/852 borg, 838 V100) never touched; one stuck
+gdb/llama-cli pair from an interactive CPU-hang probe was left to its own timeout (gone on
+recheck, nothing killed by us).
+
+### Files for orchestrator commit
+
+- jobs/p3-debug-build.sh, p3-debug-build2.sh, p3-debug-build3.sh, p3-debug-build4.sh,
+  p3-debug-verify.sh (reusable leg drivers, local repo jobs/)
+- .scratch/p3-dbg-carried.patch (the posmask half2 stride fix - see carried-fix note above;
+  the same fix landed as 4de0f90129 '#149' AFTER this leg staged d5b6ddfca1af, so the tip is
+  already fixed - the carried patch is superseded by that commit)
+- STILL REQUIRED on rebranch/merge-1 (verified present at tip 4de0f90129 as MISSING):
+  1. ggml/src/ggml-cuda/ggml-cuda.cu mmvf 8-arg call-site fix (4 sites: 2x should_use_mmvf(src0->type,
+     1x src1->type, 1x w->type) - exact diff = socrates:~/rebranch-cuda-build/src-dbg/ggml/src/
+     ggml-cuda/ggml-cuda.cu (this session's patched form) vs tip). Fresh tip clones cannot link
+     libggml-cuda.so without it (jobd 886/901 proof).
+  2. ggml/cmake/common.cmake COMB_TYPE fix = cherry-pick 9c91e12fc3 (on impl/gh138-mmqa only;
+     grep COMB_TYPE_K on tip = 0 matches). Without it the q4_0/q8_0 mma instance TUs are not
+     globbed and the link fails with 64 undefined mma_f16_case<.., Q4_0/Q8_0>.
+
+
+
 
 ## '#149 RESOLVED: llama-bench pp>=512 illegal access - posmask launcher passed half-unit strides to the half2-ABI FA kernels
 
