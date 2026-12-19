@@ -145,6 +145,14 @@ struct llama_kvq_store::layer {
     ggml_tensor * k_cache = nullptr;
     ggml_tensor * v_cache = nullptr;
 
+    // #68 loopres L1 (leaf 02): the ring mirrors of pass p+1's rows for this
+    // physical anchor slot (delta sources); dsrc_il = the virtual cache slot of
+    // plane p, -1 when the layer has no mirror. One store layer per physical
+    // group; the pass rows ride the page's dk/dv/dtab appendices
+    std::vector<int32_t>     dsrc_il; // [n_delta]
+    std::vector<ggml_tensor *> dsrc_k; // [n_delta]
+    std::vector<ggml_tensor *> dsrc_v; // [n_delta]
+
     layer_tensors t;
 
     size_t li = 0; // index in layers, for the host pages
@@ -435,7 +443,9 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
         int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
         size_t host_max_bytes, size_t host_keep_bytes,
-        const std::vector<int32_t> & layer_order) :
+        const std::vector<int32_t> & layer_order,
+        int32_t loopres_planes, int32_t loopres_bits_k, int32_t loopres_bits_v,
+        const llama_kvq_loopres_geom & geom) :
     n_rows_(n_rows), n_crow(n_chunk_rows),
     D(head_dim), ROW((size_t) (head_dim/32)*34), TAB_SLOT((size_t) head_dim*head_dim + (size_t) 3*head_dim*sizeof(float)) {
     if (D != 128 && D != 256) {
@@ -450,9 +460,6 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     if (bits_k < 1 || bits_k > 4 || bits_v < 1 || bits_v > 4 || resident_cap <= 0) {
         throw std::runtime_error("packed two-tier mode: bad bits or resident capacity");
     }
-    // kvq auto bits (issue #83): the ctor still refuses explicit bits outside
-    // [1, 4]; in auto mode the caller passes the CAP bits and the fit moves in
-    // [floor 2bK/1bV, cap] at publish time. The floor is never violated.
 
     this->n_sink = n_sink;
     {
@@ -469,14 +476,18 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
-    // kvq auto bits (issue #83): bits_k/v arrive as the CAP (the enable() path
-    // resolves auto before this point for the real CLI; direct callers pass
-    // explicit bits and keep them). nwk/nwv/fit all start at the same numbers,
-    // so auto=false leaves every allocation byte-identical.
-    bits_cap_k = bits_k;
-    bits_cap_v = bits_v;
-    fit_k      = bits_k;
-    fit_v      = bits_v;
+    // #68 loopres: clamp the delta bits into the anchor grid (the alloc_bits
+    // max_bits cap keeps a delta row inside the anchor word budget); 0 = off
+    if (loopres_planes < 0 || loopres_bits_k < 1 || loopres_bits_v < 1) {
+        loopres_planes = 0;
+    }
+    if (loopres_planes > 0) {
+        n_delta = loopres_planes;
+        lrk     = loopres_bits_k;
+        lrv     = loopres_bits_v;
+        nwdk    = (loopres_bits_k*(int32_t) D + 31)/32;
+        nwvd    = (loopres_bits_v*(int32_t) D + 31)/32; // +1 gain word per V row below
+    }
     cap       = resident_cap;
     cap_tot   = n_sink + cap + 1;
     n_bmw     = (n_rows + 63)/64;
@@ -490,6 +501,32 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     }
     GGML_ASSERT(!ids.empty());
 
+    // #68 loopres L1: collapse the expanded slot sequence to one store layer per
+    // physical attention slot (one page section group, one eviction unit - no new
+    // slot groups in the page space, design 4.2). The virtual pass slots
+    // [n_phys, n_phys + span*planes) die as store layers and live on as the
+    // anchor's delta-source ring mirrors (their cpy_k rows feed the publish-time
+    // delta fit); the cache keeps its per-slot mirror buffers because pass p's
+    // row differs from the anchor row (the aliasing is in the page, not in the
+    // write path). Slots past the pass region (the MTP block) stay own layers.
+    const int32_t span = geom.end > geom.start ? geom.end - geom.start : 0;
+    if (n_delta > 0) {
+        if (geom.n_phys <= 0 || span <= 0 || geom.end > geom.n_phys) {
+            throw std::runtime_error("packed loopres needs a valid looped-model slot geometry");
+        }
+        std::vector<int32_t> keep;
+        for (const int32_t il : ids) {
+            if (il < geom.n_phys || il >= geom.n_phys + span*n_delta) {
+                keep.push_back(il);
+            }
+        }
+        GGML_ASSERT(!keep.empty());
+        ids = keep;
+        loopres_span  = span;
+        loopres_nphys = geom.n_phys;
+        loopres_start = geom.start;
+    }
+
     const auto & cells = kv.get_cells(0);
 
     // one state per sequence of the memory (the page table, the boundaries, the resident set)
@@ -500,13 +537,22 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     const int32_t n_pg = n_chunk + n_sq - 1;
 
     layers.resize(ids.size());
-    ggml_backend_dev_t dev_kvq = nullptr; // the one physical device every layer must sit on (gh #97)
     for (size_t i = 0; i < ids.size(); ++i) {
         layer & l = layers[i];
         l.il      = (int32_t) ids[i];
         l.k_cache = kv.get_k_storage(l.il);
         l.v_cache = kv.get_v_storage(l.il);
         l.li      = i;
+        // #68 loopres L1: the core anchors carry their pass planes' ring mirrors
+        // as delta sources (the virtual slot the graph writes at pass p+1)
+        if (n_delta > 0 && l.il >= geom.start && l.il < geom.end) {
+            for (int32_t p = 0; p < n_delta; ++p) {
+                const int32_t src = geom.n_phys + p*span + (l.il - geom.start);
+                l.dsrc_il.push_back(src);
+                l.dsrc_k.push_back(kv.get_k_storage(src));
+                l.dsrc_v.push_back(kv.get_v_storage(src));
+            }
+        }
         if (l.k_cache->type != GGML_TYPE_Q8_0 || l.k_cache->ne[0] % D != 0) {
             throw std::runtime_error("packed two-tier mode needs a q8_0 K cache matching head size");
         }
@@ -514,36 +560,16 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
             throw std::runtime_error("packed two-tier mode needs a q8_0 V cache");
         }
         const ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(l.k_cache->buffer);
-        // gh #97: the fit is by physical device, not buffer-type identity - a single-device run can
-        // present different buffer types per layer (multi-buffer wrappers, extra bufts); true
-        // multi-device still refuses
-        ggml_backend_dev_t b_dev = ggml_backend_buft_get_device(b);
-        if (dev_kvq != nullptr && b_dev != dev_kvq) {
+        if (buft != nullptr && b != buft) {
             throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
         }
-        if (buft != nullptr && b != buft) {
-            LLAMA_LOG_WARN("%s: kvq: layer %d cache buffer type %s (%s) differs from %s, same device - accepted\n",
-                    __func__, l.il, ggml_backend_buft_name(b),
-                    b_dev ? ggml_backend_dev_name(b_dev) : "?", ggml_backend_buft_name(buft));
-        }
         buft = b;
-        dev_kvq = b_dev;
         layer_of_il[l.il] = i;
     }
-    // ascending registered-layer list, built once: the pf anchor picks the next
-    // kvq layer at or past il + lead (hybrid models skip linear layers)
-    il_sorted.reserve(ids.size());
-    for (const auto & l : layers) {
-        il_sorted.push_back(l.il);
-    }
-    std::sort(il_sorted.begin(), il_sorted.end());
     G   = (int32_t) (layers[0].k_cache->ne[0]/D);
     dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
         throw std::runtime_error("packed two-tier mode needs the attention cache on a GPU");
-    }
-    if (dev_kvq != nullptr && dev != dev_kvq) {
-        throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
     }
     buft_host = ggml_backend_dev_host_buffer_type(dev);
     if (buft_host == nullptr) {
@@ -610,7 +636,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     }
 
     ctx_dev   = init_ctx(layers.size()*8 + 5 + 2*N_TBUF + (size_t) n_sq*(2*layers.size() + 1));
-    ctx_codes = init_ctx(layers.size()*4);
+    ctx_codes = init_ctx(layers.size()*(4 + (n_delta > 0 ? 2*n_delta + 2 : 0))); // + dkc/dvc[p], dtab, dtabk
     ctx_alias = init_ctx(n_bufs);
     n_str = std::min<int32_t>(n_sq, 8); // GGML_KVQ_MAX_STREAM, G4: ships S=1
     ctx_host  = init_ctx(layers.size()*KIND_COUNT);
@@ -638,6 +664,21 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         ggml_format_name(t.kc,  "kvq_kc-%d",  l.il);
         ggml_format_name(t.vc,  "kvq_vc-%d",  l.il);
         ggml_format_name(t.tab, "kvq_tab-%d", l.il);
+        if (n_delta > 0) { // #68 loopres: the device mirror of the delta sections
+            t.dkc.resize(n_delta);
+            t.dvc.resize(n_delta);
+            for (int32_t p = 0; p < n_delta; ++p) {
+                t.dkc[p] = ggml_new_tensor_4d(ctx_codes.get(), GGML_TYPE_I32, nwdk, n_crow, G, n_pg);
+                t.dvc[p] = ggml_new_tensor_4d(ctx_codes.get(), GGML_TYPE_I32, nwvd + 1, n_crow, G, n_pg);
+                ggml_format_name(t.dkc[p], "kvq_dkc-%d-%d", l.il, p);
+                ggml_format_name(t.dvc[p], "kvq_dvc-%d-%d", l.il, p);
+            }
+            const size_t refit_slot = (size_t) D*sizeof(float) + (size_t) D;
+            t.dtab  = ggml_new_tensor_3d(ctx_codes.get(), GGML_TYPE_I8, refit_slot, 2*G*n_delta, n_pg);
+            t.dtabk = ggml_new_tensor_3d(ctx_codes.get(), GGML_TYPE_I8, refit_slot, 2*G*n_delta, n_pg);
+            ggml_format_name(t.dtab,  "kvq_dtab-%d",  l.il);
+            ggml_format_name(t.dtabk, "kvq_dtabk-%d", l.il);
+        }
         for (int k = 0; k < KIND_COUNT; ++k) {
             t.trig[k] = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, 1);
             ggml_format_name(t.trig[k], "kvq_trig%d-%d", k, l.il);
@@ -683,6 +724,12 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         pl.vc_row    = layers[0].t.vc->nb[1];
         pl.tab_slot  = layers[0].t.tab->nb[1];
         GGML_ASSERT(pl.tab_slot == TAB_SLOT && TAB_SLOT % sizeof(float) == 0);
+        if (n_delta > 0) { // #68 loopres delta sections of the page
+            pl.n_delta    = n_delta;
+            pl.dk_row     = (size_t) nwdk*sizeof(int32_t);
+            pl.dv_row     = (size_t) (nwvd + 1)*sizeof(int32_t); // + the f16 gain word
+            pl.refit_slot = (size_t) D*sizeof(float) + (size_t) D; // step f32[D] + bits byte[D]
+        }
         pages.reset(new llama_kvq_pool(buft_host, pl, n_pg, false, host_max_bytes, host_keep_bytes));
         for (auto & q : seqs) {
             q.page_tab.assign(n_chunk, -1);
@@ -1610,6 +1657,28 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     is_packed = true;
     epoch++;
     return true;
+}
+
+
+// gh #126: publish on the prefill path. The rows below p0 were written into
+// the ring by earlier prefill ubatches' set_rows nodes; a device sync makes
+// them host-visible before the page-mirror copy. ub_lo/ub_hi ride the same
+// slots the decode poll uses (they are re-set on the next poll); is_packed
+// stays false - the prefill graph is dense whatever happens here.
+void llama_kvq_store::prefill_poll(int32_t seq, int32_t p0, int32_t p1) {
+    if (!is_enabled || !ring || seq < 0 || seq >= n_seq()) {
+        return;
+    }
+    seq_state & q = seqs[seq];
+    if (!kvq_test_prefill_publish(is_enabled, ring,
+                pub_state.load(std::memory_order_acquire) == 1,
+                p0, p1, n_cell, q.n_coarse, n_crow)) {
+        return;
+    }
+    ub_lo[0] = p0;
+    ub_hi[0] = p1;
+    synchronize();
+    publish_chunks(seq);
 }
 
 // more requested rows than slots: the n_u rows with the largest max score over the positions stay requested, ties by row

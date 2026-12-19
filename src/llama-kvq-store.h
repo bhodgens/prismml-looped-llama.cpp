@@ -102,6 +102,10 @@ public:
         ggml_tensor * tk16  = nullptr; // f16
         ggml_tensor * tv16  = nullptr; // f16
         ggml_tensor * trig[KIND_COUNT] = {};
+        std::vector<ggml_tensor *> dkc;  // p: i32 [nwdk, C, G, n_pages]
+        std::vector<ggml_tensor *> dvc;  // p: i32 [nwvd + 1, C, G, n_pages]
+        ggml_tensor * dtab  = nullptr;   // i8 [refit_slot, 2*G*n_delta, n_pages] (raw, host-format rows)
+        ggml_tensor * dtabk = nullptr;   // i8 [refit_slot, 2*G*n_delta, n_pages] (kernel-layout rows)
     };
 
     // resident slot state of a layer for the fetch path (unit-test hook):
@@ -786,7 +790,9 @@ public:
             int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
             int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
             size_t host_max_bytes = 0, size_t host_keep_bytes = 0,
-            const std::vector<int32_t> & layer_order = {});
+            const std::vector<int32_t> & layer_order = {},
+            int32_t loopres_planes = 0, int32_t loopres_bits_k = 1, int32_t loopres_bits_v = 2,
+            const llama_kvq_loopres_geom & geom = {});
     ~llama_kvq_store();
 
     // checks the parameters against the allocation, performs the vendor
@@ -848,8 +854,18 @@ public:
         return sel >= n_sink && sel < n_coarse;
     }
 
-    // the anchor add the KIND_PREFETCH callback scans for: { op == ADD, src[1] == trig },
-    // src[0] a view whose view_src is the contiguous f32 ids plane [n_top, G*L*S]
+    static bool kvq_test_prefill_publish(bool enabled, bool ring, bool fit_in_flight,
+            int64_t ub_lo, int64_t ub_hi, int64_t n_cell, int32_t n_coarse,
+            int32_t n_chunk_rows) {
+        if (!enabled || !ring || fit_in_flight) {
+            return false;
+        }
+        if (ub_hi > n_cell) {
+            return false; // the window wraps: everything stays precise
+        }
+        const int32_t bound = kvq_test_publish_boundary((int32_t) ub_lo, n_chunk_rows);
+        return bound > n_coarse;
+    }
     static ggml_tensor * kvq_test_build_fetch(ggml_context * ctx, ggml_tensor * trig,
             ggml_tensor * ids, int64_t * placed) {
         GGML_ASSERT(ids->type == GGML_TYPE_F32 && ggml_is_contiguous(ids));
@@ -899,6 +915,12 @@ public:
     // host-side bookkeeping before each packed graph (C7 contract, CA-29);
     // true when the graph being built is a packed one
     bool poll(const llama_ubatch & b, llama_kv_cache & kv);
+    // gh #126: the prefill-side publish. poll() only accepts decode ubatches
+    // (n <= 64), so during a long prefill nothing publishes and the whole
+    // multi-chunk fit lands in the decode window. Called by the context for
+    // every prefill ubatch: publishes the whole chunks below its positions.
+    // Never arms the packed path - the prefill graph stays dense.
+    void prefill_poll(int32_t seq, int32_t p0, int32_t p1);
 
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
     void set_n_coarse(int32_t seq, int32_t n);
@@ -1009,6 +1031,20 @@ private:
     int32_t nwk       = 0;
     int32_t nwv       = 0;
     int32_t nwv_row   = 0;
+
+    // #68 loopres: later-pass delta planes appended to the pages (0 = off,
+    // anchor-only page layout, byte-identical to pre-loopres)
+    int32_t n_delta   = 0;
+    int32_t nwdk      = 0; // delta K code words per row (lrk*D, ceil /32)
+    int32_t nwvd      = 0; // delta V code words per row (gain word appended on top)
+    int32_t lrk       = 0; // delta K/V avg bits (1..4)
+    int32_t lrv       = 0;
+    // #68 loopres L1: the looped model's slot layout recorded at ctor (0 = off);
+    // the virtual pass slot of anchor layer il at plane p is
+    // loopres_nphys + p*loopres_span + (il - core_start), il in the core span
+    int32_t loopres_span  = 0;
+    int32_t loopres_nphys = 0;
+    int32_t loopres_start = 0; // the looped core's first physical slot (geom.start)
     int32_t cap       = 0; // evictable slots
     int32_t n_sink    = 0;
     int32_t cap_tot   = 0;
