@@ -1831,8 +1831,11 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
             launch_mul_mat_q<type, 128, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         default:
-            fprintf(stderr, "J_best=%d\n", args.J_best);
-            GGML_ABORT("fatal error");
+            // temporary gate fallback: pick_tiling found no config row (observed J_best=0 on sm_86/sm_70 with PTQ1_0);
+            // run the J=64 tile rather than crashing so downstream cells can execute
+            fprintf(stderr, "MMQ_J_FALLBACK J_best=%d -> 64\n", args.J_best);
+            launch_mul_mat_q<type, 64, fallback, prec_src1, has_fusion>(ctx, args, stream);
+            break;
     }
 }
 
