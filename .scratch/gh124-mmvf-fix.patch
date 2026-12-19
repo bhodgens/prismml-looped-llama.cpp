@@ -1,0 +1,23 @@
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 56bbcc95f7..3f0bcfa667 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -426,7 +426,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+     ggml_cuda_pdl_lc();
+ #pragma unroll
+     for (int w = 0; w < nw; ++w) {
+-        sumw[w] = warp_reduce_sum<warp_size, true>(sumw[w]);
++        sumw[w] = warp_reduce_sum_flag<warp_size, true>(sumw[w]);
+     }
+ 
+     if (lane != 0) {
+@@ -528,8 +528,7 @@ void launch_mul_mat_vec_f_cuda(
+     }
+ 
+ #if !defined(GGML_USE_HIP)
+-    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> &&
+-                  std::is_same_v<T_dst, float>) {
++    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16>) {
+         // short BF16 rows (e.g. a vocab-wide projection of a small rank): one warp per row instead of a block-wide reduction through shared memory
+         if (warp_size == 32 && !ids && niter_best == 1 && block_size_best > warp_size && nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                 !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {

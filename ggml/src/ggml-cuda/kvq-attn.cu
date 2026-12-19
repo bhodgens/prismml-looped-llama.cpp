@@ -29,6 +29,8 @@
 // logits are kept in log2 units (scaled by log2(e)) and exponentiated with exp2
 // determinism is a vendor contract: fixed summation orders, no float atomics in the result path
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "kvq-attn.cuh"
 #include "kvq-attn-launch.cuh"
 #include "top-k.cuh"

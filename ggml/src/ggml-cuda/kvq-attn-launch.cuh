@@ -11,6 +11,13 @@
 
 #pragma once
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
+
 #include "kvq-attn.cuh" // common.cuh + the per-cc capability gate (kvq_attn_supported_cc)
 #include "cp-async.cuh" // CP_ASYNC_AVAILABLE (NVIDIA-only, common.cuh:332) for the commit-group shim
 
@@ -245,9 +252,9 @@ static __device__ __forceinline__ uint32_t kvq_rows(const uint2 lo, const uint2 
 template <typename T>
 static __device__ __forceinline__ T kvq_shfl_xor_full(const T x, const int offset) {
 #if defined(GGML_USE_HIP)
-    return __shfl_xor_sync(0xFFFFFFFF, x, offset, WARP_SIZE);
+    return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, WARP_SIZE);
 #else
-    return __shfl_xor_sync(0xFFFFFFFF, x, offset);
+    return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset);
 #endif // defined(GGML_USE_HIP)
 }
 
@@ -303,7 +310,7 @@ static __device__ __forceinline__ bool kvq_tile_update(float (&x)[NT][4], float 
             z[j][c] = z[j][c]*alpha[j][c] + pa + pb;
         }
     }
-    return __any_sync(0xFFFFFFFF, rescale);
+    return __any_sync(GGML_CUDA_FULL_THREAD_MASK, rescale);
 }
 
 // sum of z over the rows of the block, written by the lanes of warp 0 that own the columns

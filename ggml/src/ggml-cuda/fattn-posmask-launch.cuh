@@ -101,15 +101,17 @@ static __global__ void flash_attn_kpos_to_KV_max_prefill(
 
 // Extended prefill kernel ABI: legacy fattn_kernel_t args + posmask tail.
 // Keep in sync with the posmask wrappers of flash_attn_ext_f16 (mma) and flash_attn_tile.
-typedef void (* fattn_posmask_prefill_kernel_t)(
-        const char * __restrict__ Q,
-        const char * __restrict__ K,
-        const char * __restrict__ V,
-        const char * __restrict__ mask,
-        const char * __restrict__ sinks,
-        const int  * __restrict__ KV_max,
-        float      * __restrict__ dst,
-        float2     * __restrict__ dst_meta,
+// posmask kernel ABI = upstream fattn_kernel_t + the posmask tail (kpos/qpos/n_window).
+using fattn_posmask_prefill_kernel_t = void (*)(
+        const float2 * __restrict__ Q,
+        const char   * __restrict__ K,
+        const char   * __restrict__ V,
+        const half   * __restrict__ mask,
+        const float  * __restrict__ sinks,
+        const int    * __restrict__ KV_max,
+        const int    * __restrict__ KV_rows,
+        float        * __restrict__ dst,
+        float2       * __restrict__ dst_meta,
         const float scale,
         const float max_bias,
         const float m0,
@@ -117,12 +119,13 @@ typedef void (* fattn_posmask_prefill_kernel_t)(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
-                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias,
         const int * __restrict__ kpos, const int * __restrict__ qpos, const int n_window);
 
 // Posmask launcher for the mma-f16 / tile families: the launch_fattn subset those kernels need.
@@ -392,18 +395,22 @@ static void launch_fattn_posmask_prefill(
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
-        (const char *) Q->data,
-        K_data,
-        V_data,
+        (const float2 *) Q->data,
+        (const char *) K_data,
+        (const char *) V_data,
         nullptr, // mask: NULL under posmask (C1)
-        sinks ? ((const char *) sinks->data) : nullptr,
+        sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
+        nullptr, // KV_rows: no sparse/kv_rows under posmask
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
-        nb21, nb22, nb23,
-        0, 0, 1, 0, 0, (int64_t) 0,
+        Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+        K->ne[0], n_kv, K->ne[2], K->ne[3],
+        int32_t(nb11 / sizeof(half2)), int32_t(nb12 / sizeof(half2)), int64_t(nb13 / sizeof(half2)),
+        int32_t(nb21 / sizeof(half2)), int32_t(nb22 / sizeof(half2)), int64_t(nb23 / sizeof(half2)),
+        0, 0, 1, 0, (int64_t) 0, (int64_t) 0,
+        fattn_bias_indexed{nullptr, nullptr, 0, 0, 0},
         (const int *) kpos->data, (const int *) qpos->data, (int) n_window);
     CUDA_CHECK(cudaGetLastError());
 
@@ -449,7 +456,7 @@ static void launch_fattn_posmask_prefill(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
+        launch_fattn_combine_results<DV>(lp, dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

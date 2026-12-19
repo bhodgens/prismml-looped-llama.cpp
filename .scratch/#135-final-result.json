@@ -1,0 +1,63 @@
+{
+ "build_result": "PASS - llama-cli, llama-simple and libggml-cuda.so all build and link clean under nvcc CUDA 12.8, sm_86 (socrates, ~/rebranch-cuda-build/b135). Final builds: build55i/build56.log, '[100%] Built target llama-cli' / 'llama-simple', zero compile/link errors. FA region (fattn-vec.cuh, fattn-mma-f16.cuh, fattn-tile.cuh, fattn-posmask-launch.cuh, fattn-common.cuh, fattn.cu) fully reconciled against ggml/master + looped-qwen35.",
+ "decisions": [
+  {
+   "file": "ggml/src/ggml-cuda/fattn-vec.cuh",
+   "decision": "Rebuilt truncated flash_attn_ext_vec legacy kernel body (ended at '#pragma clang diagnostic pop'); split into _impl + wrapper for fattn_kernel_t ABI; combine-results launch fixed to launch_fattn_combine_results<D>; added fork posmask tail (kpos/qpos/n_window params)."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/fattn-mma-f16.cuh",
+   "decision": "Kept DECL_FATTN_MMA_F16_CASE at 5-arg (type_KV) form matching fn template; kernel/impl ABI aligned to fattn_kernel_t; normalized instance .cu calls back to 5-arg; CASE_KV quantized instances confirmed correct."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/fattn-common.cuh",
+   "decision": "Extended fattn_kernel_t typedef with fork posmask tail (bias, kpos, qpos, n_window) - fork wiring is load-bearing (C-R2); main launch_fattn passes nullptr/nullptr/0, posmask-launch passes real tensors."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/fattn-tile.cuh",
+   "decision": "Kept flash_attn_tile fork posmask tail params; verified dispatch gate decline path ('node shape not accepted' -> dense-mask FA) works at runtime."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/fattn.cu",
+   "decision": "Deduped type_K/type_KV switches (kept in-place quantized path) and TILE dispatch duplicates."
+  },
+  {
+   "file": "ggml/cmake/common.cmake",
+   "decision": "fattn mma instance glob extended: fork-era quantized mma instance files use single-type prefix (q4_0-ncols1_*.cu) while cmake globbed only '<type_K>-<type_V>-*' (f16-f16); added per-combination same-type glob so Q4_0/Q8_0 KV-native mma instances compile (was the last undefined-symbol blocker)."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/gated_delta_net.cu",
+   "decision": "Completed half-applied upstream T-templating port (missing typename T, rep/replay locals, gdn helpers) - out of FA region but required for link."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/mmq.cuh + mmq-load-tiles.cuh",
+   "decision": "De-duplicated fork mmq_config/get_config fns vs upstream mmq-config.cuh via GGML_CUDA_MMQ_FORK_CONFIG include guard; constexpr get_config; mmq_util_funcs 4-arg ctor call sites pass nullptr (write_back is type_dst-templated and dispatched directly)."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/mmq-pq2-j128.cuh",
+   "decision": "Stream-k fixup launch switched to runtime switch on args.type_dst (F32/BF16) with full 14-arg ABI incl ntj/ntizw fastdiv values."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/mmvq.cu",
+   "decision": "Replaced generic write_back lambdas with inlined per-type_dst switch bodies (nvcc 12.8 'auto in own initializer'); restored missing kernel closing brace; added type_dst + nrows_dst args to fork callers; fixed missing '&&' in should_use_tall."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/quantize.cu/.cuh + norm.cu + rope.cu + moe-weighted-reduction.cu + set-rows.cu + ssm-conv.cu",
+   "decision": "Assorted merge-intro repairs: missing template headers (src_t), stale overloads, runtime-vs-constexpr if mixups, orphan braces/semicolons, duplicate decls - each reconciled against both parents."
+  },
+  {
+   "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+   "decision": "Restored lost graph_compute/event/graph_set_enabled/evaluate_and_capture/op_timing block from HEAD; deduped tensors_overlap/mul_mat_id_needs_sync/should_fuse_mul_mat_vec_q/try_fuse against fusion.cu+mm.cu (canonical homes); removed orphan moe alloc-dep loop (covered by fusion_add_alloc_deps)."
+  },
+  {
+   "file": "tools/server/* + src/llama-ext.h",
+   "decision": "Server merge repairs needed for the llama-cli target: stripped upstream server_prompt structs from server-task.h (fork slot-sched.h versions are canonical), rebuilt corrupt get_available_slot/cache_idle_slots region, converted create_checkpoint/restore to shared_ptr<const common_prompt_checkpoint> model, added server_chat_params::json_schema, get_slot_infos + update_prompt_cache helpers, declared llama_model_decision_calibration in llama-ext.h."
+  },
+  {
+   "file": "src/llama-impl.h",
+   "decision": "Upgraded hadamard-divisibility assert to GGML_ABORT with dims+names (left in tree - diagnostic for the follow-up host issue)."
+  }
+ ],
+ "smoke_run": "PARTIAL - CUDA FA stack verified at runtime up to graph dispatch, then blocked by a PRE-EXISTING host-side defect outside the FA region. Evidence (Bonsai-PTQ1_0-stock.gguf, 3 GPUs, ngl 99): model load OK (402 Hadamard-folded weights), recurrent KV cache allocated (149.62 MiB across CUDA0/1/2), graph build starts, FA posmask path ACTIVATES ('build_attn_inp_posmask_impl: posmask on'), layers 0-2 build posmask FA graphs, layer 3 correctly declines to dense-mask FA via the dispatch gate (issue #16 message), abort at layer 19: 'hadamard: cur ne0=256 rot ne0=6144 cur=Qcur-19 rot=blk.22.ssm_out.weight' - the host-side Hadamard rot-key mapping applies blk.22.ssm_out.weight's rotation to the layer-19 Q tensor. Reproduces identically with -ngl 0 (pure CPU) proving it is NOT the CUDA FA stack; present at HEAD 55e29d74e2 (code paths byte-identical; HEAD never ran because CUDA did not compile before this task). Diagnostic assert left in src/llama-impl.h. All remaining local GGUFs are either this same family or incompatible formats (legacy Q2_0 layout, missing qwen35.context_length). Needs a follow-up host-side issue (qwen35-looped/hadamard rot mapping, src/llama-model.cpp:2426+ population vs src/llama-graph.cpp build_attn/build_lora_mm consumers).",
+ "summary": "Issue #135 FA-region reconciliation is code-complete: the merged flash-attention region compiles and links clean under nvcc CUDA 12.8 sm_86, and llama-cli + llama-simple + libggml-cuda.so build with zero errors on socrates (build55i/build56.log, '[100%] Built target'). All four FA files plus fattn-common/fattn.cu reconciled against both parents with fork kvq/posmask wiring preserved (fattn_kernel_t extended with kpos/qpos/n_window; posmask path verified live at runtime - 'posmask on', FA graphs build for layers 0-2, dispatch-gate decline path exercised). Fixed ~20 additional non-FA merge-intro defects encountered on the required path to a clean link (gated_delta_net, kvq, mmq/mmvq, quantize, norm, rope, ggml-cuda.cu orchestration, cmake mma-instance glob, server host code), each checked against both parents and logged in .scratch/rebranch-p3-gpu-session.md under '#135 reconciliation'. The one FA smoke run attempt gets through model load, 3-GPU KV allocation, and FA graph build/dispatch, then aborts in a PRE-EXISTING host-side defect outside the FA region: the Hadamard rot-key mapping applies blk.22.ssm_out.weight's rotation to layer-19's Q tensor (cur ne0=256 vs rot ne0=6144). It reproduces identically with -ngl 0 (pure CPU), exists at HEAD, and is independent of the CUDA FA stack; diagnostic instrumentation left in place and a follow-up host-side issue is recommended. No commits made (orchestrator commits); all repairs are in the working tree + scratch log."
+}

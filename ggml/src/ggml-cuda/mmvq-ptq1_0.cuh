@@ -1,3 +1,5 @@
+#include "mm.cuh"
+
 // PTQ1_0 mat-vec inner loop on a planar-transposed Q8_1 activation layout.
 //
 // Why: the stock mmvq path hands each thread one 128-weight PTQ1_0 block and
@@ -23,6 +25,8 @@
 // block_q8_1 stride (padded_row/32 blocks of 36 bytes), so every stride the
 // mmvq launcher computes in block_q8_1 units stays valid.
 #pragma once
+
+#include "mm.cuh"
 
 #include "common.cuh"
 #include "l2-hint.cuh"

@@ -1,8 +1,13 @@
 #include "gated_delta_net.cuh"
+#include "ggml-cuda/common-arch.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/convert.cuh"
 #include "gated_delta_net_l8.cuh"
 #include "gated_delta_net_l8p.cuh"
 #include "gated-delta-net-mma.cuh"
-#include "ggml-cuda/common.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -425,7 +430,8 @@ static __global__ void gdn_xcheck_cmp(const float * a, const float * b, int64_t 
     }
 }
 
-static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
+template <typename T>
+static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -463,8 +469,24 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     };
 }
 
-static void ggml_cuda_op_gated_delta_net_impl(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
+    const ggml_tensor * v = dst->src[2];
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (dst->src[6] != nullptr) {
+        // replay: with the stores the kernel runs all the tokens of the ubatch
+        return cache.in_dst[0] != nullptr;
+    }
+    ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
+    args.state_out = cache.data;
+    return !ggml_cuda_gdn_mma_supported(device, args);
+}
+
+template <typename T>
+static void ggml_cuda_op_gated_delta_net_t(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_gated_delta_net_prologue * pro) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -494,11 +516,22 @@ static void ggml_cuda_op_gated_delta_net_impl(
     GGML_ASSERT(nek3 == neq3);
     const int64_t rq3 = nev3 / neq3;
 
-    const float * q_d = (const float *) src_q->data;
-    const float * k_d = (const float *) src_k->data;
-    const float * v_d = (const float *) src_v->data;
+    const T *     q_d = (const T *) src_q->data;
+    const T *     k_d = (const T *) src_k->data;
+    const T *     v_d = (const T *) src_v->data;
     const float * g_d = (const float *) src_g->data;
     const float * b_d = (const float *) src_beta->data;
+    if constexpr (std::is_same_v<T, float>) {
+        // with a prologue the kernel reads what the q, k, g and beta nodes read
+        if (pro) {
+            q_d = pro->q;
+            k_d = pro->k;
+            g_d = pro->alpha;
+            b_d = pro->beta;
+        }
+    } else {
+        GGML_ASSERT(pro == nullptr);
+    }
 
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
@@ -521,16 +554,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
     GGML_ASSERT(ggml_is_contiguous(src_beta));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
-    // strides in floats (beta strides used for both g and beta offset computation)
-    const int64_t sq1 = nbq1 / sizeof(float);
-    const int64_t sq2 = nbq2 / sizeof(float);
-    const int64_t sq3 = nbq3 / sizeof(float);
+    // strides in elements (beta strides used for both g and beta offset computation)
+    const int64_t sq1 = pro ? pro->sq1 : nbq1 / sizeof(float);
+    const int64_t sq2 = pro ? pro->sq2 : nbq2 / sizeof(float);
+    const int64_t sq3 = pro ? pro->sq3 : nbq3 / sizeof(float);
     const int64_t sv1 = nbv1 / sizeof(float);
     const int64_t sv2 = nbv2 / sizeof(float);
     const int64_t sv3 = nbv3 / sizeof(float);
-    const int64_t sb1 = nbb1 / sizeof(float);
-    const int64_t sb2 = nbb2 / sizeof(float);
-    const int64_t sb3 = nbb3 / sizeof(float);
+    const int64_t sb1 = pro ? pro->sb1 : nbb1 / sizeof(float);
+    const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
+    const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
@@ -569,7 +602,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
             logged_skip = true;
         }
     }
-    const bool mma_dev = !mma_off && !kda && n_mma >= 64 && ggml_cuda_gdn_mma_device_supported(ctx.device);
+    const bool mma_dev = !mma_off && !kda && n_mma >= 64;
     if (!mma_off && !kda && n_mma >= 64 && !mma_dev) {
         static bool logged_dev = false;
         if (!logged_dev) {
@@ -579,7 +612,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
     if (mma_dev) {
-        ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+        ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
         args.eligible = src_g->ne[0] == 1 && S_v == 128 && neq0 == 128;   // K is handled here
         args.n_tokens = n_mma;
         ggml_cuda_pool_alloc<float> s_in(ctx.pool());
@@ -727,6 +760,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
 #undef GDN_LAUNCH_X
 }
 
+static void ggml_cuda_op_gated_delta_net_impl(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_gated_delta_net_prologue * pro = nullptr) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_op_gated_delta_net_t<float>(ctx, dst, cache, pro);
+            break;
+        default:
+            GGML_ABORT("unsupported type %s", ggml_type_name(dst->src[0]->type));
+    }
+}
+
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
 }
@@ -734,4 +779,10 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+}
+
+void ggml_cuda_op_gated_delta_net_prologue(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache,
+        ggml_cuda_gated_delta_net_prologue pro) {
+    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, &pro);
 }

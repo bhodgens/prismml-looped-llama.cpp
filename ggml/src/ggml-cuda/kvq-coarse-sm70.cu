@@ -24,6 +24,8 @@
 // SIMT kernels; CA-29 item 3 deduped it: both paths now instantiate the shared kvq_op_body
 // (kvq-attn-launch.cuh) with a launcher policy struct (kvq_launcher_simt below).
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "kvq-attn.cuh"        // the C6 per-cc capability gate
 #include "kvq-attn-launch.cuh" // the 02a seam: kvq_args, decode + softmax helpers, arch-neutral kernels and launchers
 #include "kvq-attn-wmma.cuh"   // gh #67 r3: the WMMA resident-tile kernel + tile launcher policy (textual include; uses this TU's kvq_launch_simt)

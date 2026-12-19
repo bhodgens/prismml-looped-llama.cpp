@@ -1,0 +1,42 @@
+
+
+Loading model... |-\|/-\|/-\|/-\|/-\|/-\|/-\|/- 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b1-818a39c
+model      : /home/caimlas/git/looped-amd/models/looped-omega0-vendorhead.gguf
+ftype      : PTQ1_0 - 1.75 bpw ternary (group 128)
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> The quick brown fox jumps over the lazy dog while analyzing complex algorithmic performance characteristics of transformer inference pipelines carefully. The quick brown fox jumps over the lazy dog while analyzing complex algorithmic performance characteristics of transformer inference pipelines carefully. The quick brown fox jumps over the lazy dog while analyzing complex algorithmic performance characteristics of transformer inference pipelines carefully. The quick brown fox jumps over the laz ... (truncated)
+
+[Start thinking]
+
+The user has sent a very long message that consists of the same sentence repeated many times: "The quick brown fox jumps over the lazy dog while analyzing complex algorithmic performance characteristics of transformer inference pipelines carefully."
+
+This appears to be a test or a spam-like message. There's no actual question or request here. I should respond briefly and acknowledge what they've sent, perhaps asking if there's something specific they'd like help with. I'll keep it short and friendly.
+[End thinking]
+
+It looks like you've sent the same sentence repeated many times. There's no specific question or request in there, so I'm not sure what you
+
+[ Prompt: 366.1 t/s | Generation: 21.7 t/s ]
+
+> 
+
+Exiting...

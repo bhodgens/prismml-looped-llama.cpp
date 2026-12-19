@@ -59,7 +59,10 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
         ggml_tensor * cur,
         ggml_tensor * rot) {
     const auto n = rot->ne[0];
-    GGML_ASSERT(cur->ne[0] % n == 0);
+    if (cur->ne[0] % n != 0) {
+        GGML_ABORT("hadamard: cur ne0=%lld rot ne0=%lld cur=%s rot=%s",
+            (long long) cur->ne[0], (long long) n, cur->name, rot->name);
+    }
 
     ggml_tensor * res;
 
@@ -101,8 +104,6 @@ struct buffer_view {
         return data && size > 0;
     }
 };
-
-void llama_clear_tensor_data(ggml_tensor * t, size_t offset, size_t size);
 
 void replace_all(std::string & s, const std::string & search, const std::string & replace);
 

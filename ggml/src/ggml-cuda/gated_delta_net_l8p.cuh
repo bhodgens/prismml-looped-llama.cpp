@@ -35,7 +35,7 @@ static __device__ __forceinline__ float gdn_l8p_reduce(const float * p, const bo
                   : __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
 #    pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, 32);
+        x += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, 32);
     }
     return x;
 }
@@ -179,8 +179,8 @@ __global__ void __launch_bounds__(32 * NW, 1) gated_delta_net_l8p_cuda(
             }
             const float * tok = buf0 + t * SM::TOK;
 
-            const float beta_val = __shfl_sync(0xffffffff, beta_lane, t, 32);
-            const float g_val    = __shfl_sync(0xffffffff, g_lane, t, 32);
+            const float beta_val = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, beta_lane, t, 32);
+            const float g_val    = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, g_lane, t, 32);
             float       kr[16];
             float       qr[16];
 #    pragma unroll
@@ -261,7 +261,7 @@ __global__ void __launch_bounds__(32 * NW, 1) gated_delta_net_l8p_cuda(
             for (int u = 0; u < U; ++u) {
 #    pragma unroll
                 for (int j = 0; j < CPL; ++j) {
-                    ax[u][j] += __shfl_xor_sync(0xffffffff, ax[u][j], offset, 32);
+                    ax[u][j] += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, ax[u][j], offset, 32);
                 }
             }
           }

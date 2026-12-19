@@ -749,7 +749,7 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         if (hparams.is_recr(il)) {
             out = build_layer_attn_linear(inp->get_recr(), tmp, il);
         } else {
-            out = build_layer_attn(inp->get_attn(), tmp, inp_pos_m, sections_m, il);
+            out = build_layer_attn_sect(inp->get_attn(), tmp, inp_pos_m, sections_m, il);
         }
 
         // NOTE: stock crops the last layer's output here (narrow_last). The looped
@@ -1091,7 +1091,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cu
         if (hparams.is_recr(il)) {
             out = build_layer_attn_linear(inp, tmp, il);
         } else {
-            out = build_layer_attn(inp_attn, tmp, inp_pos_m, sections_m, il);
+            out = build_layer_attn_sect(inp_attn, tmp, inp_pos_m, sections_m, il);
         }
         out = ggml_add(ctx0, out, cur);
 
