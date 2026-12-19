@@ -43,11 +43,17 @@
 3. Update master.md Completion Tracking Table (all phases COMPLETE / noted exceptions).
 
 ## Exit Criteria
-- [ ] Gate-default decisions recorded with evidence + revisit triggers
-- [ ] Upstream-PR recommendation doc written (candidates / hard / not-upstreamable)
-- [ ] Owner report delivered with evidence bundle paths + build shas
-- [ ] looped-qwen35 either fast-forwarded + pushed (sign-off) or explicitly left untouched
-- [ ] master.md tracking table final
+- [x] Gate-default decisions recorded with evidence + revisit triggers (final in
+      .scratch/rebranch-p4-owner-report.md section 3; T4.1 item 3 posture superseded -
+      see the report's STALE note)
+- [x] Upstream-PR recommendation doc written (candidates / hard / not-upstreamable;
+      .scratch/rebranch-p4-owner-report.md section 4)
+- [x] Owner report delivered with evidence bundle paths + build shas
+      (.scratch/rebranch-p4-owner-report.md)
+- [x] looped-qwen35 either fast-forwarded + pushed (sign-off) or explicitly left
+      untouched -> LEFT UNTOUCHED, fast-forward GATED ON OWNER SIGN-OFF (master.md exit
+      rule)
+- [x] master.md tracking table final
 
 ## Rollback
 Decision phase - nothing to roll back except the T4.3 final merge, which is gated on explicit
