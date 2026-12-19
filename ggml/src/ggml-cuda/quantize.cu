@@ -17,6 +17,10 @@ static_assert(sizeof(mmq_i8x4) == 4);
 
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
+#if !defined(GGML_USE_HIP)
+        case GGML_TYPE_PTQ1_0:
+#endif
+        case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_PQ1_0:
         case GGML_TYPE_Q2_0:
