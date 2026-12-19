@@ -16,6 +16,15 @@
 //   kc:    host codes of K [G][rows][kc_row bytes]
 //   vc:    of V [G][rows][vc_row bytes]
 //   tab:   the tables of the chunk [2*G][tab_slot bytes]
+// loopres (#68 phase 4): n_delta > 0 appends the later-pass delta sub-planes to
+// the SAME pinned block, after the anchor sections (L2 co-residency), per layer:
+//   dk[p]: delta K codes [G][rows][dk_row] for plane p = 0..n_delta-1
+//   dv[p]: delta V codes [G][rows][dv_row]
+//   dtab:  refit rows [2*G][n_delta][refit_slot] (the basis + mu ride the anchor
+//          tab; a refit row is the bits byte + f32 step per component - the
+//          anchor-BASIS reuse charge, not a full table block)
+// The anchor sections keep their exact offsets: n_delta = 0 is byte-identical to
+// the pre-loopres layout, so every anchor-side reader is untouched.
 // every page has C rows (the last page of n_rows is not shortened).
 
 #include "ggml-backend.h"
@@ -42,6 +51,11 @@ public:
         size_t  kc_row   = 0;
         size_t  vc_row   = 0;
         size_t  tab_slot = 0;
+        // loopres delta planes (0 = the pre-loopres anchor-only layout)
+        int32_t n_delta    = 0; // later-pass delta planes per chunk page
+        size_t  dk_row     = 0; // bytes of one delta K code row
+        size_t  dv_row     = 0; // bytes of one delta V code row
+        size_t  refit_slot = 0; // bytes of one delta refit row (bits byte + f32 step per component)
     };
 
     // prealloc: allocates every page here; false (one log line) if one fails
@@ -115,6 +129,10 @@ public:
     uint8_t * kc_ptr  (int32_t page, int32_t li) const { return sec(page, li, 1); } // [G][rows(page)][kc_row]
     uint8_t * vc_ptr  (int32_t page, int32_t li) const { return sec(page, li, 2); } // [G][rows(page)][vc_row]
     uint8_t * tab_ptr (int32_t page, int32_t li) const { return sec(page, li, 3); } // [2*G][tab_slot]
+    // loopres delta sections (undefined when the layout has n_delta = 0)
+    uint8_t * dk_ptr  (int32_t page, int32_t li, int32_t p) const { return sec(page, li, 4) + (size_t) p*lay.G*lay.C*lay.dk_row; } // [G][rows][dk_row]
+    uint8_t * dv_ptr  (int32_t page, int32_t li, int32_t p) const { return sec(page, li, 5) + (size_t) p*lay.G*lay.C*lay.dv_row; } // [G][rows][dv_row]
+    uint8_t * dtab_ptr(int32_t page, int32_t li) const { return sec(page, li, 6); } // [2*G][n_delta][refit_slot]
 
     const layout & get_layout() const { return lay; }
 
@@ -127,7 +145,7 @@ private:
     size_t keep_b = 0;
     std::vector<ggml_backend_buffer_ptr> bufs; // one per page, set when the page is ready
     std::vector<uint8_t *>               base; // their base addresses
-    std::vector<std::array<size_t, 5>>   offs; // per page: the offsets of the sections in the block of a layer, then its size
+    std::vector<std::array<size_t, 8>>   offs; // per page: the offsets of the sections in the block of a layer (rows, kc, vc, tab, dk, dv, dtab), then its size
     std::vector<int32_t>                 nrow; // per page: its rows
     std::vector<int32_t>                 hold; // per page: holders
     std::unique_ptr<std::atomic<int>[]>  st;   // per page: ST_*
@@ -155,6 +173,6 @@ private:
 
     uint8_t * sec(int32_t page, int32_t li, int k) const {
         GGML_ASSERT(page >= 0 && base[page] != nullptr && "kvq pool: the page has no host memory");
-        return base[page] + (size_t) li*offs[page][4] + offs[page][k];
+        return base[page] + (size_t) li*offs[page][7] + offs[page][k];
     }
 };

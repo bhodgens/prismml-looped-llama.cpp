@@ -1846,6 +1846,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kvq_lead         = params.kvq.lead;
     cparams.kvq_prefetch_n   = params.kvq.prefetch_n;
     cparams.kvq_max_batch    = params.kvq.max_batch;
+    cparams.kvq_loopres_planes = params.kvq.loopres_planes;
+    cparams.kvq_loopres_bits_k = params.kvq.loopres_bits_k;
+    cparams.kvq_loopres_bits_v = params.kvq.loopres_bits_v;
 
     // note: params (and therefore params.kv_mean_center_path) is kept alive by the caller for
     // at least as long as it takes to call llama_init_from_model() with the returned cparams

@@ -355,6 +355,9 @@ llama_context::llama_context(
     cparams.kvq.lead         = params.kvq_lead;
     cparams.kvq.prefetch_n   = params.kvq_prefetch_n;
     cparams.kvq.max_batch    = params.kvq_max_batch;
+    cparams.kvq.loopres_planes = params.kvq_loopres_planes;
+    cparams.kvq.loopres_bits_k = params.kvq_loopres_bits_k;
+    cparams.kvq.loopres_bits_v = params.kvq_loopres_bits_v;
 
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
@@ -852,13 +855,34 @@ void llama_context::kvq_store_init() {
         return;
     }
 
-    ggml_tensor * k0 = kv->get_k_storage(kv->get_layer_ids().empty() ? 0 : (int32_t) kv->get_layer_ids()[0]);
-    if (k0 == nullptr || k0->buffer == nullptr) {
+    // #125: the first attention layer can sit on the CPU when -ngl leaves the
+    // model head on the host (a 114-layer hybrid at -ngl 99 keeps layers 0-15
+    // CPU-resident); probing it handed eligibility a NULL device and the pack
+    // never engaged. The packed store targets the accelerator tier, so probe
+    // the first GPU-resident K storage; the store ctor still refuses a cache
+    // split across devices ("all attention layers on one device").
+    ggml_backend_dev_t dev = nullptr;
+    bool any_storage = false;
+    for (uint32_t il : kv->get_layer_ids()) {
+        ggml_tensor * k = kv->get_k_storage((int32_t) il);
+        if (k == nullptr || k->buffer == nullptr) {
+            continue;
+        }
+        any_storage = true;
+        ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+        if (d != nullptr && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            dev = d;
+            break;
+        }
+    }
+    if (!any_storage) {
         LLAMA_LOG_WARN("%s: kvq: the attention cache is unallocated, staying dense\n", __func__);
         return;
     }
-
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k0->buffer));
+    if (dev == nullptr) {
+        LLAMA_LOG_WARN("%s: kvq: no GPU-resident attention layer to pack, staying dense (raise -ngl)\n", __func__);
+        return;
+    }
     if (!llama_graph_kvq_eligible(cparams, model.hparams, dev)) {
         LLAMA_LOG_WARN("%s: kvq: refused (eligibility: tier/device/head/seq/passes/FA), staying dense\n", __func__);
         return;
@@ -872,10 +896,33 @@ void llama_context::kvq_store_init() {
     }
 
     const int32_t D = model.hparams.n_embd_head_k();
+    // #68 loopres: LLAMA_KVQ_LOOPRES=0 and unset flag both mean planes = 0.
+    // planes derive from the loop passes (leaf 01 note: the flag sets a default
+    // of 2; a looped model with T_max != 3 overrides to T_max - 1 so the
+    // build-time eligibility equality holds for the model being served)
+    const int32_t lr_planes = [&]() {
+        int32_t n = llama_kvq_loopres_active(cparams.kvq);
+        if (n > 0 && model.hparams.loop_passes_max > 1) {
+            n = std::min(n, (int32_t) model.hparams.loop_passes_max - 1);
+        }
+        return n;
+    }();
+    cparams.kvq.loopres_planes = lr_planes;
+    // #125: the store ctor collapses the expanded slot sequence with the looped
+    // geometry when loopres planes > 0; the loader records exactly that surface
+    // (qwen35-looped.cpp: loop_core_start/end, loop_n_phys). An empty geom here
+    // threw "needs a valid looped-model slot geometry" on every packed launch.
+    const llama_kvq_loopres_geom lr_geom = lr_planes > 0 ?
+        llama_kvq_loopres_geom{ (int32_t) model.hparams.loop_n_phys,
+                                (int32_t) model.hparams.loop_core_start,
+                                (int32_t) model.hparams.loop_core_end } :
+        llama_kvq_loopres_geom{};
     try {
         kvq_store.reset(new llama_kvq_store(*kv, D, (int32_t) kv->get_size(),
                 cparams.kvq.chunk_rows, cparams.kvq.bits_k, cparams.kvq.bits_v,
-                cparams.kvq.resident_cap, cparams.kvq.n_sink, -1));
+                cparams.kvq.resident_cap, cparams.kvq.n_sink, -1,
+                0, 0, {}, lr_planes, cparams.kvq.loopres_bits_k, cparams.kvq.loopres_bits_v,
+                lr_geom));
     } catch (const std::exception & e) {
         LLAMA_LOG_WARN("%s: kvq: store refused: %s, staying dense\n", __func__, e.what());
         kvq_store.reset();
@@ -2073,6 +2120,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         kvq_gstore = kvq_store->packable(ubatch) && kvq_kv
             ? (kvq_store->poll(ubatch, *kvq_kv) ? kvq_store.get() : nullptr)
             : nullptr;
+        // gh #126: the decode poll never sees prefill ubatches (n > 64), so a
+        // long prompt used to carry its whole multi-chunk publish into the
+        // decode window; publish the chunks below each prefill ubatch instead
+        if (!kvq_gstore && kvq_store->ring_tier() && ubatch.n_tokens > 1) {
+            kvq_store->prefill_poll(ubatch.seq_id[0][0],
+                    (int32_t) ubatch.pos[0], (int32_t) ubatch.pos[ubatch.n_tokens - 1] + 1);
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -4844,6 +4898,9 @@ llama_context_params llama_context_default_params() {
         /*.kvq_lead                    =*/ 2,
         /*.kvq_prefetch_n              =*/ 1024,
         /*.kvq_max_batch               =*/ 8,
+        /*.kvq_loopres_planes          =*/ 0,   // #68 loopres: default OFF
+        /*.kvq_loopres_bits_k          =*/ 0,
+        /*.kvq_loopres_bits_v          =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

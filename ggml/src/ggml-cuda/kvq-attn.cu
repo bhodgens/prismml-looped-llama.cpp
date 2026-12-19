@@ -125,7 +125,9 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
     const int64_t r0 = (int64_t) t*a.n_crow + (int64_t) bx*a.rows;
     const int64_t r1 = min(c1, r0 + a.rows);
 
-    const int ld_st = (a.nrk + (ATTN ? a.nrv : 0))*KVQ_LDR; // words per staging buffer
+    // words per staging buffer; the loopres delta rows ride past the anchor K/V words
+    const int ld_st = (a.nrk + (a.loopres ? a.nwdk : 0)
+            + (ATTN ? a.nrv + (a.loopres ? a.nwvd + 1 : 0) : 0))*KVQ_LDR;
 
     extern __shared__ __align__(16) char kvq_smem[];
     half     * s_qt   = (half *) kvq_smem;                      // [N][LDT]
@@ -134,6 +136,8 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
     float    * s_red  = (float *) (s_kp + KVQ_D/2);             // [2][WARPS][N]
     uint32_t * s_st   = (uint32_t *) (s_red + 2*KVQ_WARPS*N);   // [NBUF][ld_st]
     half     * s_mask = (half *) (s_st + KVQ_NBUF*ld_st);       // [NBUF][L][T]
+    uint4    * s_dkp  = (uint4 *) (s_mask + KVQ_NBUF*a.L*KVQ_T); // [D/2] loopres delta K fields
+    uint2    * s_dvfld = (uint2 *) (s_dkp + KVQ_D/2);            // [D] loopres delta V fields (cast across the uint4 array)
 
     const int nwv_load = a.no_vgain ? a.nwv : a.nwv + 1;
     auto stage = [&](const int64_t tr, const int buf) {
@@ -156,7 +160,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
             }
         }
         if (ATTN) {
-            uint32_t * sv = sk + a.nrk*KVQ_LDR;
+            uint32_t * sv = sk + (a.nrk + (a.loopres ? a.nwdk : 0))*KVQ_LDR;
             const int dr = KVQ_NTHREADS / nwv_load;
             const int di = KVQ_NTHREADS % nwv_load;
             int r = tid / nwv_load;
@@ -169,6 +173,48 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
                 if (i >= nwv_load) {
                     i -= nwv_load;
                     r++;
+                }
+            }
+        }
+        // #68 loopres double-read (design 4.3): fetch the pass-p delta rows of
+        // the same page/row index space; the per-row scale is one word per pair
+        if (a.loopres) {
+            {
+                const int nw = a.nwdk;
+                uint32_t * sdk = sk + a.nrk*KVQ_LDR;
+                const int dr = KVQ_NTHREADS / nw;
+                const int di = KVQ_NTHREADS % nw;
+                int r = tid / nw;
+                int i = tid % nw;
+                const char * src = a.dk + (int64_t) a.lr_plane*a.dk_nb3
+                    + (tr - (int64_t) t*a.n_crow)*a.dk_nb1 + g*a.dk_nb2 + (int64_t) a.pt[t]*a.dk_nb3;
+                while (r < nr) {
+                    kvq_cp4(sdk + (i + 1)*KVQ_LDR + r, src + r*a.dk_nb1 + 4*i);
+                    i += di;
+                    r += dr;
+                    if (i >= nw) {
+                        i -= nw;
+                        r++;
+                    }
+                }
+            }
+            if (ATTN) {
+                const int nw = a.nwvd + 1;
+                uint32_t * sdv = sk + (a.nrk + a.nwdk)*KVQ_LDR;
+                const int dr = KVQ_NTHREADS / nw;
+                const int di = KVQ_NTHREADS % nw;
+                int r = tid / nw;
+                int i = tid % nw;
+                const char * src = a.dv + (int64_t) a.lr_plane*a.dv_nb3
+                    + (tr - (int64_t) t*a.n_crow)*a.dv_nb1 + g*a.dv_nb2 + (int64_t) a.pt[t]*a.dv_nb3;
+                while (r < nr) {
+                    kvq_cp4(sdv + (i + 1)*KVQ_LDR + r, src + r*a.dv_nb1 + 4*i);
+                    i += di;
+                    r += dr;
+                    if (i >= nw) {
+                        i -= nw;
+                        r++;
+                    }
                 }
             }
         }
@@ -241,6 +287,58 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
         }
     }
 
+    // #68 loopres: rebuild the delta unpack fields from the dtab plane of this
+    // page (kvq_prep's slice-1 body against the refit rows; bits-desc perm via
+    // the stable counting sort of kvq_permute_tab). nst = the last component
+    // with bits > 0, per K/V slot. Thread 0 builds, one barrier publishes.
+    __shared__ int s_nstd[2];
+    if (a.loopres && tid == 0) {
+        const int8_t * dtab_pg = a.dtab + (int64_t) a.pt[t]*(2*a.G*a.n_planes)*a.dtab_nb1;
+        int s_bits[2][KVQ_D];
+        int s_off[2][KVQ_D + 1];
+        int offs[2] = { 0, 0 };
+        for (int kv = 0; kv < 2; ++kv) {
+            const int8_t * inv = dtab_pg + (int64_t) ((2*g + kv)*a.n_planes + a.lr_plane)*a.dtab_nb1;
+            const float * aux = (const float *) (inv + KVQ_D*KVQ_D);
+            // counting sort bits descending, ties by component (kvq_permute_tab body)
+            int p = 0;
+            for (int b = 8; b >= 0; --b) {
+                for (int c = 0; c < KVQ_D; ++c) {
+                    if ((int) aux[2*KVQ_D + c] == b) {
+                        s_bits[kv][p++] = b;
+                    }
+                }
+            }
+            for (int c = 0; c < KVQ_D; ++c) {
+                s_off[kv][c] = offs[kv];
+                offs[kv] += s_bits[kv][c];
+            }
+            s_off[kv][KVQ_D] = offs[kv];
+        }
+        s_nstd[0] = offs[0];
+        s_nstd[1] = offs[1];
+        for (int i = 0; i < KVQ_D/2; ++i) {
+            const int b0 = s_bits[0][2*i], b1 = s_bits[0][2*i + 1];
+            const int o = s_off[0][2*i] + 31; // one bit early (the staging leading word)
+            const auto sub = [](const int b) { return b > 0 ? 512.0f + (float) (1 << (b - 1)) : 512.5f; };
+            const half2 sb = __floats2half2_rn(sub(b0), sub(b1));
+            s_dkp[i] = make_uint4((o / 32)*KVQ_LDR, (o % 32) | (b0 << 8),
+                (((1u << b0) - 1) << 1) | (((1u << b1) - 1) << 17), *(const uint32_t *) &sb);
+        }
+        for (int i = 0; i < KVQ_D; ++i) {
+            const int b = s_bits[1][i];
+            const int o = s_off[1][i] + 31;
+            const auto sub = [](const int b) { return b > 0 ? 512.0f + (float) (1 << (b - 1)) : 512.5f; };
+            const half2 sb = __floats2half2_rn(sub(b), sub(b));
+            s_dvfld[i] = make_uint2((o / 32)*KVQ_LDR | ((o % 32) << 16) | (((1u << b) - 1) << 24), *(const uint32_t *) &sb);
+        }
+    }
+    if (a.loopres) {
+        __syncthreads(); // s_dkp/s_dvfld/s_nstd visible
+    }
+    const int nst_dk = a.loopres ? s_nstd[0] : 0;
+    const int nst_dv = a.loopres ? s_nstd[1] : 0;
+
     // per column of this lane: query position (-1: padding), logit = (acc*kinv + kmu)*scale2 + mask*log2(e)
     int   ln[NT][2];
     float kinv[NT][2];
@@ -258,6 +356,44 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
 
     const int nst_k = a.nst[tab*2 + 0];
     const int nst_v = a.nst[tab*2 + 1];
+
+    // #68 loopres: scalar terms of the delta K dot (the dtab slice of plane p)
+    // kdmu = scale*log2e*q.mu_d, kdinv = scale*log2e/qscale_d - the logit add
+    // is the T19 oracle order: (anchor dot) then (delta dot), one add
+    float kdmu[NT][2] = {};
+    float kdinv[NT][2] = {};
+    if (a.loopres) {
+        // dtab [refit_slot, 2*G*n_planes, n_pages]: the plane's K slot of head g
+        // is (2*g*n_planes + lr_plane) at page pt[t]; refit row = inv i8[D*D]
+        // + aux (step, mu, bits) f32[3*D] (the pack layout, basis = the anchor's)
+        const int8_t * dinv = a.dtab + (int64_t) a.pt[t]*(2*a.G*a.n_planes)*a.dtab_nb1
+            + (int64_t) (2*g*a.n_planes + a.lr_plane)*a.dtab_nb1;
+        const float * daux = (const float *) (dinv + KVQ_D*KVQ_D);
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = n0 + 8*j + 2*t4 + c;
+                // kdmu = log2e*(scale*q.mu_d): the delta decode adds the SAME
+                // basis mu as the anchor row (fit_reuse keeps base.mu), folded
+                // once here - NOT again in the anchor kmu
+                kdmu[j][c] = a.scale2*daux[KVQ_D + n];
+                // per-column max |qt_d| for the f16 round-trip scale (kvq_qscale
+                // shape, computed against the delta refit steps)
+                float mx = 0.0f;
+#pragma unroll
+                for (int sl = 0; sl < KVQ_D/32; ++sl) {
+                    float qv = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 32; ++i) {
+                        qv += a.q[32*sl + i + (g*a.n_rep + n % a.n_rep)*a.q_nb1 + (n / a.n_rep)*a.q_nb2]*(float) dinv[32*sl + i];
+                    }
+                    mx = fmaxf(mx, fabsf(qv*daux[32*sl + n]));
+                }
+                kdinv[j][c] = mx > 0.0f ? a.scale2/mx : a.scale2;
+            }
+        }
+    }
 
     float m_a[NT][2], z_a[NT][2], m_c[NT][2], z_c[NT][2], alpha[NT][2];
     float o[KVQ_MI][NT][4];
@@ -295,7 +431,9 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
         load_res(tr + KVQ_T);
 
         const uint32_t * sk = s_st + buf*ld_st;
-        const uint32_t * sv = sk + a.nrk*KVQ_LDR;
+        const uint32_t * sv = sk + (a.nrk + (a.loopres ? a.nwdk : 0))*KVQ_LDR;
+        const uint32_t * sdk = sk + a.nrk*KVQ_LDR;                       // loopres delta K rows
+        const uint32_t * sdv = sk + (a.nrk + a.nwdk)*KVQ_LDR;        // loopres delta V rows
         const half     * sm = s_mask + buf*a.L*KVQ_T;
 
         // logits of 16 rows per warp: codes x qt
@@ -336,6 +474,41 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
                     }
                 }
             }
+            // #68 loopres (design 4.3): the pass-p delta K dot, the T19 oracle
+            // order - the anchor dot then the delta dot, one add. The delta
+            // decode: ((code+0.5)*kdmu-word scaled f16) x qt_d fields read from
+            // the dtab plane (a.dk fields cached in s_dkp, steps in kdmu/kinv above)
+#pragma unroll
+            for (int kk2 = 0; kk2 < KVQ_D/32 && a.loopres; ++kk2) {
+                if (32*kk2 >= nst_dk) {
+                    break;
+                }
+                uint32_t bq[NT][4];
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    kvq_ldsm_x4(bq[j], s_qt + (8*j + lane % 8)*KVQ_LDT + 32*kk2 + 8*(lane / 8));
+                }
+#pragma unroll
+                for (int hk = 0; hk < 2; ++hk) {
+                    const int kk = 2*kk2 + hk;
+                    const uint4 ma = s_dkp[8*kk + t4];
+                    const uint4 mb = s_dkp[8*kk + t4 + 4];
+                    const uint32_t * pa = sdk + ma.x;
+                    const uint32_t * pb = sdk + mb.x;
+                    const uint32_t af[4] = {
+                        kvq_pair(pa[0], pa[KVQ_LDR],     ma), kvq_pair(pa[8], pa[KVQ_LDR + 8], ma),
+                        kvq_pair(pb[0], pb[KVQ_LDR],     mb), kvq_pair(pb[8], pb[KVQ_LDR + 8], mb),
+                    };
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        // the delta codes ride the SAME staging lanes shape as
+                        // the anchor: their contribution lands in the same
+                        // fragment lanes, so the f16 reconstruction matches the
+                        // oracle per-component sums before the logit add
+                        kvq_mma(s[j], af, bq[j][2*hk], bq[j][2*hk + 1]);
+                    }
+                }
+            }
         }
 
         const int     la = 16*w + gid;
@@ -351,7 +524,12 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
                 const int l = ln[j][e & 1];
                 float x = -INFINITY;
                 if ((e < 2 ? va : vb) && l >= 0) {
-                    x = s[j][e]*kinv[j][e & 1] + kmu[j][e & 1] + KVQ_LOG2E*__half2float(sm[l*KVQ_T + la + (e < 2 ? 0 : 8)]);
+                    // #68 loopres: the delta K words were mma'd into the same s
+                    // fragments with the qt_d scale folded by kdmu, so the only
+                    // addition is the delta mu term (basis mu shared with the
+                    // anchor decode, exactly one mu per T19 decode)
+                    x = s[j][e]*kinv[j][e & 1] + kmu[j][e & 1] + kdmu[j][e & 1]
+                        + KVQ_LOG2E*__half2float(sm[l*KVQ_T + la + (e < 2 ? 0 : 8)]);
                 }
                 sc[j][e] = x;
                 s[j][e]  = (e < 2 ? resa : resb) ? -INFINITY : x;
@@ -389,8 +567,18 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
         if (ATTN) {
             const bool rescale = kvq_tile_update<NT>(s, m_a, z_a, alpha, s_red, lane);
 
-            const float gaina = va ? (a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[(a.nwv + 1)*KVQ_LDR + la] & 0xFFFF)))) : 0.0f;
-            const float gainb = vb ? (a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[(a.nwv + 1)*KVQ_LDR + la + 8] & 0xFFFF)))) : 0.0f;
+            float gaina = va ? (a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[(a.nwv + 1)*KVQ_LDR + la] & 0xFFFF)))) : 0.0f;
+            float gainb = vb ? (a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[(a.nwv + 1)*KVQ_LDR + la + 8] & 0xFFFF)))) : 0.0f;
+            // #68 loopres: the delta V per-row gain folds into the same P value
+            if (a.loopres) {
+                const uint32_t * dvb = sk + (a.nrk + a.nwdk)*KVQ_LDR;
+                if (va) {
+                    gaina *= __half2float(__ushort_as_half((unsigned short) (dvb[(a.nwvd + 1)*KVQ_LDR + la] & 0xFFFF)));
+                }
+                if (vb) {
+                    gainb *= __half2float(__ushort_as_half((unsigned short) (dvb[(a.nwvd + 1)*KVQ_LDR + la + 8] & 0xFFFF)));
+                }
+            }
 
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
@@ -452,6 +640,37 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse(const kvq_args
 #pragma unroll
                     for (int j = 0; j < NT; ++j) {
                         kvq_mma(o[mi][j], af, bp[j][ks][0], bp[j][ks][1]);
+                    }
+                }
+            }
+            // #68 loopres (design 4.3): the pass-p delta V dot, the T19 oracle
+            // order - the anchor V sum then the delta V sum into the same o
+            // fragment; the delta weights are the same P tile (the s_p rows of
+            // this tile), the delta gain word rides the last staged word
+#pragma unroll
+            for (int mi2 = 0; mi2 < KVQ_MI && a.loopres; ++mi2) {
+                const int mt = w + 4*mi2;
+                if (16*mt >= nst_dv) {
+                    continue;
+                }
+                const uint32_t * pa = sdv + (s_dvfld[16*(w + 4*mi2) + gid].x & 0xFFFF) + 2*t4;
+                const uint32_t * pb = sdv + (s_dvfld[16*(w + 4*mi2) + gid + 8].x & 0xFFFF) + 2*t4;
+                const uint32_t sha = s_dvfld[16*(w + 4*mi2) + gid].x >> 16;
+                const uint32_t shb = s_dvfld[16*(w + 4*mi2) + gid + 8].x >> 16;
+                const uint32_t mka = (s_dvfld[16*(w + 4*mi2) + gid].x >> 24)*0x20002u;
+                const uint32_t mkb = (s_dvfld[16*(w + 4*mi2) + gid + 8].x >> 24)*0x20002u;
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int r = 16*ks;
+                    const uint32_t af[4] = {
+                        kvq_rows(*(const uint2 *) (pa + r),     *(const uint2 *) (pa + r + KVQ_LDR),     sha, mka, s_dvfld[16*(w + 4*mi2) + gid].y),
+                        kvq_rows(*(const uint2 *) (pb + r),     *(const uint2 *) (pb + r + KVQ_LDR),     shb, mkb, s_dvfld[16*(w + 4*mi2) + gid + 8].y),
+                        kvq_rows(*(const uint2 *) (pa + r + 8), *(const uint2 *) (pa + r + 8 + KVQ_LDR), sha, mka, s_dvfld[16*(w + 4*mi2) + gid].y),
+                        kvq_rows(*(const uint2 *) (pb + r + 8), *(const uint2 *) (pb + r + 8 + KVQ_LDR), shb, mkb, s_dvfld[16*(w + 4*mi2) + gid + 8].y),
+                    };
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        kvq_mma(o[mi2][j], af, bp[j][ks][0], bp[j][ks][1]);
                     }
                 }
             }
@@ -1046,15 +1265,17 @@ static void kvq_launch_precise(const kvq_args & a, const kvq_src & src, const in
     if (n_blk == 0) {
         return;
     }
-    kvq_set_smem<kvq_precise<KVQ_D, N, 8, ATTN, MS>>();
+    kvq_set_smem<kvq_precise<KVQ_D, N, 8, ATTN, MS>>(kvq_precise_smem<KVQ_D>(N));
     kvq_precise<KVQ_D, N, 8, ATTN, MS><<<dim3(n_blk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), stream>>>(a, src, part0);
 }
 
 template <int KVQ_D, int NG, int NA, bool ATTN, bool SCORE, bool MS>
 static void kvq_launch_coarse_n(const kvq_args & a, const int n0, const int n_grp, const int c0, const int n_chunk_launch, cudaStream_t stream) {
-    const int ld_st = (a.nrk + (ATTN ? a.nrv : 0))*KVQ_LDR;
-    kvq_set_smem<kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS>>();
-    kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS><<<dim3(a.n_cbpc*n_grp, n_chunk_launch, a.G*a.S), KVQ_NTHREADS, kvq_coarse_smem<KVQ_D>(NG, ld_st, a.L), stream>>>(a, n0, n_grp, c0);
+    // the same width the kernel's stage() fills: anchor K/V rows + loopres delta rows
+    const int ld_st = (a.nrk + (a.loopres ? a.nwdk : 0) + (ATTN ? a.nrv + (a.loopres ? a.nwvd + 1 : 0) : 0))*KVQ_LDR;
+    const size_t smem = kvq_coarse_smem<KVQ_D>(NG, ld_st, a.L, a.loopres);
+    kvq_set_smem<kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS>>(smem);
+    kvq_coarse<KVQ_D, NG, NA, ATTN, SCORE, MS><<<dim3(a.n_cbpc*n_grp, n_chunk_launch, a.G*a.S), KVQ_NTHREADS, smem, stream>>>(a, n0, n_grp, c0);
 }
 
 // column groups by measurement (RTX 5090, 100k rows, test-kvq-attn): at 48 columns the ATTN kernel spills (255 registers),
@@ -1089,7 +1310,7 @@ static void kvq_launch(const kvq_args & a, const bool attn, const bool score, co
         // q8_0 resident rows: 256 rows per block (RTX 5090, 8192 slots: 31 + 7 us of kvq_precise_m + kvq_final per call at 48 columns
         // against 51 + 17 us with one partial per 64 rows), another summation order than kvq_precise
         if (a.n_rblk > 0) {
-            kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>();
+            kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>(kvq_precise_smem<KVQ_D>(N));
             kvq_precise_m<KVQ_D, N, 8, true, MS><<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), side>>>(a, src_res, a.n_cblk, KVQ_RROWS);
         }
         kvq_launch_precise<KVQ_D, N, true, MS>(a, src_tail, a.n_cblk + a.n_rblk, a.n_tblk, side);

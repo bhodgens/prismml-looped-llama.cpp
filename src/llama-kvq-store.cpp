@@ -61,7 +61,7 @@ int kvq_popcount(uint64_t x) {
     return (int) ((x*0x0101010101010101ull) >> 56);
 }
 
-int64_t ctz64(uint64_t x) {
+static int64_t kvq_ctz64(uint64_t x) {
     GGML_ASSERT(x != 0);
 #if defined(__GNUC__)
     return __builtin_ctzll(x);
@@ -1760,7 +1760,7 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
                 continue;
             }
             for (uint64_t m = rq[w] & ~rb[w]; m != 0; m &= m - 1) {
-                l.miss.push_back((int32_t) (64*w + ctz64(m)));
+                l.miss.push_back((int32_t) (64*w + kvq_ctz64(m)));
             }
         }
         place(l, q, g, now);

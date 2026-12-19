@@ -426,6 +426,9 @@ extern "C" {
         int32_t kvq_lead;         // lookahead chunks (default 2)
         int32_t kvq_prefetch_n;   // prefetch window rows (default 1024)
         int32_t kvq_max_batch;    // spec-verify ubatch width (default 8)
+        int32_t kvq_loopres_planes; // #68 loopres delta planes per page (default 0 = off)
+        int32_t kvq_loopres_bits_k; // delta K avg bits (--kvq-loopres <bk>,<bv>)
+        int32_t kvq_loopres_bits_v; // delta V avg bits
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

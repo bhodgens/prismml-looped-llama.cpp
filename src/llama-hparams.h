@@ -227,6 +227,14 @@ struct llama_hparams {
     uint32_t n_hrm_l_cycles = 0;
     bool     hrm_prefix_lm = false;
 
+    // qwen35_looped (kvq #68 loopres): loop core geometry, 0 = not a looped model.
+    // the cache slots are expanded at load: n_layer_all covers n_phys +
+    // (loop_passes_max - 1)*(loop_core_end - loop_core_start) slots.
+    uint32_t loop_core_start = 0;
+    uint32_t loop_core_end   = 0;
+    uint32_t loop_passes_max = 0;
+    uint32_t loop_n_phys     = 0;
+
     bool ssm_dt_b_c_rms = false;
 
     float f_clamp_kqv      = 0.0f;

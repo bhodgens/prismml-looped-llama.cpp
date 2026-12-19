@@ -18,6 +18,8 @@ llama_kvq_pool::llama_kvq_pool(ggml_backend_buffer_type_t buft_host, const layou
     lay(lay), buft(buft_host), max_b(max_bytes), keep_b(std::max(keep_bytes, prealloc ? SIZE_MAX : (size_t) 0)) {
     GGML_ASSERT(lay.n_layers > 0 && lay.G > 0 && lay.C > 0 && lay.n_rows > 0);
     GGML_ASSERT(lay.row_b > 0 && lay.kc_row > 0 && lay.vc_row > 0 && lay.tab_slot > 0);
+    // loopres: the delta planes either all have their sizes or there are none
+    GGML_ASSERT(lay.n_delta == 0 || (lay.n_delta > 0 && lay.dk_row > 0 && lay.dv_row > 0 && lay.refit_slot > 0));
 
     nrow.resize(n_pages, lay.C); // the last page of n_rows is not shortened: every page carries C rows
     hold.assign(n_pages, 0);
@@ -37,6 +39,9 @@ llama_kvq_pool::llama_kvq_pool(ggml_backend_buffer_type_t buft_host, const layou
         o[2]          = o[1] + (size_t) lay.G*lay.C*lay.kc_row;
         o[3]          = o[2] + (size_t) lay.G*lay.C*lay.vc_row;
         o[4]          = o[3] + (size_t) 2*lay.G*lay.tab_slot;
+        o[5]          = o[4] + (size_t) lay.n_delta*lay.G*lay.C*lay.dk_row;
+        o[6]          = o[5] + (size_t) lay.n_delta*lay.G*lay.C*lay.dv_row;
+        o[7]          = o[6] + (size_t) 2*lay.G*lay.n_delta*lay.refit_slot;
     }
 
     thr = std::thread([this]() { run(); });
@@ -191,7 +196,7 @@ void llama_kvq_pool::queue_ahead() {
 }
 
 size_t llama_kvq_pool::bytes(int32_t page) const {
-    return (size_t) lay.n_layers*offs[page][4];
+    return (size_t) lay.n_layers*offs[page][7];
 }
 
 size_t llama_kvq_pool::bytes_rows(int32_t page) const {

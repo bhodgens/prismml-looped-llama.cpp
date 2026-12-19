@@ -2595,6 +2595,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kvq.lead = value;
         }
     ).set_env("LLAMA_ARG_KVQ_LEAD"));
+    // #68 phase 4 loopres: code the later-pass planes as delta rows in the anchor
+    // page (default OFF). LLAMA_KVQ_LOOPRES=0 kills it back to per-pass slots.
+    add_opt(common_arg(
+        {"--kvq-loopres"}, "BK,BV",
+        string_format("kvq loop-residual aliasing: %d delta planes per chunk page at the given\n"
+                      "avg bits per K/V component (1-4 each; default: off, planes = loop_passes - 1)",
+                      params.kvq.loopres_planes),
+        [](common_params & params, const std::string & value) {
+            const auto parts = string_split<std::string>(value, ',');
+            if (parts.size() != 2) {
+                throw std::invalid_argument("invalid --kvq-loopres value, expected <bk>,<bv>");
+            }
+            const int bk = std::stoi(parts[0]);
+            const int bv = std::stoi(parts[1]);
+            if (bk < 1 || bk > 4 || bv < 1 || bv > 4) {
+                throw std::invalid_argument("invalid --kvq-loopres bits, each must be 1-4");
+            }
+            params.kvq.loopres_bits_k = bk;
+            params.kvq.loopres_bits_v = bv;
+            // T=3 today (the loop overlay's pass count); planes = T - 1 later passes
+            params.kvq.loopres_planes = 2;
+        }
+    ).set_env("LLAMA_ARG_KVQ_LOOPRES"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

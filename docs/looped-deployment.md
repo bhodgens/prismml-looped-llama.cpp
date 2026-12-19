@@ -564,6 +564,13 @@ NOT 4x on the whole cache. Host pages at 256K/T=1 are ~10.07 GiB pinned RAM.
 | `--kvq-bits-k` / `--kvq-bits-v` | 2 / 1 | K2V1 default bit budgets |
 | `--kvq-lead` | 2 | N-2 lookahead depth in chunks (T=1 assumption) |
 | `LLAMA_KVQ_DISABLE=<any>` | unset | kill switch -> full dense/f16 path, zero kvq nodes (src/llama-graph.cpp:87-90; getenv-presence, so `=0` STILL disables) |
+| `LLAMA_KVQ_DENSE_FALLBACK=<any>` | unset | gh #66/#71 escape hatch: in ring mode the store otherwise overrides the posmask gate so the packed node runs (llama-graph.cpp:3348-3349); setting this restores the dense q8_0 FA path - bit-exact vs stock q8 (verified in the campaign). getenv-presence, so `=0` still disables |
+| `LLAMA_KVQ_FORCE_NP=<any>` | unset | gh #73: `--kvq` clamps `-np` to 1 (single-stream contract OQ4); setting this keeps `-np N` (common/common.cpp:1462-1466). Eligibility then refuses multi-seq, so inference stays dense via OQ4 - bit-exact vs stock q8. getenv-presence |
+| `LLAMA_KVQ_SYNC_PUBLISH=<any>` | unset | gh #64 opt-out: the chunk fit runs on the worker thread by default now (async handoff, src/llama-kvq-store.cpp:1965); unpublished rows ride the precise tail window until the next poll's join. Setting this restores the old inline fit on the poll thread (the decode-thread stall at chunk boundaries) |
+| `LLAMA_KVQ_FIT_THREADS=<N>` | unset | gh #64 test knob: fit fan width; 0/unset = auto (one thread per unit up to hw concurrency), 1 = the old serial fit path (src/llama-kvq-store.h:433) |
+| `LLAMA_KVQ_FIT_PROFILE=<any>` | unset | gh #64 test knob: prints the per-phase fit histogram (src/llama-kvq-store.cpp:1846) |
+| `LLAMA_KVQ_UP_REPEAT=<k>` | unset (=1) | test knob: repeats every base upload k times to emulate a slower bus (src/llama-kvq-store.cpp:535) |
+| `LLAMA_KVQ_TEST_GEOM=<crow,prefetch_n,cap>` | unset | test knob: shrinks the coarse geometry so a tiny fixture can cross chunk boundaries; unit/e2e cells only (src/llama-kvq-store.cpp:79) |
 | chunk rows | 8192 | rows per codec chunk (`--kvq` has no CLI override; cparam `kvq_chunk_rows`) |
 | pinned sinks | 4 | `kvq_n_sink` rows never evicted |
 | (2026-12-08) quality status | - | band pending owner ruling - DO NOT cite any kvq quality number except this 32K table (the CA-30 32K sim row in 7.4) |
@@ -629,6 +636,13 @@ KERNEL VERIFICATION (2026-12-08, CA-26/27/32; leaves 02a/02b/06 all REVIEWED + C
 | F4, sm_80+ vendor CUDA path | RTX 3060 sm_86 (socrates) | 15 cases nmse 9.33e-08..7.25e-07 (bar 2e-5), 30/30 bitwise, 30/30 shuffled-page, LSE/TOPK/streams green |
 | F5, V100 SIMT | socrates V100 | green, nmse <= 7.3e-07, bitwise (2 determinism bugs found + fixed, CA-27) |
 | F9, HIP SIMT | borg gfx1201 + gfx1151 | green BOTH targets, nmse <= 7.3e-07, 30/30 bitwise |
+
+W1 STOCK BASELINE (2026-12-10, R9700, build b12424, STOCK decode no-MTP, labeled rows):
+R9700 tg128 15.21 +-0.05 t/s (r5) @load 3.1; pp2048 346.76 +-1.11 t/s (r3).
+
+POST-FIX PARITY (2026-12-12): tg128 llama-bench q8 56.02 +-0.11 t/s | kvq tier-2
+55.80 t/s (0.996x) | kvq tier-1 55.68 t/s (r3, build b12553). kvq now within 0.4 pct
+of the q8 baseline at tg128.
 
 FLEET NOTE (CA-25): findings-s3's premise "no Ampere+ GPU in the fleet" was WRONG - socrates
 has a third GPU, RTX 3060 12GB (sm_86). It serves correctness cells only; the 11.9 GB VRAM

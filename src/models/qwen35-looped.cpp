@@ -185,6 +185,12 @@ void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
     // master C5: expand the cache slots BEFORE load_tensors allocates layers
     // and memory (inkling2 pattern). T_max scales: n_slots = n_phys + (T_max-1)*span.
     const uint32_t n_slots = looped_n_slots(n_phys, cfg.start, cfg.end, cfg.count);
+
+    // kvq #68 loopres: the cache surface needs the geometry the slots alias with
+    hparams.loop_core_start = cfg.start;
+    hparams.loop_core_end   = cfg.end;
+    hparams.loop_passes_max = cfg.count;
+    hparams.loop_n_phys     = n_phys;
     if (n_slots > (uint32_t) LLAMA_MAX_LAYERS) {
         throw std::runtime_error(format("qwen35_looped: %u cache slots exceed the maximum of %d", n_slots, LLAMA_MAX_LAYERS));
     }
