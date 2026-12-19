@@ -690,3 +690,46 @@ stream diff = same C-R1 breach**
 - C-R2: rebranch-internal determinism PASS (3/3 one md5); pre-merge comparison PARTIAL with the
   limitation documented above.
 - posmask spot check: PASS on engagement + completion; stream contents inherit the C-R1 breach.
+
+
+## C-R1 drift triage (2026-12-18, submitter cr1-bisect, jobs 761-798, socrates 3060 binding only)
+
+### Bisect verdict
+- No intermediate commit is runnable end-to-end: ecda97b88f and earlier fail CUDA compile (documented in this log);
+  7fad798c8f aborts at the #138 mmvq assert; a55d4572de aborts at the #146 J_best=0 abort. 2343f16462 is the FIRST
+  commit that can emit tokens at all. The drift's first EMITTING commit is therefore 2343f16462, but the semantic
+  defect was introduced at ecda97b88f (P1 reconciliation) and was unobservable until decode ran.
+- The suspect list (mmvq arg-shift #138, mmq_args ODR #146) is CLEARED: static diff shows the entire PTQ1_0 tensor
+  path (should_use_mmvq, q8_1_layout_for/host, PT quantizer, mmvq-ptq1_0.cuh kernel, vec_dot_ptq1_0, dispatch in
+  mm.cu incl. mmq_few gate which does NOT take PTQ1_0) is byte-identical or semantically identical to 6f20a5451e.
+
+### Actual mechanism (runtime-proven)
+- FLASH_ATTN_EXT src[6]/src[7] slot collision, fork posmask contract vs upstream indexed-bias contract.
+  Fork (plans/posmask C1): src[6]=kpos, src[7]=qpos (ggml_flash_attn_ext_set_posmask). Fork fattn.cu dispatch
+  reads src[6] directly; fork has NO has_bias/bias_is_indexed in the dispatch.
+  Upstream master (merged at P1): src[6]=bias, src[7]=bias_idxs; new ggml-impl.h helpers
+  ggml_flash_attn_ext_has_bias (src[6]!=NULL) / ggml_flash_attn_ext_bias_is_indexed (src[7]!=NULL); merged
+  fattn.cu ADDS the bias checks to ggml_cuda_get_best_fattn_kernel (:856 has_bias&&!indexed -> NONE;
+  :945 indexed branch -> for dkq=256 requires Q->ne[0]==128 -> NONE).
+- A posmask node therefore reads as an INDEXED-BIAS node (src[6]=kpos != NULL, src[7]=qpos != NULL) and the CUDA
+  op-support probe declines it. Instrumented cell (jobs 792/797, b135 + 2 warn lines, restored after):
+  use_posmask=1 on every attn layer; ggml_backend_dev_supports_op(CUDA0, node)=0 for 528/528 probes
+  (Q F32 256x1, K/V F16, mask=nil, src6=kpos set).
+- build_attn_mha then takes the dense-mask fallback for ALL 16 attention layers: rebranch graphs use the
+  attn_inp_kq_mask input at every FLASH_ATTN_EXT node (336 uses prefill / 448 decode, 3090/3060 alike), while
+  premerge b620 uses it ZERO times (all layers run posmask FA). Mask input f16 [262144,1,1,1].
+- Numeric consequence: every attention node runs a different kernel family (dense-mask FA vs posmask FA) with a
+  different reduction path -> greedy stream degrades to '3333333333333333' (rebranch b135, 3060 AND 3090 -
+  the 3090 'SG P 0,:acidade...' garbage is the same defect on different shapes) vs fork b620
+  'The user has provided...'. Both sides internally deterministic x2. Jobs 771/773/790/793/797.
+
+### Ownership
+- The current tree is WRONG; the pre-merge (fork/looped-qwen35) behavior is the C-R1 reference per master.md.
+- Corrected patch (proposed, NOT applied - orchestrator commits): reconcile src[6]/src[7] in favor of the fork
+  contract, e.g. in ggml-impl.h treat I32 src[6] as posmask-kpos, not bias:
+    has_bias := a->src[6] && a->src[6]->type != GGML_TYPE_I32;
+    bias_is_indexed := has_bias && a->src[7] && a->src[7]->type != GGML_TYPE_I32;
+  (upstream bias is F16/F32; kpos/qpos are I32). Alternatively relocate posmask to dedicated src slots.
+  Verify: rebuild, binding recipe on 3060 must give 0 'posmask declined', kq_mask unused, stream == b620.
+- Evidence appended to socrates:~/rebranch-p3-evidence/MANIFEST.md; socrates src tree restored to pristine b135
+  and rebuilt clean (job 798, RC=0, TREE-RESTORED).
