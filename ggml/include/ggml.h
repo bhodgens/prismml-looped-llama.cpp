@@ -466,7 +466,8 @@ extern "C" {
         GGML_KVQ_ATTN_LSE   = 3,   // ATTN + log-sum-exp side output
         GGML_KVQ_SCORE_TOPK = 4,   // fused top-k over SCORE: res [n_top, G*L*S, 2] f32
         GGML_KVQ_NO_VGAIN   = 0x100, // flag: vc carries no per-row f16 gain word
-        GGML_KVQ_F16_TILES  = 0x200 // flag: pre-decoded f16 resident tiles ride src[10]/src[11]
+        GGML_KVQ_F16_TILES  = 0x200, // flag: pre-decoded f16 resident tiles ride src[10]/src[11]
+        GGML_KVQ_LOOPRES    = 0x400  // flag: loopres delta appendix rides src[10..12] (plane in op_params[15])
     };
 #define GGML_KVQ_MAX_STREAM 8
 
