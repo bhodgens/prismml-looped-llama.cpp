@@ -87,3 +87,26 @@ ALL THREE PASS on socrates (tip 5585c32725):
 3. LCB engine arm: 18/20 MTP / 17/20 no-MTP (gate >= 15/20 met), fails match reference (1883_B/C). Depth datapoint: problem 2727 at 109,887 prompt tokens solved correctly.
 
 #68 FULL CLEARANCE: sim 0.9772 + engine +13% decode + 6x KV capacity + LCB 18/20 + sm_70 port verified. Ship config: --kvq --kvq-tier 1 --kvq-loopres 1,2 -fa on -sm none -ngl 999 (24G cards at 128K). tier=host at pages>=4 = 23x perf defect, off the ship path (#126).
+
+## GATE CELLS ALL PASS (2026-12-17, jobd 612-618, comment 7815944367)
+
+ALL THREE PASS on socrates - tip 5585c32725:
+1. 128K OFF/ON pair (3090): ON ship = pp 590.6 / gen 20.4 t/s vs OFF dense 472.0/18.6 = +9.7% gen, coherent, 0 aborts.
+2. V100 sm_70 SIMT numerics gate: FIRST GPU execution of the sm_70 kvq kernels - coherent output matching the 3090 reference token-for-token, 10.5-12.4 t/s, 0 aborts. Build note: clean configure needed - stale cache f8_e4m3 error.
+3. LCB engine arm: 18/20 MTP / 17/20 no-MTP (gate >= 15/20 met), fails match reference (1883_B/C). Depth datapoint: problem 2727 at 109,887 tokens solved correctly.
+
+#68 FULL CLEARANCE: sim 0.9772 + engine +13% decode + 6x KV capacity + LCB 18/20 + sm_70 port verified. Ship config: --kvq --kvq-tier 1 --kvq-loopres 1,2 -fa on -sm none -ngl 999 (24G cards at 128K). tier=host at pages>=4 = 23x defect, off ship path (#126).
+
+ADDITIONAL MEASUREMENTS (2026-12-17/18, complete comparison matrix):
+- vanilla dense 128K: pp 697.2 / gen 28.6
+- vanilla + MTP 128K: pp 671.1 / gen 23.0
+- looped T=1 + MTP 128K: pp 672.7 / gen 18.0
+- looped T=3 + loopres tier=1 128K: pp 561.7 / gen 25.5
+- looped T=3 dense 128K: pp 470.4 / gen 18.6
+- llama-bench short ctx: vanilla 1585/93.6, looped T=1 1026/58.7, looped T=3+loopres 1020/58.5
+- MTP + looped graph = net loss (-69% at T=1, -31% at T=3)
+- kvq + loopres + MTP = unreachable (kvq refuses at T=3, leaf-05 needed)
+- Vanilla+budget-4096 control (wsx): 37/40 = identical to looped+budget - budget attribution resolved
+- vanilla free-think 34/40 vs looped free 28/40 = loop+LoRA degrades free-run quality 6 pts
+
+PUSH STATUS: looped-qwen35 push (1598 commits, 3.7GB) in progress via background git push.
