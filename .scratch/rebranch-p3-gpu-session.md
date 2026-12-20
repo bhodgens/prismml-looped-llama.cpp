@@ -1081,3 +1081,49 @@ recheck, nothing killed by us).
   pp512 1568.01 / pp2048 1469.07 / tg128 89.04. pp512 now -2.5% (was unmeasurable), pp2048 +2.2%.
 - All b135 numbers from the fixed build supersede the P3 Leg-1 table: llama-bench full pp-shape
   coverage restored, no illegal-access aborts at any shape, bench + cli both clean.
+
+## '#152 sm_86 tiles posture: tile-vs-packed decode medians x3 (2026-12-19, socrates:2 RTX 3060)
+
+### Cell
+- Issue #152 asks for the sm_86 half of the #136 ruling: LLAMA_KVQ_F16_TILES=1 vs unset,
+  same recipe family as the corrected gh67 cell (interleaved arms, medians of 3, clean-card
+  guard, tier-2 KVQ). Binding device = the 3060 (same card as the C-R1 binding cells).
+- Tree: rebranch/merge-1 tip fa5c1c4868 (includes the #148 contract fix and the
+  7ee65d4598-series; fa5c1c4868 is a post-closeout MMQ guard on top). Provenance: the
+  staged socrates src tree (/home/caimlas/rebranch-cuda-build/src) is byte-identical to the
+  tip across all 1944 tracked C/C++/CUDA sources (sha256 sweep, 0 mismatches - the mmq.cuh
+  etc. blobs match fa5c1c4868 exactly), and the b135 binary postdates every src mtime; the
+  driver ran an incremental `cmake --build llama-cli` as a no-op proof (BUILD_NOOP_RC=0).
+  ggml-impl.h sha 9ff398d0... carries the #148 src[6]/src[7] reconciliation.
+- Recipe: llama-cli -m Bonsai-PTQ1_0-stock.gguf -c 8192 -n 256 -ngl 999 -fa on
+  --kvq --kvq-tier 2 --temp 0 --seed 42, greedy, T=1, tile/packed interleaved x3 on
+  socrates:2 (CUDA_VISIBLE_DEVICES=2), clean-card guard (3 consecutive <2GB samples) before
+  every run, gate default OFF at store.cpp:1064 (packed = unset env).
+- Dispatch: jobd 1017 (gpu queue, socrates:2 via detached-driver launcher; jobd lease 48
+  released early - NOTE: leases on an idle card block jobd admission indefinitely because
+  the lease-idle sweep never fires with zero load, so the launcher sat queued ~40 min until
+  the lease was released manually. Do not lease-hold a card for a queued jobd job on this
+  broker build; foreign_policy=block alone is the correct posture.)
+
+### Results (all 6 runs rc=0, zero GGML_ASSERT/abort/illegal, store engaged tier=host in all)
+| arm    | rep | tile_rows | gen t/s |
+|--------|-----|-----------|---------|
+| tile   | 1   | 119016    | 28.7    |
+| packed | 1   | 0         | 32.1    |
+| tile   | 2   | 119016    | 28.9    |
+| packed | 2   | 0         | 32.4    |
+| tile   | 3   | 119016    | 28.9    |
+| packed | 3   | 0         | 32.5    |
+
+- MEDIANS: tile 28.9 t/s vs packed 32.4 t/s = **0.892x** (tiles 10.8% slower) at 8k ctx /
+  256 gen. Tile enable line present in all tile reps (`kvq f16 tiles: 4102 slot rows +
+  gains per (layer, head), 256.4 MiB`), tile_rows=119016 > 0 / tile_stale=0; packed reps
+  tile_rows=0 as designed. Greedy stream identical across arms.
+- Cross-check vs gfx1201 (#136, corrected gh67 cell): tiles LOSE there too (0.735x @31K,
+  0.865x @127K). sm_86 now measured: tiles also lose, 0.892x at the shallow decode point.
+
+### Posture recommendation for the final #136 ruling
+Tiles stay default-OFF on BOTH vendors - no per-vendor split is justified. Packed wins on
+gfx1201 (0.735x/0.865x) AND on sm_86 (0.892x); the tile path is parked pending the WMMA
+port, opt-in via LLAMA_KVQ_F16_TILES=1, deterministic behavior proven (tile_stale=0).
+Evidence: socrates:~/rebranch-p3-evidence/gh152/ (driver.log + 12 run logs, jobd 1017).
