@@ -23,9 +23,16 @@
 > The reference's `loop_guards.py`, `looped_qwen38.py` and v3.1 adapter checkpoints are
 > the fidelity sources; credit to Jason Titus and the LoopCD authors for the method.
 >
-> **Status (2026-12-09): T>=2 looping ships, posmask on by default (CUDA+HIP), loop LoRAs
+> **Status (2026-12-20): upstream rebase COMPLETE (P1-P4 reconciled onto ggml-org master,
+> merged c6c657b397); PTQ1_0 CUDA ABI crashes root-caused and hardened (#138, fa5c1c4868);
+> kvq loopres ship config clears all #68 gate cells (128K tier-1 on 24GB: +13% gen, 6x KV
+> capacity, sim top-1 0.9772 at 1.29 b/v). PHOTON-derived prefill block pruning was
+> ATTEMPTED and measured NOT-WORTH-IT (host scoring -22%..-67% prefill; record
+> docs/attempt-blockprune.md, branch `not-photon`, epic #140 closed).**
+> Board state (2026-12-09, still accurate for decode/quality): T>=2 looping ships, posmask
+> on by default (CUDA+HIP), loop LoRAs
 > live (#19 fixed, 8deeeddc5); MTP drafts on the legacy route by default (#21 staged route
-> regressed acceptance - issue #37 closed by ws81: legacy route is final).**
+> regressed acceptance - issue #37 closed by ws81: legacy route is final).
 > Measured decode (tok/s, MTP on,
 > paired same-session): V100 sm_70 62.4 vanilla -> T=1 81.0 / T=2 63.1 / T=3 52.7;
 > Radeon R9700 (gfx1201) 57.2 vanilla -> **80.2 / 64.2 / 57.0** tg cli (MTP 1.4-2.5x,
