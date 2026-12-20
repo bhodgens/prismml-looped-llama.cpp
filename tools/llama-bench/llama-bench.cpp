@@ -359,6 +359,7 @@ struct cmd_params {
     std::vector<bool>                no_kv_offload;
     std::vector<bool>                kvq;
     std::vector<int>                 kvq_tier;
+    std::vector<float>               blockprune;
     std::vector<llama_flash_attn_type> flash_attn;
     std::vector<std::vector<ggml_backend_dev_t>> devices;
     std::vector<std::vector<float>>  tensor_split;
@@ -407,6 +408,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_kv_offload        */ { false },
     /* kvq                  */ { false },
     /* kvq_tier             */ { 2 },
+    /* blockprune           */ { 0.0f },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
@@ -481,6 +483,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
     printf("  --kvq <0|1>                                       kvq compressed two-tier KV (default: %s)\n", join(cmd_params_defaults.kvq, ",").c_str());
     printf("  --kvq-tier <2|1>                                  kvq tier: 2=host ring, 1=VRAM codes (default: %s)\n", join(cmd_params_defaults.kvq_tier, ",").c_str());
+    printf("  -bpr, --prefill-block-prune <RATIO>               prefill KV block-prune open-ratio (default: %s; 0 = off)\n", join(cmd_params_defaults.blockprune, ",").c_str());
     printf("  -fa, --flash-attn <on|off|auto>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
     printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
     printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
@@ -879,6 +882,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.flash_attn.insert(params.flash_attn.end(), types.begin(), types.end());
+            } else if (arg == "-bpr" || arg == "--prefill-block-prune") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<float>(argv[i], split_delim);
+                params.blockprune.insert(params.blockprune.end(), p.begin(), p.end());
             } else if (arg == "-embd" || arg == "--embeddings") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1162,6 +1172,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.flash_attn.empty()) {
         params.flash_attn = cmd_params_defaults.flash_attn;
     }
+    if (params.blockprune.empty()) {
+        params.blockprune = cmd_params_defaults.blockprune;
+    }
     if (params.devices.empty()) {
         params.devices = cmd_params_defaults.devices;
     }
@@ -1243,6 +1256,7 @@ struct cmd_params_instance {
     bool               no_kv_offload;
     bool               kvq;
     int                kvq_tier;
+    float              blockprune;
     llama_flash_attn_type flash_attn;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> tensor_split;
@@ -1328,6 +1342,7 @@ struct cmd_params_instance {
         cparams.offload_kqv     = !no_kv_offload;
         cparams.kvq_enabled     = kvq ? 1 : 0;
         cparams.kvq_tier        = kvq_tier;
+        cparams.prefill_block_prune_ratio = blockprune;
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
@@ -1364,6 +1379,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & tv : params.type_v)
     for (const auto & nkvo : params.no_kv_offload)
     for (const auto & kq : params.kvq)
+    for (const auto & bpr : params.blockprune)
     for (const auto & kqt : params.kvq_tier)
     for (const auto & fa : params.flash_attn)
     for (const auto & nt : params.n_threads)
@@ -1397,6 +1413,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .blockprune            = */ bpr,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
@@ -1437,6 +1454,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .blockprune            = */ bpr,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
@@ -1477,6 +1495,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .kvq                   = */ kq,
                 /* .kvq_tier              = */ kqt,
+                /* .blockprune            = */ bpr,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
@@ -1522,6 +1541,7 @@ struct test {
     bool                     no_kv_offload;
     bool                     kvq;
     int                      kvq_tier;
+    float                    blockprune;
     llama_flash_attn_type    flash_attn;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float>       tensor_split;
@@ -1565,6 +1585,7 @@ struct test {
         no_kv_offload  = inst.no_kv_offload;
         kvq            = inst.kvq;
         kvq_tier       = inst.kvq_tier;
+        blockprune     = inst.blockprune;
         flash_attn     = inst.flash_attn;
         devices        = inst.devices;
         tensor_split   = inst.tensor_split;

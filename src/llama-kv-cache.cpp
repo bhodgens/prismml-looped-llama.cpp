@@ -2514,7 +2514,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         // the host-visible K rows; absent flag leaves this whole branch out.
         // all layers share this one mask, so v1 keeps the UNION of per-layer
         // keep-sets (keep if any layer wants the block) - conservative.
-        if (n_stream == 1 && causal_attn && !ubatch->is_pos_2d() && llama_blockprune_enabled(bp_ratio)) {
+        if (n_stream == 1 && causal_attn && ubatch->is_pos_text_only() && llama_blockprune_enabled(bp_ratio)) {
             const uint32_t n_kv = (uint32_t) dst->ne[0];
             const uint32_t n_rows_mask = (uint32_t) dst->ne[1];
 
