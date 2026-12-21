@@ -666,15 +666,26 @@ public:
         // with LLAMA_KVQ_ADAPTIVE as the kill switch: ADAPTIVE=0 forces off,
         // ADAPTIVE=<other> implies level 2 (the pre-level behavior).
         int32_t level = 0;
-        // L1 (#81): per-chunk position class rates, fractions of the base bits
+        // L1 (#81): per-chunk position class rates, fractions of the base bits.
         // (class of a chunk: 0 = sink chunk (chunk 0, holds the pinned rows),
-        // 1 = sliding window (the newest chunks), 2 = aged). Rates >= 1 or a
-        // missing knob leave that class at the base rate.
+        // 1 = sliding window (the newest chunks), 2 = aged). Sub-base rates
+        // (< 1) are the expressible direction: alloc_bits water-fills on the
+        // fractional TOTAL target round(rate*base*D), and the packing is
+        // bit-contiguous (pack_words = ceil(sum/32)), so e.g. 0.75 at base 2
+        // lands some components at 2 bits, the rest at 0 - no word
+        // quantization per component, no layout change. Rates >= 1 clamp at
+        // the provisioned row words, which equals the base at exact D%32==0
+        // packing (#81 evidence comment: above-base is a structural no-op
+        // without spare words); the re-fit (L2) is therefore the only path
+        // back UP, from a scheduled sub-base rate to the base bits.
         float sink_rate   = 1.0f; // LLAMA_KVQ_BITS_SINK   (e.g. 1.0 = base)
         float window_rate = 1.0f; // LLAMA_KVQ_BITS_WINDOW (e.g. 1.0 = base)
         float aged_rate   = 1.0f; // LLAMA_KVQ_BITS_AGED   (e.g. 0.5 = fewer)
         int32_t window_chunks = 2; // LLAMA_KVQ_BITS_WINDOW_N (newest chunks = window)
-        // L2 (#82): frob-triggered per-chunk re-fit, one at most, at base bits
+        // L2 (#82): frob-triggered per-chunk re-fit, one at most, from the
+        // scheduled sub-base rate back up to the base bits (the ceiling: the
+        // word cap equals the base at exact packing, so there is no above-base
+        // spend without spare words - see the L1 note below)
         float frob_thresh = 0.0f; // LLAMA_KVQ_FROB_RE-fit threshold (0 = off)
         int32_t refit_budget = 0; // LLAMA_KVQ_FROB_BUDGET: max re-fits per publish
         bool    bms_gate = false; // LLAMA_KVQ_BMS_GATE: BMS on K only when frob ok
@@ -726,6 +737,23 @@ public:
     // LLAMA_KVQ_FROB_THRESH: re-fit at base bits, one at most, budget-capped
     static bool kvq_adaptive_refit(float frob, const kvq_adaptive_cfg & cfg, int32_t n_refit_done) {
         return cfg.frob_thresh > 0.0f && frob > cfg.frob_thresh && n_refit_done < cfg.refit_budget;
+    }
+
+    // issue #82 BMS gate semantics (the #27 reconciliation): the gate DECIDES
+    // per unit, it does not cost anything by itself. BMS-on-V is a measured
+    // loss at 1 bit (sealkv: V 0.2733 -> 0.2765) for +0.254 b/v, so V never
+    // gets BMS (the --bms-v 0 ruling, hard). K gets BMS only when the unit's
+    // frob says the coder needs the mean (frob > thresh): the +0.254 b/v
+    // block-mean overhead only pays on the units that will actually re-fit.
+    // The runtime coder has no BMS storage yet (the block-mean path lives in
+    // the sim harness), so the gate drives the bits spend + counters; the
+    // counters are the wiring contract for when BMS lands in the runtime.
+    static bool kvq_adaptive_bms(int32_t is_v, float frob, const kvq_adaptive_cfg & cfg, int32_t n_refit_done) {
+        if (is_v != 0) {
+            return false; // --bms-v 0 is structural: V never gets BMS
+        }
+        return cfg.bms_gate && cfg.frob_thresh > 0.0f && frob > cfg.frob_thresh
+            && n_refit_done < cfg.refit_budget;
     }
 
     // position class of chunk ci in a publish of [c0, c1): 0 = sink chunk
