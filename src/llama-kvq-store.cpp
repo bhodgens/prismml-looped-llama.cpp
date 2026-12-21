@@ -2305,7 +2305,7 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     }
 
     const int32_t n_work = (int32_t) layers.size()*G*2; // (layer, head, K/V) fit units
-    const bool    asy    = getenv("LLAMA_KVQ_ASYNC_PUBLISH") != nullptr && work;
+    const bool    asy    = getenv("LLAMA_KVQ_SYNC_PUBLISH") == nullptr && work; // async default (issue #64); opt out with LLAMA_KVQ_SYNC_PUBLISH=1
     if (asy) {
         // gh #64 async handoff: the rows are in the pages (synchronous above); the
         // fit + upload + n_coarse bump run on the worker, poll just signals. Until
