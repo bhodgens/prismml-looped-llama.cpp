@@ -335,8 +335,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return output;
     }
 
-    // a rollback replays the kept tokens, the gdn op does not write state snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
+    // keep=true non-replay (snapshot planes): the K-snapshot gdn op below writes
+    // min(n_seq_tokens, K) rollback snapshots into the cache and seq_rm() reads
+    // them back via rs_idx. keep=true replay is taken by the s_rpl_ctrl branch.
+    // (the upstream "replay instead of rollback" assert does not apply to the
+    // fork's snapshot path - see llama_memory_recurrent::get_rs_snapshots.)
 
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
