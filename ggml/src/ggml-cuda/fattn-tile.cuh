@@ -1371,7 +1371,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    if (dst->src[6] != nullptr) {
+    if (ggml_flash_attn_ext_is_posmask(dst)) {
         // posmask (C1, leaf 02b): the legacy GQA-tile selection requires a materialized mask (use_gqa_opt),
         // so it lands here instead: no head tiling (ncols2 == 1), f16 pool conversion in the launcher,
         // analytic KV_max + per-tile skip in the kernel. cols_per_block mirrors the legacy 16/8 split.

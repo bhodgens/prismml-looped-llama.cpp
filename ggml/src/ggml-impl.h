@@ -119,11 +119,7 @@ static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
         return false;
     }
 
-    // src[6] is overloaded: fork posmask contract stores kpos there (I32, see
-    // ggml_flash_attn_ext_set_posmask), upstream stores the bias tensor (F32,
-    // enforced by ggml_flash_attn_ext_set_bias_validate). The type separates
-    // the two contracts; an I32 src[6] is never a bias.
-    return a->src[6] != NULL && a->src[6]->type != GGML_TYPE_I32;
+    return a->src[6] != NULL;
 }
 
 static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
@@ -131,9 +127,13 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
         return false;
     }
 
-    // no type check on src[7]: genuine indexed-bias idxs are I32 too (same as
-    // qpos), the has_bias gate above already excludes posmask nodes.
     return a->src[7] != NULL;
+}
+
+// fork posmask owns src[8] (kpos) and src[9] (qpos); the upstream indexed-bias
+// slots src[6]/src[7] stay untouched, so slot occupancy alone separates the two.
+static inline bool ggml_flash_attn_ext_is_posmask(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[8] != NULL;
 }
 
 static inline float ggml_compute_softplus_f32(float input) {

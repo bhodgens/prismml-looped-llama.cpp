@@ -3,7 +3,7 @@
 // Case ids map to the master.md Test Gate rows:
 //   case1  C1 op API present + callable
 //   case2  C1 set/get roundtrip
-//   case3  C1 src-slot layout: kpos=src[6], qpos=src[7], mask stays NULL
+//   case3  C1 src-slot layout: kpos=src[8], qpos=src[9], mask stays NULL
 //   case4  visibility rule: causal window, dense-vs-posmask parity
 //   case5  visibility rule: causal + SWA window (n_window=2)
 //   case6  visibility rule: INT32_MAX sentinel cells invisible
@@ -265,7 +265,7 @@ static void test_c1_roundtrip(const char * name) {
 }
 
 // ---------------------------------------------------------------------------
-// case3: C1 slot layout kpos=src[6], qpos=src[7] (RED while stubs active)
+// case3: C2 op slots kpos=src[8], qpos=src[9] (RED while stubs active)
 // ---------------------------------------------------------------------------
 static void test_c1_slots(const char * name) {
     case_start(name);
@@ -289,8 +289,10 @@ static void test_c1_slots(const char * name) {
 
     CHECK(a->src[3] == NULL, "mask slot stays NULL");
     CHECK(a->src[4] == NULL, "sinks slot untouched");
-    CHECK(a->src[6] == kp, "kpos stored at src[6]");
-    CHECK(a->src[7] == qp, "qpos stored at src[7]");
+    CHECK(a->src[6] == NULL, "indexed-bias table slot untouched");
+    CHECK(a->src[7] == NULL, "indexed-bias idxs slot untouched");
+    CHECK(a->src[8] == kp, "kpos stored at src[8]");
+    CHECK(a->src[9] == qp, "qpos stored at src[9]");
 
     ggml_free(ctx);
     case_end(ok);
@@ -579,7 +581,7 @@ int main(void) {
     printf("== posmask ggml op-layer acceptance (leaf 00T) ==\n");
     test_c1_present  ("C1 op API present + callable");
     test_c1_roundtrip("C1 set/get roundtrip");
-    test_c1_slots    ("C1 slot layout src[6]/src[7]");
+    test_c1_slots    ("C1 slot layout src[8]/src[9]");
     test_causal      ("visibility: causal unbounded window parity");
     test_swa_window  ("visibility: causal + SWA window n_window=2 parity");
     test_sentinel    ("visibility: INT32_MAX sentinels + near-max int64 safety");

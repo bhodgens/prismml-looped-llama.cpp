@@ -38,7 +38,7 @@ static void posmask_stub_note(void) {
 
 extern "C" {
 
-// C1 - red: silently drops the posmask, node stays mask==NULL with no src[6]/[7].
+// C1 - red: silently drops the posmask, node stays mask==NULL with no src[8]/[9].
 void ggml_flash_attn_ext_set_posmask(
         struct ggml_tensor * a, struct ggml_tensor * kpos,
         struct ggml_tensor * qpos, int32_t n_window) {

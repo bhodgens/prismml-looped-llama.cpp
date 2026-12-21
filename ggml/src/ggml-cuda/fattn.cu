@@ -996,14 +996,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
-    // posmask (plans/posmask C1, leaves 02a/02b): src[6] checked first, NULL mask alone stays legacy bias-only.
+    // posmask (plans/posmask C1, leaves 02a/02b): src[8] (kpos) is checked first, NULL mask alone stays legacy
+    // bias-only. src[6]/src[7] are the indexed-bias slots and are never read as posmask here.
     // All three families (vec/tile/mma-f16) derive visibility under posmask, so fall through to the normal
     // cc-based routing below. The mask-coupled optimizations auto-disable on mask==nullptr (use_gqa_opt,
     // sparse compaction), which is exactly the ncols2==1 / no-sparse instance set 02b/02a implement; their
     // launchers GGML_ABORT on any other shape. Decline the head sizes whose legacy routes REQUIRE mask or
     // gqa-opt (192/320/512/576 need gqa_opt; 40/72 have no mma instance, and 40 no vec instance; 512/576
     // no vec), and ALiBi (slope is mask-coupled). A declined node falls to the llama dense-mask fallback (03).
-    if (KQV->src[6] != nullptr) {
+    if (ggml_flash_attn_ext_is_posmask(KQV)) {
         const int dkq = Q->ne[0];
         // posmask instances exist for dense f16 K/V only (02a vec, 02b mma/tile, all ncols2==1);
         // head sizes whose legacy routes require the mask/gqa-opt are declined.

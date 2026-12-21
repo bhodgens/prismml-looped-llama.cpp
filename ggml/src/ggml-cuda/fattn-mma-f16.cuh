@@ -1654,9 +1654,31 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             return !ggml_cuda_fattn_mma_ktile_visible(kpos, k_lo, k_hi, q_tile_lo, q_tile_hi, n_window);
         }
     };
-    // NOTE(cherry-pick 054a1babf3): upstream's nstages > 1 rotated loop is not applied here.
-    // posmask runs single-stage (nstages 1), so this kernel never enters the multi-stage path.
-    if constexpr (ncols2 == 1 || use_sparse) {
+    // With multi-stage loading the K/V block window of a block is rotated and wraps at kb0_max,
+    // so it is not a linear range from kb0_start to kb0_stop.
+    if constexpr (nstages > 1) {
+        constexpr bool oob_check = false;
+        for (int ikb = 1; ikb < nkb; ++ikb) {
+            const int kb0_next = kb0 + 1 == kb0_max ? 0 : kb0 + 1;
+            constexpr bool last_iter = false;
+            constexpr int  k_VKQ_sup = nbatch_fa;
+            flash_attn_ext_f16_iter
+                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check, use_posmask,
+                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+                (Q_f2, K_h2, V_h2, mask_h, indices, kpos, qpos, n_window, dstk, dstk_fixup, scale, slope, logit_softcap,
+                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup);
+            kb0 = kb0_next;
+        }
+        constexpr bool last_iter = true;
+        constexpr int  k_VKQ_sup = nbatch_fa;
+        flash_attn_ext_f16_iter
+            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check, use_posmask,
+             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_KV>
+            (Q_f2, K_h2, V_h2, mask_h, indices, kpos, qpos, n_window, dstk, dstk_fixup, scale, slope, logit_softcap,
+             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+    } else if constexpr (ncols2 == 1 || use_sparse) {
         constexpr bool oob_check = true;
         for (; kb0 < kb0_stop-1; ++kb0) {
             if (tile_hidden(kb0)) {
@@ -2220,11 +2242,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_impl(
 
     const int stride_Q1   = s01;
     const int stride_Q2   = s02;
-    // Quantized K/V: byte strides, the tile loader dequantizes block pairs straight out of the cache.
-    const int stride_K    = type_KV == GGML_TYPE_F16 ? s11 : s11 * int(sizeof(half2));
+    // Quantized K/V: the tile loader dequantizes block pairs straight out of the cache and takes a
+    // byte stride, while s11/s12/s21/s22 are in units of T_K_stride (the KV block type for quantized
+    // caches, half2 for F16).
+    constexpr int kv_unit = type_KV == GGML_TYPE_Q4_0 ? (int) sizeof(block_q4_0) :
+                            type_KV == GGML_TYPE_Q8_0 ? (int) sizeof(block_q8_0) : (int) sizeof(half2);
+    const int stride_K    = type_KV == GGML_TYPE_F16 ? s11 : s11 * kv_unit; // half2 units for F16, bytes otherwise
     const int stride_mask = s31;
 
-    const int stride_V = V_is_K_view ? stride_K : (type_KV == GGML_TYPE_F16 ? s21 : s21 * int(sizeof(half2)));
+    const int stride_V = V_is_K_view ? stride_K : (type_KV == GGML_TYPE_F16 ? s21 : s21 * kv_unit);
 
     const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
     const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
@@ -2248,7 +2274,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_impl(
 
     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    // Same predicate as nstages in process_tile: the rotated window wraps at kb0_max, and only the
+    // multi-stage iteration loop wraps, so a single-stage loader must keep the linear block order.
+    constexpr bool rotate = !use_posmask && ggml_cuda_fattn_mma_get_nstages_kv(DKQ, DV, ncols1, ncols2, use_sparse, type_KV) > 1;
     const int kbc0     = kbc;
     int       kbc_tile = kbc;
     if (rotate && kb0_start != 0) {
@@ -2268,12 +2296,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_impl(
         const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
 
         const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
-        const half2  * K_h2   = (const half2 *) K + s13*sequence + s12*z_KV;
+        const half2  * K_h2   = (const half2 *) (K + (int64_t(s13)*sequence + int64_t(s12)*z_KV)*kv_unit);
         const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
             mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
-        const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) V + s23*sequence + s22*z_KV;
+        const half2 * V_h2 = V_is_K_view ? K_h2 :
+            (const half2 *) (V + (int64_t(s23)*sequence + int64_t(s22)*z_KV)*kv_unit);
         const float * sinks_f = sinks ? sinks + zt_Q : nullptr;
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
@@ -2324,12 +2353,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_impl(
     const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
 
     const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
-    const half2  * K_h2   = (const half2 *) K + s13*sequence + s12*z_KV;
+    const half2  * K_h2   = (const half2 *) (K + (int64_t(s13)*sequence + int64_t(s12)*z_KV)*kv_unit);
     const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
         mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
-    const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) V + s23*sequence + s22*z_KV;
+    const half2 * V_h2 = V_is_K_view ? K_h2 :
+        (const half2 *) (V + (int64_t(s23)*sequence + int64_t(s22)*z_KV)*kv_unit);
     const float * sinks_f = sinks ? sinks + zt_Q : nullptr;
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
@@ -2501,7 +2531,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    if (KQV->src[6] != nullptr) {
+    if (ggml_flash_attn_ext_is_posmask(KQV)) {
         // posmask (C1): dense f16 only, no GQA head tiling (ncols2 == 1). The dispatch gate (02a's
         // fattn.cu region) must keep quantized-cache and ncols2 != 1 nodes off this path; abort is a
         // contract trap, not a runtime fallback.

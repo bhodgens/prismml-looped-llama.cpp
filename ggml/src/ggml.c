@@ -5800,13 +5800,14 @@ void ggml_flash_attn_ext_add_indexed_bias(
 }
 
 // posmask validation (master.md C1): runs at graph build, not in kernels.
-// trap: mask == NULL alone keeps the legacy bias-only meaning. a posmask node
-// is src[6] != NULL, and it requires mask (src[3]) to be NULL.
+// posmask owns src[8] (kpos) and src[9] (qpos); src[6]/src[7] stay the indexed
+// bias slots. A posmask node carries no mask and no bias, a bias node may carry
+// a mask. Slot occupancy separates the two, so no type sniffing is involved.
 static void ggml_flash_attn_posmask_validate(const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
-    const struct ggml_tensor * kpos = a->src[6];
-    const struct ggml_tensor * qpos = a->src[7];
+    const struct ggml_tensor * kpos = a->src[8];
+    const struct ggml_tensor * qpos = a->src[9];
 
     if (!kpos && !qpos) {
         return;
@@ -5814,6 +5815,7 @@ static void ggml_flash_attn_posmask_validate(const struct ggml_tensor * a) {
 
     GGML_ASSERT(kpos && qpos && "posmask requires both kpos and qpos");
     GGML_ASSERT(a->src[3] == NULL && "posmask requires mask == NULL");
+    GGML_ASSERT(a->src[6] == NULL && a->src[7] == NULL && "posmask does not combine with an indexed bias");
 
     GGML_ASSERT(kpos->type == GGML_TYPE_I32);
     GGML_ASSERT(qpos->type == GGML_TYPE_I32);
@@ -5831,12 +5833,12 @@ void ggml_flash_attn_ext_set_posmask(
         struct ggml_tensor * a, struct ggml_tensor * kpos,
         struct ggml_tensor * qpos, int32_t n_window) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    static_assert(GGML_MAX_SRC > 7, "posmask needs src[6]/src[7]");
+    static_assert(GGML_MAX_SRC > 9, "posmask needs src[8]/src[9]");
 
     if (!kpos && !qpos) {
         // clear: back to legacy NULL-mask semantics
-        a->src[6] = NULL;
-        a->src[7] = NULL;
+        a->src[8] = NULL;
+        a->src[9] = NULL;
         ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX, 0);
         return;
     }
@@ -5844,8 +5846,8 @@ void ggml_flash_attn_ext_set_posmask(
     GGML_ASSERT(kpos && qpos && "posmask requires both kpos and qpos");
     GGML_ASSERT(n_window >= 0 && "n_window must be >= 0 (INT32_MAX = unbounded)");
 
-    a->src[6] = kpos;
-    a->src[7] = qpos;
+    a->src[8] = kpos;
+    a->src[9] = qpos;
 
     ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX, n_window);
 
@@ -5857,19 +5859,18 @@ bool ggml_flash_attn_ext_get_posmask(const struct ggml_tensor * a,
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (kpos) {
-        *kpos = a->src[6];
+        *kpos = a->src[8];
     }
     if (qpos) {
-        *qpos = a->src[7];
+        *qpos = a->src[9];
     }
     if (n_window) {
-        *n_window = a->src[6]
+        *n_window = a->src[8]
             ? ggml_get_op_params_i32(a, GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX)
             : 0;
     }
 
-    return a->src[6] != NULL;
-    return a->src[6] != NULL;
+    return a->src[8] != NULL;
 }
 
 // ggml_flash_attn_back
@@ -8010,7 +8011,7 @@ static void ggml_compute_backward(
 }
 
 static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_tensor * node, bool compute) {
-    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6]) {
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[8]) {
         // fail at build, not in kernels (leaf 01)
         ggml_flash_attn_posmask_validate(node);
     }
@@ -8157,7 +8158,7 @@ void ggml_build_backward_expand(
     for (int i = 0; i < n_nodes_f; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
 
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[6]) {
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[8]) {
             GGML_ABORT("posmask FLASH_ATTN_EXT does not support backward pass (training unsupported)");
         }
 

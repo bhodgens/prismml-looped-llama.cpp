@@ -291,16 +291,15 @@ static __global__ void quantize_q8_1(
         return;
     }
 
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+
     y[ib].qs[iqs] = q;
 
     if (iqs > 0) {
         return;
     }
 
-    // AOS layout: exact integer sum in the half slot (fork Q8_1 semantics)
-    int isum = q;
-    isum = warp_reduce_sum<QK8_1>(isum);
-    y[ib].ds = make_half2(__float2half(d), __short_as_half((short) isum));
+    y[ib].ds = make_half2(d, d * sum);
 }
 
 // Hadamard transform folded into the activation quantizer (see ggml_cuda_fwht_skip): one block per

@@ -312,7 +312,13 @@ static void test_mtp_chain_resolve_real_cache(void) {
     hp.n_embd_head_k_full      = 8;
     hp.n_embd_head_v_full      = 8;
 
-    llama_kv_cache cache(model, hp,
+    // the cache ctor reads model.layers[il].k_cache_s/v_cache_s, so the layer
+    // array must cover n_layer_all like it does on a loaded model
+    model.layers.resize(hp.n_layer_all);
+
+    llama_kv_cache cache(model,
+            /* no_alloc */ false,
+            hp,
             /* type_k   */ GGML_TYPE_F32,
             /* type_v   */ GGML_TYPE_F32,
             /* v_trans  */ false,
@@ -320,7 +326,6 @@ static void test_mtp_chain_resolve_real_cache(void) {
             /* unified  */ true,
             /* kv_size  */ 512,
             /* n_seq_max*/ 1,
-            /* n_pad    */ 1,
             /* n_swa    */ 0,
             /* swa_type */ LLAMA_SWA_TYPE_NONE,
             /* other    */ nullptr,
@@ -420,7 +425,17 @@ static ggml_tensor * gh92_host_i32(ggml_context * ctx, int64_t n, ggml_backend_b
     return t;
 }
 
-static void gh92_init_hparams(llama_hparams & hp) {
+// dense mask input for the cache fill: set_input_attn_mask reads n_kv and n_stream
+// from the tensor dims, so the mask needs no rows (dense path, no kv_rows slices)
+static llm_attn_mask gh92_attn_mask(ggml_tensor * raw) {
+    llm_attn_mask am;
+    am.raw  = raw;
+    am.n_kv = (uint32_t) raw->ne[0];
+    return am;
+}
+
+static void gh92_init_hparams(llama_model & model) {
+    llama_hparams & hp = model.hparams;
     hp.n_layer_all             = 1;
     hp.n_layer_nextn           = 0;
     hp.n_layer_kv_from_start   = -1;
@@ -428,14 +443,18 @@ static void gh92_init_hparams(llama_hparams & hp) {
     hp.n_head_kv_arr[0]        = 1;
     hp.n_embd_head_k_full      = 8;
     hp.n_embd_head_v_full      = 8;
+
+    // the cache ctor reads model.layers[il].k_cache_s/v_cache_s, so the layer
+    // array must cover n_layer_all like it does on a loaded model
+    model.layers.resize(hp.n_layer_all);
 }
 
 static llama_kv_cache * gh92_build_cache(mtp_chain_fake_model & model, uint32_t n_seq_max) {
-    gh92_init_hparams(model.hparams);
-    return new llama_kv_cache(model, model.hparams,
+    gh92_init_hparams(model);
+    return new llama_kv_cache(model, /* no_alloc */ false, model.hparams,
             GGML_TYPE_F32, GGML_TYPE_F32, false, false,
             /* unified */ false, /* kv_size */ 512, n_seq_max,
-            /* n_pad */ 1, /* n_swa */ 0, LLAMA_SWA_TYPE_NONE,
+            /* n_swa */ 0, LLAMA_SWA_TYPE_NONE,
             nullptr, nullptr, nullptr, nullptr);
 }
 
@@ -495,8 +514,8 @@ static void test_kpos_set_input_matches_dense(void) {
     ggml_tensor * t_mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, 512, 8, 1, 1);
     ggml_backend_buffer_t buf_m = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t_mask));
     ggml_backend_tensor_alloc(buf_m, t_mask, ggml_backend_buffer_get_base(buf_m));
-    cache->set_input_kq_mask(t_mask, &ub, /* causal_attn */ true);
-
+    llm_attn_mask dense_mask = gh92_attn_mask(t_mask);
+    cache->set_input_attn_mask(dense_mask, &ub, /* causal_attn */ true);
     const float * mask = (const float *) t_mask->data;
     bool parity = true;
     for (int64_t i = 0; i < 8; ++i) {
@@ -567,7 +586,7 @@ static void test_multi_stream_kpos_refused(void) {
     ggml_tensor * t_mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, 512, 8, 1, 2);
     ggml_backend_buffer_t buf_m = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t_mask));
     ggml_backend_tensor_alloc(buf_m, t_mask, ggml_backend_buffer_get_base(buf_m));
-    cache->set_input_kq_mask(t_mask, &ub, true);
+    cache->set_input_attn_mask(gh92_attn_mask(t_mask), &ub, true);
     const float * m = (const float *) t_mask->data;
     expect(std::isfinite(m[7*512 + 0]) && std::isinf(m[7*512 + 511]) && m[7*512 + 511] < 0, true,
            "multi-stream dense mask filled keep+drop (fallback correct, no crash)");

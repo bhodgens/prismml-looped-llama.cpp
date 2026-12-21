@@ -2434,9 +2434,13 @@ extern "C" {
 #define GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX 5
 
     // Position-derived attention mask (posmask, master.md C1).
-    // a = FLASH_ATTN_EXT node. mask (src[3]) must be NULL when kpos is set.
-    // kpos = src[6]: I32 [n_kv], INT32_MAX = invisible cell.
-    // qpos = src[7]: I32 [n_batch] query rows.
+    // a = FLASH_ATTN_EXT node. mask (src[3]) must be NULL when kpos is set,
+    // and the indexed-bias slots (src[6]/src[7]) must stay NULL: bias and
+    // posmask are exclusive.
+    // kpos = src[8]: I32 [n_kv], INT32_MAX = invisible cell.
+    // qpos = src[9]: I32 [n_batch] query rows.
+    // src[6]/src[7] are the ggml_flash_attn_ext_set_bias slots; posmask uses
+    // the two free slots above them so the two contracts never alias.
     // n_window stored at op_params index above; INT32_MAX = unbounded.
     // visible(q,k) = kpos[k] != INT32_MAX &&
     //                (int64_t)qpos[q] - (int64_t)kpos[k] >= 0 &&

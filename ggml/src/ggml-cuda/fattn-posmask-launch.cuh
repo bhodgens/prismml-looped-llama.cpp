@@ -146,12 +146,12 @@ static void launch_fattn_posmask_prefill(
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
-    const ggml_tensor * kpos  = dst->src[6];
-    const ggml_tensor * qpos  = dst->src[7];
+    const ggml_tensor * kpos  = dst->src[8];
+    const ggml_tensor * qpos  = dst->src[9];
 
     const int32_t n_window = ggml_get_op_params_i32(dst, GGML_FLASH_ATTN_EXT_N_WINDOW_PARAM_INDEX);
 
-    // C1 contract (caller checked src[6] first): mask NULL under posmask, both pos tensors present.
+    // C1 contract (caller checked src[8] first): mask NULL under posmask, both pos tensors present.
     GGML_ASSERT(mask == nullptr);
     GGML_ASSERT(kpos != nullptr && qpos != nullptr);
     GGML_ASSERT(kpos->type == GGML_TYPE_I32 && qpos->type == GGML_TYPE_I32);

@@ -318,6 +318,7 @@ static __device__ __forceinline__ void flash_attn_ext_vec_impl(
                             sum = -INFINITY;
                         }
                     }
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                 } else if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
@@ -671,10 +672,10 @@ static void launch_fattn_vec_posmask(
     const ggml_tensor * V   = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
-    const ggml_tensor * kpos  = dst->src[6];
-    const ggml_tensor * qpos  = dst->src[7];
+    const ggml_tensor * kpos  = dst->src[8];
+    const ggml_tensor * qpos  = dst->src[9];
 
-    // C1 ordering trap resolved by the caller: src[6] set means posmask, and mask must be NULL.
+    // C1 ordering trap resolved by the caller: src[8] set means posmask, and mask must be NULL.
     GGML_ASSERT(kpos != nullptr && qpos != nullptr);
     GGML_ASSERT(mask == nullptr);
     GGML_ASSERT(kpos->type == GGML_TYPE_I32 && qpos->type == GGML_TYPE_I32);
@@ -871,8 +872,9 @@ static void launch_fattn_vec_posmask(
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
-        int32_t(nb11 / sizeof(half)), int32_t(nb12 / sizeof(half)), int64_t(nb13 / sizeof(half)),
-        int32_t(nb21 / sizeof(half)), int32_t(nb22 / sizeof(half)), int64_t(nb23 / sizeof(half)),
+        // the vec kernel indexes K and V with char* arithmetic, so these are byte strides (as launch_fattn<char, char> passes them)
+        int32_t(nb11), int32_t(nb12), int64_t(nb13),
+        int32_t(nb21), int32_t(nb22), int64_t(nb23),
         // mask args zero but ne33 = 1: the kernel computes sequence % ne33 before the mask guard
         0, 0, 1, 0, (int64_t) 0, (int64_t) 0,
         fattn_bias_indexed{nullptr, nullptr, 0, 0, 0},
@@ -911,8 +913,8 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
 
-    if (dst->src[6] != nullptr) {
-        // posmask path (C1): src[6] checked first, so a NULL mask below stays the legacy bias-only meaning
+    if (ggml_flash_attn_ext_is_posmask(dst)) {
+        // posmask path (C1): src[8] checked first, so a NULL mask below stays the legacy bias-only meaning
         GGML_ASSERT(dst->src[3] == nullptr);
         fattn_posmask_vec_kernel_t fattn_kernel_pm = flash_attn_ext_vec_posmask<D, cols_per_block, type_K, type_V, use_logit_softcap>;
         launch_fattn_vec_posmask<D, cols_per_block, 1>(ctx, dst, fattn_kernel_pm, nwarps, need_f16_K, need_f16_V);

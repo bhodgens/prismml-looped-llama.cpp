@@ -4,7 +4,7 @@
 // mul_mat path; the only log (llama-context.cpp 'flash_attn = <type>') reflects
 // the REQUEST, not what the graph used. The fix emits one LLAMA_LOG_WARN when
 // cparams.flash_attn is set but use_flash_attn computes false, with the reason
-// taken from the same condition (kq_b != nullptr; decision point at
+// taken from the same condition (bias != nullptr; decision point at
 // src/llama-graph.cpp build_attn_mha).
 //
 // issue #63 extends coverage to the SCHEDULING-time path: with auto_fa=false
@@ -17,16 +17,16 @@
 // auto_fa=false path both scans and activates instead of silently degrading.
 //
 // Observable on Mac CPU: build_attn_mha's branch is a graph-build decision
-// (cparams + kq_b), backend-independent, so a no-model harness exercises the
+// (cparams + bias), backend-independent, so a no-model-run harness exercises the
 // exact production line. Like test-llama-posmask-eligibility.cpp, this links
 // llama and includes the internal headers directly; llm_graph_context and
 // llm_graph_result are exported symbols of libllama.
 //
 // Cases:
-//   1  FA requested + kq_b node  -> the warn fires and the graph shows the
+//   1  FA requested + bias node  -> the warn fires and the graph shows the
 //      dense ops (SOFT_MAX), zero FLASH_ATTN_EXT: the silent-degradation pair
-//   2  FA requested + no kq_b    -> FLASH_ATTN_EXT node built, no new warn
-//   3  FA off + kq_b             -> dense, no warn (nothing was requested)
+//   2  FA requested + no bias    -> FLASH_ATTN_EXT node built, no new warn
+//   3  FA off + bias             -> dense, no warn (nothing was requested)
 //   4  another declining node    -> no second warn (warn-once)
 //   5  C3b posmask node decline  -> 'posmask declined' warn once
 //   6  decision: auto + mismatch    -> disable + warn (pre-#63 behavior kept)
@@ -40,20 +40,25 @@
 #include "../src/llama-cparams.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-impl.h"
+#include "../src/llama-model.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
 
 #include "../src/llama-arch.h"
-#include "../src/llama-model-saver.h"
+#include "../src/llama-ext.h"
 
 #include "llama-cpp.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 static int g_fail = 0;
@@ -102,19 +107,67 @@ static int count_warns(const char * needle) {
     return n;
 }
 
+// model stand-in: llama_model is not final; instantiating llama_model_base needs
+// the 3 arch pure-virtuals overridden. The hparams the graph builder reads live
+// in the base struct, so this gives llm_graph_context a real llama_model without
+// loading weights.
+struct fake_model : llama_model_base {
+    fake_model() : llama_model_base(llama_model_default_params()) {}
+    void load_arch_hparams(llama_model_loader &) override {}
+    void load_arch_tensors(llama_model_loader &) override {}
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override { return nullptr; }
+};
+
+// writes arch-resolved GGUF keys into a fixture context, the test-side
+// equivalent of llama_model_saver
+struct kv_writer {
+    struct gguf_context * gguf_ctx;
+    const llm_arch        arch;
+
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+
+    template <typename T>
+    void add_kv(enum llm_kv key, const std::vector<T> & value) {
+        if (value.empty()) {
+            return;
+        }
+        if (std::is_same<T, uint32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+        } else if (std::is_same<T, int32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
+        } else if (std::is_same<T, uint64_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
+        } else if (std::is_same<T, float>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+};
+
 // graph fixture: one llm_graph_result + one llm_graph_context sized like the
 // tiny-looped fixture (head 32 here to keep the dense mul_mat shapes valid;
 // the branch under test does not depend on head size). no sched needed
 // (build_attn_mha touches it only on the offload_kqv=false dense branch),
-// no model, no backend.
+// no backend, no weights.
 struct graph_fixture {
-    llm_graph_params params;
+    fake_model        model;
+    llama_prec_policy prec;
+
+    llm_graph_params params{};
 
     llm_graph_result    res;
     llm_graph_context * gctx;
 
-    graph_fixture(bool fa) : res(1024) {
-        llama_hparams & hp = params.hparams;
+    explicit graph_fixture(bool fa) : res(1024) {
+        llama_hparams & hp = model.hparams;
 
         hp.n_embd             = 128;
         hp.n_layer_all        = 2;
@@ -143,7 +196,6 @@ struct graph_fixture {
         cp.n_ubatch     = 8;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         cp.op_offload   = true;
-        cp.warmup       = false;
 
         llama_ubatch ub = {};
         ub.b_equal_seqs = 1;
@@ -152,18 +204,19 @@ struct graph_fixture {
         ub.n_seqs       = 1;
         ub.n_seqs_unq   = 1;
 
-        params.arch       = LLM_ARCH_QWEN2; // arch is unused by build_attn_mha except the Grok softcap branch
-        params.ubatch     = ub;
-        params.gtype      = LLM_GRAPH_TYPE_DEFAULT;
-        params.sched      = nullptr;
+        params.model       = &model;
+        params.prec_policy = &prec;
+        params.ubatch      = ub;
+        params.gtype       = LLM_GRAPH_TYPE_DEFAULT;
+        params.sched       = nullptr;
         params.backend_cpu = nullptr;
-        params.cvec       = nullptr;
-        params.loras      = nullptr;
-        params.mctx       = nullptr;
-        params.cross      = nullptr;
-        params.moe_cache  = nullptr;
-        params.n_outputs  = 1;
-        params.res        = &res;
+        params.cvec        = nullptr;
+        params.loras       = nullptr;
+        params.mctx        = nullptr;
+        params.cross       = nullptr;
+        params.moe_cache   = nullptr;
+        params.n_outputs   = 1;
+        params.res         = &res;
 
         gctx = new llm_graph_context(params);
     }
@@ -174,8 +227,7 @@ struct graph_fixture {
 
     // header layouts: q [D, H, T], k/v cache views [D, Hkv, n_kv], mask [n_kv, T, 1, 1] f16.
     // v stays the FA layout in both cases; the dense branch cont-transposes it itself.
-    void build_tensors(ggml_tensor * & q, ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & mask, bool fa_layout) {
-        GGML_UNUSED(fa_layout);
+    void build_tensors(ggml_tensor * & q, ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * & mask) {
         ggml_context * ctx = res.get_ctx();
 
         q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 4,  1, 1);
@@ -208,41 +260,41 @@ int main(void) {
 
     const char * needle = "flash-attn requested but not used";
 
-    // case 1: FA requested, node carries kq_b -> dense fallback + warn fires
+    // case 1: FA requested, node carries a kq bias -> dense fallback + warn fires
     {
         graph_fixture f(true);
         ggml_tensor *q, *k, *v, *mask;
-        f.build_tensors(q, k, v, mask, true);
+        f.build_tensors(q, k, v, mask);
 
-        f.gctx->build_attn_mha(q, k, v, f.new_kq_b(), mask, nullptr, nullptr, 0, 0.15f, 0);
+        f.gctx->build_attn_mha(q, k, v, mask, nullptr, f.new_kq_b(), nullptr, nullptr, nullptr, 0, 0.15f, 0);
 
-        expect(count_warns(needle) == 1, true, "kq_b decline emits the FA-fallback warn");
+        expect(count_warns(needle) == 1, true, "bias decline emits the FA-fallback warn");
         expect(f.count_op(GGML_OP_FLASH_ATTN_EXT) == 0, true, "declined node builds zero FA nodes");
         expect(f.count_op(GGML_OP_SOFT_MAX) >= 1, true, "declined node builds the dense soft_max path");
     }
 
-    // case 2: FA requested, no kq_b -> the FA node is built, no new warn
+    // case 2: FA requested, no bias -> the FA node is built, no new warn
     {
         graph_fixture f(true);
         ggml_tensor *q, *k, *v, *mask;
-        f.build_tensors(q, k, v, mask, true);
+        f.build_tensors(q, k, v, mask);
 
         const int before = count_warns(needle);
-        f.gctx->build_attn_mha(q, k, v, nullptr, mask, nullptr, nullptr, 0, 0.15f, 0);
+        f.gctx->build_attn_mha(q, k, v, mask, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0.15f, 0);
 
         expect(f.count_op(GGML_OP_FLASH_ATTN_EXT) == 1, true, "FA requested + eligible node builds FLASH_ATTN_EXT");
         expect(f.count_op(GGML_OP_SOFT_MAX) == 0, true, "FA path has no dense soft_max");
         expect(count_warns(needle) == before, true, "eligible node emits no warn");
     }
 
-    // case 3: FA off, kq_b node -> dense, no warn (nothing was requested)
+    // case 3: FA off, bias node -> dense, no warn (nothing was requested)
     {
         graph_fixture f(false);
         ggml_tensor *q, *k, *v, *mask;
-        f.build_tensors(q, k, v, mask, false);
+        f.build_tensors(q, k, v, mask);
 
         const int before = count_warns(needle);
-        f.gctx->build_attn_mha(q, k, v, f.new_kq_b(), mask, nullptr, nullptr, 0, 0.15f, 0);
+        f.gctx->build_attn_mha(q, k, v, mask, nullptr, f.new_kq_b(), nullptr, nullptr, nullptr, 0, 0.15f, 0);
 
         expect(count_warns(needle) == before, true, "FA off + dense node emits no warn");
         expect(f.count_op(GGML_OP_SOFT_MAX) >= 1, true, "FA off builds the dense soft_max path");
@@ -252,10 +304,10 @@ int main(void) {
     {
         graph_fixture f(true);
         ggml_tensor *q, *k, *v, *mask;
-        f.build_tensors(q, k, v, mask, true);
+        f.build_tensors(q, k, v, mask);
 
         const int before = count_warns(needle);
-        f.gctx->build_attn_mha(q, k, v, f.new_kq_b(), mask, nullptr, nullptr, 0, 0.15f, 1);
+        f.gctx->build_attn_mha(q, k, v, mask, nullptr, f.new_kq_b(), nullptr, nullptr, nullptr, 0, 0.15f, 1);
 
         expect(count_warns(needle) == before, true, "warn latches after the first decline");
     }
@@ -274,22 +326,22 @@ int main(void) {
 
         graph_fixture f(true);
         ggml_tensor *q, *k, *v, *mask;
-        f.build_tensors(q, k, v, mask, true);
+        f.build_tensors(q, k, v, mask);
 
         ggml_context * ctx = f.res.get_ctx();
         ggml_tensor * kpos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 64); // k rows post-permute = n_kv
         ggml_tensor * qpos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);  // q rows post-permute = n_tokens
 
         const int before = count_warns("posmask declined");
-        ggml_tensor * cur = f.gctx->build_attn_mha(q, k, v, nullptr, mask, nullptr, nullptr, 0, 0.15f, 0,
-                kpos, qpos, 0, &reject_dev);
+        ggml_tensor * cur = f.gctx->build_attn_mha(q, k, v, mask, nullptr, nullptr, nullptr, nullptr, nullptr,
+                0, 0.15f, 0, kpos, qpos, 0, &reject_dev);
 
         // the function returns the 2D reshape on top of the FA node
         ggml_tensor * fa = cur->src[0];
 
         expect(fa->op == GGML_OP_FLASH_ATTN_EXT, true, "C3b decline still keeps the FA op (dense-mask form)");
         expect(fa->src[3] == mask, true, "C3b decline restores the dense mask on the node");
-        expect(fa->src[6] == nullptr, true, "C3b decline clears the kpos link");
+        expect(fa->src[8] == nullptr, true, "C3b decline clears the kpos link");
         expect(count_warns("posmask declined") == before + 1, true, "C3b decline emits its warn once");
     }
 
@@ -319,11 +371,11 @@ int main(void) {
     // fires on them at eval time). CPU-only: this tree supports FA on CPU.
     {
         auto fa_activation_probe = [] {
-            struct probe_state { int n_fa = 0; };
-            probe_state st;
+            struct probe_state { int n_fa = 0; } st;
 
             gguf_context_ptr gguf(gguf_init_empty());
-            llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+
+            kv_writer ms(LLM_ARCH_LLAMA, gguf.get());
 
             const uint32_t n_vocab = 128, n_embd = 256, n_head = 2, n_ff = 384, n_layer = 2, n_ctx = 128;
             const uint32_t n_embd_head = n_embd / n_head;
