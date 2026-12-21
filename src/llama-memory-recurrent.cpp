@@ -331,9 +331,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     return true;
                 }
                 const llama_pos rollback = cell.pos - (p0 - 1);
-                // pending rollback is single-use
-                const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                // a pending rollback can be extended while it is still armed (no decode consumed
+                // it, the snapshot planes are unchanged); it cannot be made shallower, the state
+                // already moved and cannot advance without a decode
+                const uint32_t pending = rs_idx[seq_id];
+                if (pending <= (uint32_t) rollback && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
                     if (rpl) {
                         // ARC-LAB replay: only the tokens that left a record can be rolled back
                         if ((uint32_t) rollback > rpl_n[seq_id]) {

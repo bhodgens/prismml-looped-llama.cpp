@@ -3342,6 +3342,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
                 const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
 
+                // rows at or after p_first are the rejected/replayed tail the incoming batch
+                // re-decodes; a partial acceptance leaves them behind (the server's pre-draft crop
+                // cuts at the target's pos_max, which already covers them). Drop them, or the
+                // M-RoPE X < Y batch check fails on every round (llama_process -1, tau 0).
+                if (pos_max >= p_first) {
+                    llama_memory_seq_rm(mem_dft, seq_id, p_first, -1);
+                }
+
                 bool stale = p_first == 0 || pos_max < p_first - 1;
                 if (!stale) {
                     const float * ph = pending_h[seq_id].data();
@@ -3733,6 +3741,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            // the verify catch-up in process() fills the draft region (positions >= the next
+            // anchor) with rows the target then partially rejects; a fresh draft round must
+            // start from a clean draft region, like the chain_heads reset below. Shared memory
+            // (Gemma4) drafts on the target's cache - there the rows must stay.
+            if (!is_mem_shared && !chain_heads) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
             }
 
             n_drafting++;
