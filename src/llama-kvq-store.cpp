@@ -2417,10 +2417,12 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                 }
             }
             if (ad.on && ad.bms_gate) {
-                // BMS gating (issue #82 item 2): K-only, skip when the fit is
-                // fine (the V1 gain split covers V means; the +0.254 b/v cost
-                // only pays where the frob says the coder needs the mean)
-                (is_v == 0 && frob > ad.frob_thresh ? n_bms_on : n_bms_off).fetch_add(1, std::memory_order_relaxed);
+                // BMS gating (issue #82 item 2) via kvq_adaptive_bms: V never
+                // gets BMS (the --bms-v 0 ruling), K only when the frob says
+                // the unit needs the mean and the budget has a slot - the same
+                // trigger conditions the re-fit uses, one decision, no drift
+                (kvq_adaptive_bms(is_v, frob, ad, refit_left.load(std::memory_order_relaxed))
+                    ? n_bms_on : n_bms_off).fetch_add(1, std::memory_order_relaxed);
             }
             if (prof) {
                 for (int i = 0; i < 6; i++) {

@@ -89,7 +89,7 @@ int main() {
             uint8_t * tab_row = pool.tab_ptr(ch, 0) + (size_t) (2*g + is_v)*TAB_SLOT;
             const size_t row_b = (size_t) (is_v ? nwv_row : nwk)*sizeof(int32_t);
             uint8_t * dst = (is_v ? pool.vc_ptr(ch, 0) : pool.kc_ptr(ch, 0)) + (size_t) g*C*row_b;
-            float frob = 0.0f;
+            double frob = 0.0;
             const bool want_gate = ad.on && ad.frob_thresh > 0.0f && rate < 1.0f;
             const float thr = (want_gate && budget_left > 0) ? ad.frob_thresh : 0.0f;
             if (!llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(ch, 0),
@@ -123,13 +123,31 @@ EOF
 
 # ggml libs: prefer the build dir, fall back to a sibling checkout build
 GGML_DIR="$BUILD"
-if [ ! -f "$GGML_DIR/bin/libggml-base.0.27.0.dylib" ] && [ ! -f "$GGML_DIR/bin/libggml-base.so" ]; then
+if [ ! -f "$GGML_DIR/bin/libggml-base.0.27.0.dylib" ] && [ ! -f "$GGML_DIR/bin/libggml-base.so" ] \
+   && [ ! -f "$GGML_DIR/bin/libggml-base.dylib" ]; then
     GGML_DIR="$SRC/../build" # the main checkout's build
 fi
 
+# link only the ggml pieces the build actually produced (newer builds ship
+# libggml-base/cpu/metal without the umbrella libggml)
+GGML_LIBS="-lggml-base"
+[ -f "$GGML_DIR/bin/libggml.dylib" ] || [ -f "$GGML_DIR/bin/libggml.so" ] && GGML_LIBS="-lggml $GGML_LIBS"
+[ -f "$GGML_DIR/bin/libggml-cpu.dylib" ] || [ -f "$GGML_DIR/bin/libggml-cpu.so" ] && GGML_LIBS="$GGML_LIBS -lggml-cpu"
+[ -f "$GGML_DIR/bin/libggml-metal.dylib" ] || [ -f "$GGML_DIR/bin/libggml-metal.so" ] && GGML_LIBS="$GGML_LIBS -lggml-metal"
+
+# llama-common: some host toolchains mis-parse -llama-common (search
+# 'lama-common'), link the dylib by path instead
+COMMON_LIB=""
+if [ -f "$GGML_DIR/bin/libllama-common.dylib" ]; then
+    COMMON_LIB="$GGML_DIR/bin/libllama-common.dylib"
+elif [ -f "$GGML_DIR/bin/libllama-common.so" ]; then
+    COMMON_LIB="$GGML_DIR/bin/libllama-common.so"
+fi
+[ -n "$COMMON_LIB" ] || { echo "libllama-common not found in $GGML_DIR/bin" >&2; exit 2; }
+
 c++ -std=c++17 -O2 -DNDEBUG -I "$SRC/include" -I "$SRC/ggml/include" -I "$SRC/src" -I "$SRC/tests" \
     "$TD/cell.cpp" "$SRC/src/llama-kvq-pool.cpp" "$SRC/src/llama-kvq-codec.cpp" \
-    -o "$TD/cell" -L "$GGML_DIR/bin" -lggml -lggml-base -lllama-common \
+    -o "$TD/cell" -L "$GGML_DIR/bin" $GGML_LIBS "$COMMON_LIB" \
     -Wl,-rpath,"$GGML_DIR/bin" 2> "$TD/cc.log" || { cat "$TD/cc.log" >&2; exit 2; }
 
 {

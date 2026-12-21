@@ -1424,6 +1424,192 @@ static void test_adaptive_bits() {
             CHECK(nwv_row == (bits_v*D + 31)/32 + 1, "V row width accounts the gain word exactly");
         }
     }
+
+    // g) sub-base allocation arithmetic (issue #82 prerequisite: the schedule
+    //    re-based on sub-base rates per the owner ruling + the #81 no-op
+    //    evidence). The water-fill alloc_bits targets the fractional TOTAL
+    //    round(rate*base*n) and the packing is bit-contiguous, so ANY rate in
+    //    (0, 1] is expressible at any integer base: 0.75 at base 2 over D=64
+    //    lands the bits sum at 96 (= 1.5 words worth, ceil -> 3 words <= 4
+    //    provisioned). Components stay integer bits, max <= 8 (#159).
+    {
+        // rates x bases: (rate, base, expected total = round(rate*base*D))
+        const std::pair<float, int32_t> cells[] = { {0.75f, 2}, {0.5f, 2}, {0.25f, 2},
+            {0.5f, 1}, {0.75f, 1} };
+        for (const auto & cell : cells) {
+            // fit directly with the scheduled rate semantics (fit_unit takes
+            // the base avg_bits + the rate): reuse page 1's K slot per cell
+            const int32_t base = cell.second;
+            const int32_t nwkc = (base*D + 31)/32;
+            double fr = -1.0;
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                        nwkc, nwv_row, (float) base, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                        nullptr, cell.first, 0.0f, &fr),
+                    "sub-base cell fit runs");
+            const float * aux = (const float *) (pool.tab_ptr(1, 0) + (size_t) D*D);
+            int32_t sum = 0, mx = 0;
+            for (int c = 0; c < D; ++c) {
+                sum += (int32_t) aux[2*D + c];
+                mx  = std::max(mx, (int32_t) aux[2*D + c]);
+            }
+            const int32_t want = (int32_t) std::nearbyint((double) cell.first*base*D);
+            CHECK(sum == want, "rate x base bits sum lands at round(rate*base*D)");
+            CHECK(mx <= 8, "sub-base cell inside the #159 aux-bits guard");
+            CHECK((sum + 31)/32 <= nwkc, "sub-base cell inside the provisioned words");
+        }
+        // frob monotone in the sub-base rate at a fixed base: 1.0 < 0.75 < 0.5
+        double fr10 = -1, fr075 = -1, fr05 = -1;
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk, nwv_row, (float) bits_k, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 1.0f, 0.0f, &fr10), "rate 1.0 fit runs");
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk, nwv_row, (float) bits_k, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 0.75f, 0.0f, &fr075), "rate 0.75 fit runs");
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk, nwv_row, (float) bits_k, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 0.5f, 0.0f, &fr05), "rate 0.5 fit runs");
+        CHECK(fr10 < fr075 && fr075 < fr05,
+                "frob monotone decreasing in the sub-base rate (1.0 < 0.75 < 0.5)");
+    }
+
+    // h) L2 re-fit at +1 bit over the SCHEDULED rate (issue #82 item 1, the
+    //    #81 no-op resolution: above the BASE the word cap binds, so the
+    //    re-fit ceiling is the base bits; from a sub-base schedule the re-fit
+    //    is a +bits climb). A unit scheduled at 0.5 with a threshold BELOW its
+    //    frob re-fits ONCE to the base budget; a second trigger attempt in the
+    //    same call must not over-spend (one re-fit, word cap as ceiling).
+    {
+        double fr_sched = -1.0;
+        CHECK(fit(2, 0.5f, 0.0f, &fr_sched), "scheduled 0.5 fit with frob readout");
+        // re-fit with a threshold strictly between the scheduled frob and the
+        // base frob: the trigger fires, lands at base, and the post-refit frob
+        // must land at or below the SCHEDULED frob (the re-fit is a bits climb,
+        // once - the base fit may still exceed a very tight threshold, which is
+        // the ceiling case, not a loop)
+        double fr_refit = -1.0;
+        CHECK(fit(2, 0.5f, fr_sched*0.75f, &fr_refit), "re-fit runs");
+        CHECK(fr_refit < fr_sched, "post-refit frob below the scheduled frob (one re-fit, no loop)");
+        const float * aux = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
+        int32_t sum = 0;
+        for (int c = 0; c < D; ++c) {
+            sum += (int32_t) aux[2*D + c];
+        }
+        CHECK(sum == bits_k*D, "re-fit lands exactly at the base bits budget (the +1-bit ceiling)");
+        CHECK(sum <= nwk*32, "re-fit inside the provisioned words (word cap respected)");
+        // at a COARSER base the ceiling leaves room: base 1, rate 0.5, re-fit
+        // restores the base-1 budget (the same ceiling semantics, no #159 trip)
+        {
+            const int32_t base1 = 1;
+            const int32_t nwk1 = (base1*D + 31)/32;
+            double fr1s = -1.0, fr1r = -1.0;
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(0, 0), 0, 0, C, D, ROW,
+                        nwk1, nwv_row, (float) base1, pool.tab_ptr(0, 0), pool.kc_ptr(0, 0),
+                        nullptr, 0.5f, 0.0f, &fr1s), "base-1 scheduled fit runs");
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(0, 0), 0, 0, C, D, ROW,
+                        nwk1, nwv_row, (float) base1, pool.tab_ptr(0, 0), pool.kc_ptr(0, 0),
+                        nullptr, 0.5f, fr1s*0.5f, &fr1r), "base-1 re-fit runs");
+            const float * aux1 = (const float *) (pool.tab_ptr(0, 0) + (size_t) D*D);
+            int32_t sum1 = 0, mx1 = 0;
+            for (int c = 0; c < D; ++c) {
+                sum1 += (int32_t) aux1[2*D + c];
+                mx1  = std::max(mx1, (int32_t) aux1[2*D + c]);
+            }
+            CHECK(sum1 == base1*D, "base-1 re-fit restores the base budget (bits climb at a coarser base)");
+            CHECK(mx1 <= 8, "base-1 re-fit inside the #159 guard");
+        }
+    }
+
+    // i) BMS gating matrix (issue #82 item 2, the #27 reconciliation):
+    //    kvq_adaptive_bms encodes V-never (hard, --bms-v 0) and K-only when
+    //    frob > thresh AND budget has a slot AND the gate knob is set
+    {
+        llama_kvq_store::kvq_adaptive_cfg cfg;
+        // gate off: nothing fires, K or V, any frob
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(0, 9.0f, cfg, 0), "gate off: K never gets BMS");
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(1, 9.0f, cfg, 0), "gate off: V never gets BMS");
+        // gate on, threshold armed: K above threshold with budget fires
+        cfg.bms_gate = true;
+        cfg.frob_thresh = 0.3f;
+        cfg.refit_budget = 2;
+        CHECK(llama_kvq_store::kvq_adaptive_bms(0, 0.4f, cfg, 0), "gate on: K above threshold fires");
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(0, 0.2f, cfg, 0), "gate on: K below threshold skipped");
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(1, 9.0f, cfg, 0), "gate on: V NEVER fires (--bms-v 0 hard)");
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(0, 0.4f, cfg, 2), "gate on: K above threshold but budget exhausted skipped");
+        CHECK(llama_kvq_store::kvq_adaptive_bms(0, 0.4f, cfg, 1), "gate on: K above threshold, budget has a slot, fires");
+        // threshold unset: the gate is inert even with the knob set
+        cfg.frob_thresh = 0.0f;
+        CHECK(!llama_kvq_store::kvq_adaptive_bms(0, 9.0f, cfg, 0), "gate on but thresh 0: inert");
+        // BMS and re-fit share one trigger: identical (frob, budget) states
+        // give identical decisions - the #27 semantics (gate == re-fit trigger)
+        cfg.frob_thresh = 0.3f;
+        for (int32_t b = 0; b <= 3; ++b) {
+            for (float f : {0.1f, 0.5f}) {
+                CHECK(llama_kvq_store::kvq_adaptive_bms(0, f, cfg, b)
+                        == llama_kvq_store::kvq_adaptive_refit(f, cfg, b),
+                        "BMS gate == re-fit trigger on K (one decision, no drift)");
+            }
+        }
+    }
+
+    // j) kill-switch precedence matrix (issue #82 flags): ADAPTIVE=0 wins over
+    //    everything; ADAPTIVE=1 arms L2 regardless of BITS; BITS=1 keeps L2
+    //    knobs off even with the BMS gate env present
+    {
+        std::map<std::string, std::string> saved;
+        for (const char * k : {"LLAMA_KVQ_ADAPTIVE", "LLAMA_KVQ_ADAPTIVE_BITS", "LLAMA_KVQ_FROB_THRESH",
+                "LLAMA_KVQ_FROB_BUDGET", "LLAMA_KVQ_BMS_GATE"}) {
+            const char * v = getenv(k);
+            if (v) {
+                saved[k] = v;
+                unsetenv(k);
+            }
+        }
+        auto restore = [&]() {
+            for (const auto & kv : saved) {
+                setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+        };
+        auto with_env = [&](const std::vector<std::pair<const char *, const char *>> & kvps) {
+            // the legs are not overlays: clear the knob set first, then set
+            for (const char * k : {"LLAMA_KVQ_ADAPTIVE", "LLAMA_KVQ_ADAPTIVE_BITS", "LLAMA_KVQ_FROB_THRESH",
+                    "LLAMA_KVQ_FROB_BUDGET", "LLAMA_KVQ_BMS_GATE"}) {
+                unsetenv(k);
+            }
+            for (const auto & kvp : kvps) {
+                setenv(kvp.first, kvp.second, 1);
+            }
+        };
+        with_env({{"LLAMA_KVQ_ADAPTIVE", "0"}, {"LLAMA_KVQ_ADAPTIVE_BITS", "2"},
+                  {"LLAMA_KVQ_FROB_THRESH", "0.3"}, {"LLAMA_KVQ_FROB_BUDGET", "5"},
+                  {"LLAMA_KVQ_BMS_GATE", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(!c.on && c.level == 0 && c.frob_thresh == 0.0f && !c.bms_gate,
+                    "kill switch ADAPTIVE=0 wins over BITS=2 + armed L2 knobs");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE", "1"}, {"LLAMA_KVQ_ADAPTIVE_BITS", "0"},
+                  {"LLAMA_KVQ_FROB_THRESH", "0.3"}, {"LLAMA_KVQ_BMS_GATE", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 2 && c.frob_thresh == 0.3f && c.bms_gate,
+                    "legacy ADAPTIVE=1 arms L2 despite BITS=0");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "2"}, {"LLAMA_KVQ_FROB_THRESH", "0.3"},
+                  {"LLAMA_KVQ_FROB_BUDGET", "9"}, {"LLAMA_KVQ_BMS_GATE", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 2 && c.frob_thresh == 0.3f && c.refit_budget == 9 && c.bms_gate,
+                    "BITS=2 arms the full L2 knob set");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}, {"LLAMA_KVQ_FROB_THRESH", "0.3"},
+                  {"LLAMA_KVQ_BMS_GATE", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 1 && c.frob_thresh == 0.0f && !c.bms_gate,
+                    "BITS=1 (L1-only): L2 knobs inert, BMS gate env ignored");
+        }
+        restore();
+    }
 }
 
 int main() {
