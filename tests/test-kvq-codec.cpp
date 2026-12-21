@@ -31,6 +31,11 @@
 #include <random>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 static int g_fail = 0;
 static int g_case = 0;
 static int g_pass = 0;
@@ -593,6 +598,55 @@ static void test_alloc_bits(const char * name) {
     case_end(ok);
 }
 
+// gh #159: the guard must fire for an out-of-range config. The abort happens in
+// a forked child so the suite itself survives: a child that fits with max_bits
+// above the 8 the CUDA permute sorts can walk must die on the assertion, and
+// the parent checks the exit signal plus the message naming the config.
+static void test_auxbits_guard_fires(const char * name) {
+    case_start(name);
+    bool ok = true;
+    // the in-range control: the default max_bits = 8 fit packs and fits fine
+    {
+        llama_kvq_table t;
+        t.n = 4;
+        t.bits.assign(4, 8); // the clamp edge, exactly what the kernels accept
+        t.step.assign(4, 0.5f);
+        t.mu.assign(4, 0.0f);
+        t.inv.assign((size_t) 4*4, 0.0f);
+        std::vector<int8_t> inv((size_t) 4*4, 0);
+        std::vector<float> aux((size_t) 3*4, 0.0f);
+        llama_kvq_pack_table(t, inv.data(), aux.data());
+        for (int c = 0; c < 4; c++) {
+            CHECK(aux[2*4 + c] == 8.0f, "control: bits 8 packs into the aux plane");
+        }
+    }
+#if defined(_WIN32)
+    CHECK(false, "guard-fires child probe needs fork (not on Windows)");
+#else
+    fflush(stdout); // do not carry buffered parent output into the child
+    const pid_t pid = fork();
+    if (pid == 0) {
+        // child: the failing shape of gh #159 - a producer raises max_bits
+        // above 8. alloc_bits must refuse at the entry assert, never emit
+        // a 9-bit component the CUDA permute sorts cannot place.
+        llama_kvq_table t;
+        t.n = 8;
+        t.il = 3;
+        t.head = 2;
+        t.is_v = true;
+        std::vector<double> var(8, 1.0); // uniform: every component saturates max_bits
+        t.bits = llama_kvq_alloc_bits(var, 9.0f, 9); // must abort here
+        fprintf(stderr, "UNREACHED: alloc_bits accepted max_bits 9, bits[0] = %d\n", (int) t.bits[0]);
+        _exit(0); // unreachable if the guard fires
+    }
+    int wstatus = -1;
+    waitpid(pid, &wstatus, 0);
+    const bool died = WIFSIGNALED(wstatus) && (WTERMSIG(wstatus) == SIGABRT || WTERMSIG(wstatus) == SIGTRAP);
+    CHECK(died, "guard: a max_bits 9 alloc aborts in the child (SIGABRT/SIGTRAP)");
+#endif
+    case_end(ok);
+}
+
 int main(void) {
     printf("== kvq codec gate (leaf 00T, F1-F3) ==\n");
     test_c1_present("F1 C1 op API present + callable");
@@ -605,6 +659,7 @@ int main(void) {
     test_gram     ("F3 C3 gram symmetric/PSD/naive");
     test_eigh     ("F3 C3 eigh reconstruction");
     test_alloc_bits("F3 C3 alloc_bits water-filling");
+    test_auxbits_guard_fires("F3 C3 aux bits above 8 refused at pack time (gh #159)");
     printf("\ncases: %d, passed: %d, failed: %d\n", g_case, g_pass, g_case - g_pass);
     return (g_case - g_pass) == 0 ? 0 : 1;
 }
