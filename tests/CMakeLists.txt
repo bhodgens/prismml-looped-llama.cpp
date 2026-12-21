@@ -702,6 +702,12 @@ llama_build_and_test(test-kvq-autobits-e2e.cpp ../src/llama-kvq-pool.cpp
     LABEL kvq LINK llama-common)
 target_include_directories(test-kvq-autobits-e2e PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# gh #121b: the LLAMA_KVQ_SCAN_FORCE_MMA dispatch predicate pins (CPU-only, no CUDA;
+# mirrors the kvq_scan_force_mma_ready_cc gate arithmetic of the Ampere tile scan)
+llama_build_and_test(test-kvq-scan-mma-dispatch.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-scan-mma-dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)

@@ -73,6 +73,8 @@ static __device__ __forceinline__ void kvq_commit_group() {
 }
 #endif // AMPERE_MMA_AVAILABLE
 
+#include "kvq-attn-ampere-tile-scan.cuh" // gh #121b: the Ampere tile resident scan (LLAMA_KVQ_SCAN_FORCE_MMA)
+
 // HIP port state (plans/kvq leaf 06):
 //  - AMPERE_MMA_AVAILABLE never opens under HIP (common.cuh:326), so the three kernels below
 //    (kvq_coarse, kvq_precise, kvq_precise_m) compile to NO_DEVICE_CODE stubs on AMD: this
@@ -1312,8 +1314,17 @@ static void kvq_launch(const kvq_args & a, const bool attn, const bool score, co
         // q8_0 resident rows: 256 rows per block (RTX 5090, 8192 slots: 31 + 7 us of kvq_precise_m + kvq_final per call at 48 columns
         // against 51 + 17 us with one partial per 64 rows), another summation order than kvq_precise
         if (a.n_rblk > 0) {
-            kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>(kvq_precise_smem<KVQ_D>(N));
-            kvq_precise_m<KVQ_D, N, 8, true, MS><<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), side>>>(a, src_res, a.n_cblk, KVQ_RROWS);
+            // gh #121b: a tile-carrying call with LLAMA_KVQ_SCAN_FORCE_MMA=1 swaps the resident scan
+            // to the Ampere tile kernel (the #67 port's algorithm on the mma seam); identical
+            // partial slots, everything else (tail, coarse, score) unchanged
+            if (a.tk16 != nullptr && kvq_scan_force_mma_enabled()) {
+                kvq_set_smem<kvq_resident_tile_mma<KVQ_D, N, 8, true, MS>>(kvq_tile_scan_smem<KVQ_D>(N));
+                kvq_resident_tile_mma<KVQ_D, N, 8, true, MS><<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_tile_scan_smem<KVQ_D>(N), side>>>(
+                        a, (const ggml_fp16_t *) a.tk16, (const ggml_fp16_t *) a.tv16, a.n_cblk, KVQ_RROWS);
+            } else {
+                kvq_set_smem<kvq_precise_m<KVQ_D, N, 8, true, MS>>(kvq_precise_smem<KVQ_D>(N));
+                kvq_precise_m<KVQ_D, N, 8, true, MS><<<dim3(a.n_rblk, a.G, a.S), KVQ_NTHREADS*(N/8), kvq_precise_smem<KVQ_D>(N), side>>>(a, src_res, a.n_cblk, KVQ_RROWS);
+            }
         }
         kvq_launch_precise<KVQ_D, N, true, MS>(a, src_tail, a.n_cblk + a.n_rblk, a.n_tblk, side);
     } else {
