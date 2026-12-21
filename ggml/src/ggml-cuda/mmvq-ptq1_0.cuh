@@ -361,13 +361,16 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
 // appended (int4-aligned; the partials block is rounded up to a whole int4 first).
 // Guard and launcher both call this so a shape that would exceed smpb falls back to the generic kernel.
 static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int ncols_dst, const int nrows_x,
-        const int rows_per_item, const bool has_gate) {
+        const int rows_per_item, const bool has_gate, const int plane_stride) {
     const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item);
     size_t bytes = (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
     if (ptq1_0_pt_hoist_enabled()) {
         // pad the partials region to an int4 boundary so the staged planes are 16B-aligned
         const size_t partials = (bytes + sizeof(int4) - 1) & ~(sizeof(int4) - 1);
-        bytes = partials + (size_t) ncols_dst * PTQ1_0_PT_HOIST_TB * PTQ1_0_PT_PLANES * sizeof(int4);
+        // staged mirror is plane-major with the same plane stride the dot indexes
+        // (plane_stride int4s); the staged window block s sits at + s and block_dot gets
+        // the window-local block index, so the staged words are the identical int4s
+        bytes = partials + (size_t) ncols_dst * PTQ1_0_PT_PLANES * plane_stride * PTQ1_0_PT_HOIST_TB * sizeof(int4);
     }
     return bytes;
 }
@@ -379,7 +382,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
         float * dst_,
         const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int rows_per_cta, const uint3 bpr_fd, const uint3 rpc_fd, const bool invariant,
-        const char * pf_ptr, const int pf_lines_per_cta, const int pf_ctas) {
+        const char * pf_ptr, const int pf_lines_per_cta, const int pf_ctas, const bool hoist_env) {
     // GGML_CUDA_RESTRICT stays off the formal parameters: cudafe's host stub drops __restrict
     // from the explicit specialization and MSVC/GCC then reject it (C2912 / "does not match
     // any template declaration") when compiling sm_90/sm_120. Same pattern as mul_mat_vec_q.
@@ -417,12 +420,12 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
     const int groups = rows_per_cta / ROWS;
     const int tb     = min(PTQ1_0_PT_HOIST_TB, bpr);
     const int nwin   = (bpr + tb - 1) / tb;
-    const bool hoist = ptq1_0_pt_hoist_enabled() && tb > 0 && groups > 1;
+    const bool hoist = hoist_env && tb > 0 && groups > 1;
     [[maybe_unused]] int4 * hs[PTQ1_0_PT_MAX_COLS];
     if (hoist) {
         size_t base = ((size_t) ncols*rows_per_cta*bprp*(has_gate ? 2 : 1) * sizeof(float) + sizeof(int4) - 1) & ~(sizeof(int4) - 1);
         for (int j = 0; j < ncols; ++j) {
-            hs[j] = (int4 *) ((char *) partials + base) + j * tb * PTQ1_0_PT_PLANES;
+            hs[j] = (int4 *) ((char *) partials + base) + j * PTQ1_0_PT_PLANES * nblk * tb;
         }
     }
 
@@ -434,7 +437,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                 const int p = w % PTQ1_0_PT_PLANES;
                 const int j = (w / PTQ1_0_PT_PLANES) % ncols;
                 const int s = w / (PTQ1_0_PT_PLANES*ncols);
-                hs[j][s*PTQ1_0_PT_PLANES + p] = *((const int4 *) ycol[j] + p*nblk + kb0 + s);
+                hs[j][p*nblk + s] = *((const int4 *) ycol[j] + p*nblk + kb0 + s);
             }
             __syncthreads();
             for (int item = tid; item < groups*tw; item += PTQ1_0_PT_THREADS) {
@@ -451,10 +454,10 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                 const char * ys[ncols];
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
-                    ys[j] = (const char *) (hs[j] + wo);
+                    ys[j] = (const char *) hs[j];
                 }
                 float dots[ncols][ROWS];
-                ptq1_0_pt_block_dot<ncols, ROWS>(bq, ys, kbx, nblk, dots);
+                ptq1_0_pt_block_dot<ncols, ROWS>(bq, ys, wo, nblk, dots);
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
 #pragma unroll
@@ -470,7 +473,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                         r = r < n_rows_cta ? r : n_rows_cta - 1;
                         bg[i] = (const block_ptq1_0 *) fusion.gate + (int64_t) (row0 + r)*stride_row_x + kbx;
                     }
-                    ptq1_0_pt_block_dot<ncols, ROWS>(bg, ys, kbx, nblk, dots);
+                    ptq1_0_pt_block_dot<ncols, ROWS>(bg, ys, wo, nblk, dots);
 #pragma unroll
                     for (int j = 0; j < ncols; ++j) {
 #pragma unroll
@@ -662,6 +665,7 @@ static void mul_mat_vec_ptq1_0_pt_launch(
         const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         cudaStream_t stream) {
     const int bpr = ncols_x / QK_PTQ1_0;
+    const int nblk = ptq1_0_pt_nblk(ncols_x);  // plane stride of the PT layout
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_gate   = fusion.gate != nullptr;
 
@@ -671,7 +675,7 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     const dim3 block_nums((nrows_x + rows_per_cta - 1) / rows_per_cta, 1, 1);
     const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
 
-    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate);
+    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate, nblk);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
 
     // L2 prefetch of the next mat-vec's weights (hint from the node loop)
@@ -690,7 +694,7 @@ static void mul_mat_vec_ptq1_0_pt_launch(
 #define PTQ1_0_PT_LAUNCH(FUS, GATE)                                                                                      \
     ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt<ncols, ROWS, FUS, GATE>, lp,                                           \
         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, rows_per_cta, bpr_fd, rpc_fd, \
-        ggml_cuda_batch_invariant(), pf_ptr, pf_lines_per_cta, pf_ctas)
+        ggml_cuda_batch_invariant(), pf_ptr, pf_lines_per_cta, pf_ctas, ptq1_0_pt_hoist_enabled())
 
     if (has_fusion) {
         GGML_ASSERT(ncols == 1 && "fusion only supported for ncols_dst=1");
@@ -725,7 +729,7 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
     const int cc = ggml_cuda_info().devices[device].cc;
     const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc);
     const size_t smem = ptq1_0_pt_smem_bytes(ncols_x / QK_PTQ1_0, ncols_dst, nrows_x,
-            rows_per_item, fusion.gate != nullptr);
+            rows_per_item, fusion.gate != nullptr, ptq1_0_pt_nblk(ncols_x));
     if (smem > ggml_cuda_info().devices[device].smpb) {
         return false;
     }
