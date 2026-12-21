@@ -575,6 +575,11 @@ if (Python3_Interpreter_FOUND)
     llama_build_and_test(test-looped-mtp.cpp LABEL behavior ARGS "${LOOPMTP}")
     add_dependencies(test-looped-mtp looped-lora-fixtures)
 
+    # issue #179: drafter slot-reset contract (request B independent of request
+    # A's drafter state) on the same MTP fixture
+    llama_build_and_test(test-spec-slot-contract.cpp LABEL behavior ARGS "${LOOPMTP}")
+    add_dependencies(test-spec-slot-contract looped-lora-fixtures)
+
     # issue #20 (scoped): golden-output harness. Layer 1 = python oracle
     # (make_goldens.py) vs the engine overlay helpers; layer 2 = bit-exact
     # regression pins of the engine on these same fixtures. Goldens live in
