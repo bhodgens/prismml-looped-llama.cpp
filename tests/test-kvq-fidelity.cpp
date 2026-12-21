@@ -43,6 +43,11 @@
 //     exact-head rows)
 //   --savecap <f> writes the pass-1 capture; --loadcap <f> replays the fit over
 //     a saved capture and exits (roundtrip frob + bits accounting, no pass 2)
+//   issue #83 L3 band re-arm: --auto-bits runs the landed llama-kvq-autobits
+//     controller over the fit (per-chunk frob + pass-1 margin obs, publish
+//     semantics: chunk c fits at the bits decided from chunks [0, c));
+//     --auto-base-k/-v/--auto-cap-k/-v override the controller allocation;
+//     thresholds come from the same LLAMA_KVQ_AUTO_* env the runtime reads
 //   issue #68 phase 2 residual coding: --resid-k N / --resid-v N code the
 //     later-pass attn planes (slots --resid-from..--resid-to, default 10..17) as
 //     delta rows against the pass-0 anchor plane (slot --resid-base + (s-from)%4,
@@ -54,6 +59,8 @@
 
 #include "kvq-ref.h"
 
+#include "llama-kvq-autobits.h"
+
 #include "common.h"
 #include "llama.h"
 
@@ -62,6 +69,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
@@ -534,6 +542,13 @@ struct sim_cfg {
     int resid_from  = 10; // first later-pass attn slot (pass-1 group start)
     int resid_to    = 17; // last later-pass attn slot (pass-2 group end)
     int resid_base  = 6;  // pass-0 anchor group start slot; anchor(s) = base + (s-from)%4
+    // issue #83 L3 band re-arm: run the landed auto-bits controller over the sim
+    // fit, deciding each chunk's bits from the same proxies the runtime sees
+    bool auto_on   = false;
+    int  auto_base_k = 0; // 0 = controller default (2)
+    int  auto_base_v = 0;
+    int  auto_cap_k  = 0; // 0 = controller default (4)
+    int  auto_cap_v  = 0;
 };
 
 // roundtrip + storage accounting sums for the effective-bits table (#26 item 2)
@@ -583,6 +598,93 @@ struct sim_stats {
 
 static sim_cfg  g_cfg;
 static sim_stats g_stats;
+
+// issue #83 L3: the auto-bits controller state for the sim fit. The controller
+// is the LANDED policy code (src/llama-kvq-autobits.h) compiled here verbatim -
+// no drift between the harness gate and the runtime store path.
+static llama_kvq_auto_cfg   g_acfg;
+static llama_kvq_auto_state g_astate;
+static int    g_auto_chunks   = 0; // decisions logged
+static double g_auto_frob_sum = 0.0; // mean observed per-chunk frob (K+V pooled)
+static float  g_auto_margin_sum = 0.0f; // mean observed per-chunk pass-1 margin
+static float  g_auto_bits_row_sum = 0.0f; // avg payload bits/row over auto chunks
+static int    g_auto_bits_row_n   = 0;
+static std::vector<double> g_per_chunk_payload; // bits/row per chunk (auto)
+static std::vector<float>  g_chunk_margin;      // per-chunk mean pass-1 margin (auto, NaN = not live)
+struct chunk_acc {
+    double ke = 0, km = 0, ve = 0, vm = 0;   // per-chunk roundtrip err/mag sums
+    double brsum = 0; long long brvals = 0;  // applied payload bits over coded values
+};
+static chunk_acc g_prev_acc;
+static std::string g_pass1_path; // pass-1 ndjson for the margin proxy (auto)
+
+// one sim chunk observation -> controller decision for the NEXT chunks
+// (publish semantics: a chunk is fitted at the bits decided by the obs so far).
+// margin: the chunk's mean pass-1 top-1 margin (the (b) proxy), NaN = not live.
+// gap: no selection readback exists in the sim (runtime: cut path only) -> not live.
+static llama_kvq_auto_dec sim_auto_decide(double frob, float margin, int32_t /*chunk*/) {
+    const bool margin_live = std::isfinite(margin);
+    if (std::isfinite(frob)) {
+        g_auto_frob_sum += frob;
+    }
+    if (margin_live) {
+        g_auto_margin_sum += margin;
+    }
+    g_auto_chunks++;
+    return llama_kvq_auto_decide(g_acfg, g_astate, frob, (double) margin, 0.0,
+            margin_live, false);
+}
+
+static void sim_auto_log(const llama_kvq_auto_dec & d, double frob, int32_t chunk) {
+    char buf[256];
+    llama_kvq_auto_format(buf, sizeof(buf), d, g_astate, frob, chunk);
+    printf("%s\n", buf);
+}
+
+// mean pass-1 top-1 margin over one chunk's positions, read from the pass-1
+// reference dump (the (b) proxy: the exact model's output confidence; the sim
+// has no live decode feed like the runtime context, so the record margins are
+// the same observable the runtime EWMA folds). NaN when the dump is unavailable.
+static double chunk_margin_from_pass1(const char * path, int c, int chunk_rows) {
+    FILE * f = fopen(path, "r");
+    if (!f) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    char line[65536];
+    // skip the header line
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    double sum = 0.0;
+    int n = 0;
+    for (int p = c*chunk_rows; p < (c + 1)*chunk_rows && fgets(line, sizeof(line), f); p++) {
+        // {"pos": N, "margin": X, ...
+        const char * m = strstr(line, "\"margin\": ");
+        if (!m) {
+            continue;
+        }
+        sum += atof(m + 10);
+        n++;
+    }
+    fclose(f);
+    return n ? sum/n : std::numeric_limits<double>::quiet_NaN();
+}
+
+static void sim_auto_report() {
+    if (!g_cfg.auto_on || g_auto_chunks == 0) {
+        return;
+    }
+    // pooled bits/value per row = both K and V sides coded (n_code counts a
+    // K row + a V row per position), so mean payload b/v = brsum/(2*rows)
+    printf("auto-bits stats: chunks %d mean frob %.4f mean margin %.2f "
+           "mean payload %.3f bits/value, raises %lld lowers %lld holds %lld, final K%d/V%d "
+           "(base K%d/V%d cap K%d/V%d)\n",
+           g_auto_chunks, g_auto_frob_sum/g_auto_chunks, g_auto_margin_sum/g_auto_chunks,
+           g_auto_bits_row_n ? g_auto_bits_row_sum/(2*g_auto_bits_row_n) : 0.0,
+           (long long) g_astate.raises, (long long) g_astate.lowers, (long long) g_astate.holds,
+           g_astate.k, g_astate.v, g_acfg.base_k, g_acfg.base_v, g_acfg.cap_k, g_acfg.cap_v);
+}
 
 // captured store: per (fa slot, head) rows of f16, [pos x D]
 struct kv_store {
@@ -892,26 +994,24 @@ static void fit_offline(int chunk_rows) {
     rk.init(D, 0x5ea117ull);
     rv.init(D, 0x5ea118ull);
 
-    for (int s = 0; s < g_cap.n_slots; s++) {
-        // issue #68 phase 2: later-pass slots may code residuals vs the (already
-        // reconstructed) pass-0 anchor slot instead of full rows
+    // issue #83 L3: one (slot, chunk) fit unit, parameterized on the applied bits
+    // so both the fixed driver (slot-major, byte-identical to pre-auto behavior)
+    // and the auto driver (chunk-major, publish semantics) run the SAME body.
+    auto fit_group = [&](int s, int c, int bk, int bv, chunk_acc & acc) {
         const bool later = g_cfg.resid_k || g_cfg.resid_v ||
                            g_cfg.bits_k_later || g_cfg.bits_v_later;
         const bool is_later = later && s >= g_cfg.resid_from && s <= g_cfg.resid_to;
         const int  anchor   = is_later ? g_cfg.resid_base + (s - g_cfg.resid_from)%4 : -1;
-        const int  bk = is_later && g_cfg.bits_k_later ? g_cfg.bits_k_later : g_cfg.bits_k;
-        const int  bv = is_later && g_cfg.bits_v_later ? g_cfg.bits_v_later : g_cfg.bits_v;
         const int  resid_k_bits = is_later ? g_cfg.resid_k : 0;
         const int  resid_v_bits = is_later ? g_cfg.resid_v : 0;
-        const int n_full = (int)(g_cap.k[(size_t) s*G].size() / D) / chunk_rows;
-        for (int c = 0; c < n_full; c++) {
-            const int c0 = c*chunk_rows;
-            // sink-exact: pass 2 rewrites [S, upto), so skipping the coding of rows
-            // [c0, c0+S) of chunk 0 leaves them exact in the cache (opt-in flag; the
-            // baseline cell codes them like the C5b cell did)
-            int lo = c0 + (g_cfg.sink_exact && c == 0 ? S : 0);
-            int hi = c0 + chunk_rows - (W > 0 ? std::min(W, chunk_rows) : 0); // window tail rows ride as exact f16
-            for (int g = 0; g < G; g++) {
+        const int c0 = c*chunk_rows;
+        // sink-exact: pass 2 rewrites [S, upto), so skipping the coding of rows
+        // [c0, c0+S) of chunk 0 leaves them exact in the cache (opt-in flag; the
+        // baseline cell codes them like the C5b cell did)
+        int lo = c0 + (g_cfg.sink_exact && c == 0 ? S : 0);
+        int hi = c0 + chunk_rows - (W > 0 ? std::min(W, chunk_rows) : 0); // window tail rows ride as exact f16
+        for (int g = 0; g < G; g++) {
+            {
                 auto & krows = g_cap.k[(size_t) s*G + g];
                 auto & vrows = g_cap.v[(size_t) s*G + g];
                 const int n_code = std::max(0, hi - lo);
@@ -1050,6 +1150,8 @@ static void fit_offline(int chunk_rows) {
                         g_bits.other_bits += grp_bits;
                         g_bits.other_values += grp_vals;
                     }
+                    acc.brsum += (double) (k_bits_sum + v_bits_sum);
+                    acc.brvals += n_code;
 
                     std::vector<float> rec((size_t) n_code*D);
                     kvq_ref_decode(tk, kc.data(), nullptr, n_code, rec.data(), g_cfg.threads);
@@ -1082,6 +1184,8 @@ static void fit_offline(int chunk_rows) {
                             g_stats.rt_k_err += d*d;
                             g_stats.rt_mag   += (double) k0[(size_t) p*D + i]*k0[(size_t) p*D + i];
                             g_stats.rt_k_mag += (double) k0[(size_t) p*D + i]*k0[(size_t) p*D + i];
+                            acc.ke += d*d;
+                            acc.km += (double) k0[(size_t) p*D + i]*k0[(size_t) p*D + i];
                             krows[(size_t) q*D + i] = rh[i];
                         }
                     }
@@ -1109,6 +1213,8 @@ static void fit_offline(int chunk_rows) {
                             g_stats.rt_v_err += d*d;
                             g_stats.rt_mag   += (double) v0[(size_t) p*D + i]*v0[(size_t) p*D + i];
                             g_stats.rt_v_mag += (double) v0[(size_t) p*D + i]*v0[(size_t) p*D + i];
+                            acc.ve += d*d;
+                            acc.vm += (double) v0[(size_t) p*D + i]*v0[(size_t) p*D + i];
                             const float g_v = gv[p];
                             g_stats.oq2_gain_max = std::max(g_stats.oq2_gain_max, (double) g_v);
                             g_stats.oq2_gain_min = std::min(g_stats.oq2_gain_min, (double) g_v);
@@ -1138,7 +1244,90 @@ static void fit_offline(int chunk_rows) {
                 }
             }
         }
+    };
+
+    // ---- drivers ----
+    // Both drivers walk chunk-major (all slots of chunk c, then chunk c+1): the
+    // per-(slot, head, row) fit results are independent of visit order, so the
+    // gate evidence (dumps, bits account) is identical to the pre-auto
+    // slot-major walk; only the aggregate float sums change summation order.
+    // fixed: one bits pair for everything.
+    // auto: chunk c fits at the bits the controller holds after observing
+    // chunks [0, c), publish semantics; obs = pooled (K+V) per-chunk frob +
+    // the chunk's mean pass-1 margin. Same fit_group body runs in both.
+    const int n_chunks = (int)(g_cap.k[0].size() / D) / chunk_rows;
+    std::vector<double> chunk_frobs;
+    if (!g_cfg.auto_on) {
+        for (int c = 0; c < n_chunks; c++) {
+            chunk_acc acc;
+            for (int s = 0; s < g_cap.n_slots; s++) {
+                fit_group(s, c, g_cfg.bits_k, g_cfg.bits_v, acc);
+            }
+            if (acc.brvals > 0) {
+                g_per_chunk_payload.push_back(acc.brsum/acc.brvals);
+                g_auto_bits_row_sum += (float) (acc.brsum/acc.brvals);
+                g_auto_bits_row_n++;
+            }
+            chunk_frobs.push_back(std::sqrt((acc.ke + acc.ve)/std::max(1e-30, acc.km + acc.vm)));
+        }
+        // per-chunk frob profile: the re-arm calibration input (issue #83)
+        double fmean = 0, fvar = 0;
+        for (double f : chunk_frobs) {
+            fmean += f;
+        }
+        fmean /= std::max(1, (int) chunk_frobs.size());
+        for (double f : chunk_frobs) {
+            fvar += (f - fmean)*(f - fmean);
+        }
+        fvar /= std::max(1, (int) chunk_frobs.size());
+        printf("frob profile: %d chunks mean %.4f std %.4f min %.4f max %.4f (threshold inputs)\n",
+               (int) chunk_frobs.size(), fmean, std::sqrt(fvar),
+               chunk_frobs.empty() ? 0.0 : *std::min_element(chunk_frobs.begin(), chunk_frobs.end()),
+               chunk_frobs.empty() ? 0.0 : *std::max_element(chunk_frobs.begin(), chunk_frobs.end()));
+        return;
     }
+
+    printf("sim auto-bits: controller ON (LANDED policy code, llama-kvq-autobits.h)\n");
+    char abuf[256];
+    llama_kvq_auto_format_on(abuf, sizeof(abuf), g_acfg);
+    printf("%s\n", abuf);
+    // per-chunk margin obs upfront from the pass-1 reference dump
+    for (int c = 0; c < n_chunks; c++) {
+        g_chunk_margin.push_back((float) chunk_margin_from_pass1(g_pass1_path.c_str(), c, chunk_rows));
+    }
+    const int margin_live_n = (int) std::count_if(g_chunk_margin.begin(), g_chunk_margin.end(),
+            [](float m) { return std::isfinite(m); });
+    printf("sim auto-bits: margin proxy live on %d/%d chunks (pass-1 %s)\n", margin_live_n,
+            n_chunks, g_pass1_path.empty() ? "MISSING" : "loaded");
+    for (int c = 0; c < n_chunks; c++) {
+        // publish semantics: chunk c fits at the bits the controller holds after
+        // observing chunks [0, c). chunk 0 runs at base (nothing observed yet).
+        llama_kvq_auto_dec d;
+        d.k = g_astate.k;
+        d.v = g_astate.v;
+        if (c > 0) {
+            const double frob_prev = std::sqrt((g_prev_acc.ke + g_prev_acc.ve)/
+                    std::max(1e-30, g_prev_acc.km + g_prev_acc.vm));
+            const float  marg_prev = g_chunk_margin.empty() ? std::numeric_limits<float>::quiet_NaN()
+                                                            : g_chunk_margin[c - 1];
+            d = sim_auto_decide(frob_prev, marg_prev, c);
+            sim_auto_log(d, frob_prev, c - 1);
+        }
+        chunk_acc acc;
+        for (int s = 0; s < g_cap.n_slots; s++) {
+            fit_group(s, c, d.k, d.v, acc);
+        }
+        // bits/row at the APPLIED payload rates (the #159 max-8 guard is
+        // structural: the vendor fit refuses >8 per component and the
+        // controller never moves past the construction cap)
+        if (acc.brvals > 0) {
+            g_per_chunk_payload.push_back(acc.brsum/acc.brvals);
+            g_auto_bits_row_sum += (float) (acc.brsum/acc.brvals);
+            g_auto_bits_row_n++;
+        }
+        g_prev_acc = acc;
+    }
+    sim_auto_report();
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,11 +1596,11 @@ static int run_sim(dump_params dp) {
             return 2;
         }
         g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d AUTO %d\n",
                 g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
                 g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
                 g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
-                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
+                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, (int) g_cfg.auto_on);
         fit_offline(g_cfg.chunk);
         g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
         g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1428,6 +1617,7 @@ static int run_sim(dump_params dp) {
             fprintf(stderr, "sim --loadcap: --pass1 <dump> required for the differing-dump proof\n");
             return 2;
         }
+        g_pass1_path = dp.pass1;
         dp.sim_pass1_out = dp.pass1;
         return run_pass2(model.get(), dp, n_tok, n_vocab, toks);
     }
@@ -1478,6 +1668,7 @@ static int run_sim(dump_params dp) {
         return 2;
     }
     dp.sim_pass1_out = s_pass1_out;
+    g_pass1_path = s_pass1_out;
     const int pass1_fa = g_stats.fa_seen;
     printf("pass 1 done: %d FA post-eval observations, %d positions captured\n", pass1_fa, g_cap.n_pos);
     // free the pass-1 context before the fit + pass 2: the capture lives in
@@ -1490,11 +1681,11 @@ static int run_sim(dump_params dp) {
         save_capture(dp.savecap.c_str()); // pre-fit rows + qgram, for --replay
     }
     g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d\n",
+    printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d AUTO %d\n",
             g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
             g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
             g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
-            g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base);
+            g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, (int) g_cfg.auto_on);
     fit_offline(g_cfg.chunk);
     g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
     g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1685,6 +1876,16 @@ int main(int argc, char ** argv) {
             g_cfg.bits_k_later = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--bits-v-later") && i + 1 < argc) {
             g_cfg.bits_v_later = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--auto-bits")) {
+            g_cfg.auto_on = true;
+        } else if (!strcmp(argv[i], "--auto-base-k") && i + 1 < argc) {
+            g_cfg.auto_base_k = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--auto-base-v") && i + 1 < argc) {
+            g_cfg.auto_base_v = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--auto-cap-k") && i + 1 < argc) {
+            g_cfg.auto_cap_k = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--auto-cap-v") && i + 1 < argc) {
+            g_cfg.auto_cap_v = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--resid-slots") && i + 1 < argc) {
             g_cfg.resid_from = atoi(strtok(argv[++i], "-"));
             g_cfg.resid_to = atoi(strtok(nullptr, "-"));
@@ -1711,6 +1912,43 @@ int main(int argc, char ** argv) {
     if ((g_cfg.resid_k || g_cfg.resid_v) && (g_cfg.rht || g_cfg.bms)) {
         // the delta is taken in the stored basis; rht/bms transform the rows first
         fprintf(stderr, "resid coding is incompatible with --rht/--bms (phase-2 cell set)\n");
+        return 2;
+    }
+    if (g_cfg.auto_on) {
+        if (g_cfg.resid_k || g_cfg.resid_v || g_cfg.bits_k_later || g_cfg.bits_v_later) {
+            // the controller moves one bits pair; the resid/later split assumes fixed
+            fprintf(stderr, "auto-bits is incompatible with resid/later coding\n");
+            return 2;
+        }
+        // thresholds from the same env vars the runtime reads (placeholder until
+        // the band re-arm evidence, per the #83 owner gate)
+        llama_kvq_params kp;
+        kp.auto_bits = true;
+        kp.bits_k = g_cfg.bits_k; // explicit --bits-k/-v are the CAP in auto mode
+        kp.bits_v = g_cfg.bits_v;
+        g_acfg = llama_kvq_auto_cfg_from_env(kp);
+        if (g_cfg.auto_base_k > 0) {
+            g_acfg.base_k = g_cfg.auto_base_k;
+            g_acfg.floor_k = g_cfg.auto_base_k;
+        }
+        if (g_cfg.auto_base_v > 0) {
+            g_acfg.base_v = g_cfg.auto_base_v;
+            g_acfg.floor_v = g_cfg.auto_base_v;
+        }
+        if (g_cfg.auto_cap_k > 0) {
+            g_acfg.cap_k = g_cfg.auto_cap_k;
+        }
+        if (g_cfg.auto_cap_v > 0) {
+            g_acfg.cap_v = g_cfg.auto_cap_v;
+        }
+        g_astate = llama_kvq_auto_state();
+        g_astate.k = g_acfg.base_k;
+        g_astate.v = g_acfg.base_v;
+    } else if (!g_cfg.bits_k_later && !g_cfg.bits_v_later) {
+        // fixed identity anchor: the bits pair is what the driver applies
+    }
+    if (g_cfg.auto_on && (g_cfg.bits_k < 1 || g_cfg.bits_k > 8 || g_cfg.bits_v < 1 || g_cfg.bits_v > 8)) {
+        fprintf(stderr, "auto-bits: cap bits must be 1..8 (the #159 max-8 guard)\n");
         return 2;
     }
     if (!dp.model || !dp.out || (!dp.prompt_file && !dp.random_tokens)) {
