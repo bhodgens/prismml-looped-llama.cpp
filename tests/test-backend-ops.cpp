@@ -75,6 +75,24 @@ static int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
+// --seed pins the input data, so a flaky case can be reproduced. Without it every
+// draw comes from std::random_device, which is the default behaviour.
+static bool                  g_seed_fixed = false;
+static uint64_t              g_seed_value = 0;
+static std::atomic<uint64_t> g_seed_counter{0};
+
+// case counters for the completion marker that the suite gate reads
+static std::atomic<size_t> g_cases_run{0};
+static std::atomic<size_t> g_cases_failed{0};
+
+static uint64_t next_seed() {
+    if (!g_seed_fixed) {
+        std::random_device rd;
+        return ((uint64_t) rd() << 32) | (uint64_t) rd();
+    }
+    return g_seed_value + g_seed_counter.fetch_add(1);
+}
+
 static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     if (ggml_is_empty(tensor)) {
         return;
@@ -87,7 +105,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
 
         auto init_thread = [&](size_t start, size_t end) {
-            thread_local std::default_random_engine gen(std::random_device{}());
+            std::default_random_engine gen((uint32_t) (g_seed_fixed ? g_seed_value + start : next_seed()));
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
                 data[i] = distribution(gen);
@@ -180,8 +198,7 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
     std::vector<float>       data_f32(ne0*ne1*ne2*ne3);
     std::vector<ggml_fp16_t> data_f16(ne0*ne1*ne2*ne3);
 
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen((uint32_t) next_seed());
     std::uniform_real_distribution<float> dis(min, max);
 
     for (size_t i = 0; i < data_f32.size(); i++) {
@@ -196,12 +213,12 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
     const int n_inf_zero_blocks = 0.2*(ne0*ne1*ne2*ne3)/(blck0*blck1);
 
     for (int b = 0; b < n_inf_zero_blocks; b++) {
-        const int p3 = (rd() % ne3);
-        const int p2 = (rd() % ne2);
-        const int p1 = (rd() % ne1);
-        const int p0 = (rd() % ne0);
+        const int p3 = (gen() % ne3);
+        const int p2 = (gen() % ne2);
+        const int p1 = (gen() % ne1);
+        const int p0 = (gen() % ne0);
 
-        bool inf = rd() & 1;
+        bool inf = gen() & 1;
 
         for (int i1 = 0; i1 < blck1 && p1 + i1 < ne1; i1++) {
             const int idx = p3*ne2*ne1*ne0 + p2*ne1*ne0 + (p1 + i1)*ne0 + p0;
@@ -254,8 +271,7 @@ static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max 
 
     std::vector<float> data_f32(ne0*ne1*ne2*ne3);
 
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    std::mt19937 gen((uint32_t) next_seed());
     std::uniform_real_distribution<float> dis(min, max);
 
     for (int64_t i3 = 0; i3 < ne3; i3++) {
@@ -1225,6 +1241,26 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
+// Ops that are allowed to leave their output unchanged. Empty: every case in the
+// CPU set writes its output. Add an op here only with the reason it cannot write.
+static bool dst_write_allowlisted(const std::string & op_name) {
+    static const std::vector<std::string> allow = {};
+    return std::find(allow.begin(), allow.end(), op_name) != allow.end();
+}
+
+// Fill an allocated tensor with a NaN byte pattern. A kernel that does not store
+// its result leaves the pattern in place, which the caller can detect.
+static void fill_nan_pattern(ggml_tensor * t, std::vector<uint8_t> & bytes) {
+    bytes.assign(ggml_nbytes(t), 0);
+    for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
+        bytes[i + 0] = 0x7f; // f32 quiet NaN
+        bytes[i + 1] = 0xc0;
+        bytes[i + 2] = 0x00;
+        bytes[i + 3] = 0x00;
+    }
+    ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1528,6 +1564,16 @@ struct test_case {
             initialize_tensors(ctx_weights.get());
         }
 
+        // no-write probe: fill the destination with a NaN pattern and require the
+        // graph to change at least one byte. An op whose result aliases an input is
+        // skipped, the fill would overwrite the input data.
+        std::vector<uint8_t> dst_before;
+        const bool probe_dst = out->view_src == nullptr && !ggml_is_empty(out) &&
+            !dst_write_allowlisted(current_op_name);
+        if (probe_dst) {
+            fill_nan_pattern(out, dst_before);
+        }
+
         // compare
         struct callback_userdata {
             bool   ok;
@@ -1615,6 +1661,15 @@ struct test_case {
             cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
                                                         run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
                                                         fused_nodes_to_verify.size());
+        }
+
+        if (probe_dst) {
+            std::vector<uint8_t> dst_after(ggml_nbytes(out));
+            ggml_backend_tensor_get(out, dst_after.data(), 0, dst_after.size());
+            if (dst_after == dst_before) {
+                printf("[%s] dst not written (%s) ", current_op_name.c_str(), vars().c_str());
+                ud.ok = false;
+            }
         }
 
         // compare backend1 with itself: a second copy of the graph must give the same bytes
@@ -2778,8 +2833,7 @@ struct test_get_rows_back : public test_case {
 };
 
 static void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
-    std::random_device rd;
-    std::default_random_engine rng(rd());
+    std::default_random_engine rng((uint32_t) next_seed());
     for (int i2 = 0; i2 < t->ne[2]; i2++) {
         for (int i1 = 0; i1 < t->ne[1]; i1++) {
             // generate a shuffled subset of row indices
@@ -3270,8 +3324,7 @@ struct test_argmax : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (neg_inf && strcmp(t->name, "a") == 0) {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
@@ -3347,8 +3400,7 @@ struct test_count_equal : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_F32) {
                 // initialize with unique values to avoid ties
@@ -3910,8 +3962,7 @@ struct test_add_id : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 if (ggml_is_view_op(t->op)) { continue; }
-                std::random_device rd;
-                std::default_random_engine rng(rd());
+                std::default_random_engine rng((uint32_t) next_seed());
                 // ids
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<int32_t> data(t->ne[0]);
@@ -6144,8 +6195,7 @@ struct test_ssm_scan : public test_case {
 
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) {
                 continue;
@@ -6256,8 +6306,7 @@ struct test_ssm_scan_rollback : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 if (ggml_is_view_op(t->op)) { continue; }
@@ -8590,8 +8639,7 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
 
 static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
 
-    std::random_device rd;
-    std::default_random_engine rng(rd());
+    std::default_random_engine rng((uint32_t) next_seed());
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
         if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
             continue;
@@ -10533,8 +10581,7 @@ struct test_argsort : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I32) {
                 // indices
@@ -10736,8 +10783,7 @@ struct test_top_k : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             int tie_denom = std::max(1, std::min(10, k / 2));
             for (int64_t r = 0; r < ggml_nrows(t); r++) {
@@ -10773,8 +10819,7 @@ struct test_top_k_inf : public test_top_k {
     bool run_whole_graph() override { return true; }
 
     void initialize_tensors(ggml_context * ctx) override {
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             for (int64_t r = 0; r < ggml_nrows(t); r++) {
                 std::vector<float> data(t->ne[0]);
@@ -11059,7 +11104,7 @@ struct test_topk_moe : public test_case {
         const double step = softmax ? 1.0 / ((double) n_expert * n_expert) : 0.5 / n_expert;
         const double bmax = softmax ? 0.125 / n_expert : 0.2;
 
-        std::default_random_engine             rng(std::random_device{}());
+        std::default_random_engine rng((uint32_t) next_seed());
         std::uniform_real_distribution<double> dist(-bmax, bmax);
 
         std::vector<float> bias(n_expert, 0.0f);
@@ -14549,8 +14594,7 @@ struct test_generic_op : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         ggml_tensor * out = ggml_get_tensor(ctx, "out");
 
-        std::random_device rd;
-        std::default_random_engine rng(rd());
+        std::default_random_engine rng((uint32_t) next_seed());
 
         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
             ggml_tensor * t = out->src[i];
@@ -21079,9 +21123,11 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
                     test_status_t status = test->eval(b, b_cpu, op_names_filter, output_printer);
                     if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { continue; }
                     tests_run++;
+                    g_cases_run++;
                     if (status == test_status_t::OK) {
                         n_ok++;
                     } else if (status == test_status_t::FAIL) {
+                        g_cases_failed++;
                         std::lock_guard<std::mutex> guard(failed_tests_mutex);
                         failed_tests.push_back(test->current_op_name + "(" + test->vars() + ")");
                     }
@@ -21285,6 +21331,7 @@ static void usage(char ** argv) {
     printf("  --list-ops                  list all available GGML operations\n");
     printf("  --show-coverage             show test coverage\n");
     printf("  --test-file <path>          read test operators from a test file generated by test-export-graph-ops\n");
+    printf("  --seed <n>                  seed the input tensors, so a flaky case is reproducible (default: random)\n");
     printf("  -j <n>                      run tests using <n> parallel worker threads (default: 1, test mode only)\n\n");
     printf("Examples:\n");
     printf("  %s -j 8\n", argv[0]);
@@ -21334,6 +21381,14 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--seed") == 0) {
+            if (i + 1 < argc) {
+                g_seed_value = (uint64_t) strtoull(argv[++i], nullptr, 10);
+                g_seed_fixed = true;
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--output") == 0) {
             if (i + 1 < argc) {
                 if (!output_format_from_str(argv[++i], output_format)) {
@@ -21372,6 +21427,13 @@ int main(int argc, char ** argv) {
             usage(argv);
             return 1;
         }
+    }
+
+    // echo the seed so a failing log can be replayed with --seed
+    if (g_seed_fixed) {
+        printf("seed: %" PRIu64 "\n", g_seed_value);
+    } else {
+        printf("seed: random\n");
     }
 
     // load and enumerate backends
@@ -21454,6 +21516,12 @@ int main(int argc, char ** argv) {
 
     output_printer->print_overall_summary(
         overall_summary_info(n_ok, ggml_backend_dev_count(), n_ok == ggml_backend_dev_count()));
+
+    // completion marker: scripts/gate-suite.sh compares cases_run with the expected
+    // count, so a run that stops early cannot pass as green
+    printf("\n[gate] cases_run=%zu cases_failed=%zu backend=%zu/%zu\n",
+           g_cases_run.load(), g_cases_failed.load(), n_ok, ggml_backend_dev_count());
+    fflush(stdout);
 
     if (n_ok != ggml_backend_dev_count()) {
         return 1;

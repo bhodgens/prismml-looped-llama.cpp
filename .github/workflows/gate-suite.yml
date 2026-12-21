@@ -1,0 +1,63 @@
+name: gate-suite
+
+# The suite gate: build every test target, run the cells, fail on a short run.
+# Rules: docs/gate-integrity.md
+
+on:
+  workflow_dispatch: # allows manual triggering
+  push:
+    branches:
+      - looped-qwen35
+    paths: [
+      '.github/workflows/gate-suite.yml',
+      'scripts/gate-suite.sh',
+      'tests/**',
+      'ggml/src/**',
+      'src/**',
+      'docs/gate-integrity.md',
+    ]
+
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [
+      '.github/workflows/gate-suite.yml',
+      'scripts/gate-suite.sh',
+      'tests/**',
+      'ggml/src/**',
+      'src/**',
+      'docs/gate-integrity.md',
+    ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  suite-gate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake
+
+      - name: Run the suite gate
+        env:
+          GATE_JOBS: 4
+        run: bash scripts/gate-suite.sh
+
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-suite-logs
+          path: .scratch/gate-suite/**
+          if-no-files-found: ignore
