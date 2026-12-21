@@ -325,6 +325,21 @@ static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int n
 #define PTQ1_0_PT_ROWS_34 4
 #endif
 
+// Weight-tile (activation-plane) hoist, default OFF: GGML_CUDA_PTQ_HOIST=1
+// stages TB K-blocks of the 9 planar activation pieces per column in dynamic
+// shared memory once, and every row group of the CTA reads them from smem
+// instead of re-loading them from L1/L2. Weight loads are untouched, the
+// staged values are the identical int4s, and every dp4a/fold keeps its order,
+// so the output is bit-identical; the trade is smem against L1 traffic.
+#ifndef PTQ1_0_PT_HOIST_TB
+#define PTQ1_0_PT_HOIST_TB 8
+#endif
+
+static __host__ bool ptq1_0_pt_hoist_enabled() {
+    static const bool on = getenv("GGML_CUDA_PTQ_HOIST") != nullptr && atoi(getenv("GGML_CUDA_PTQ_HOIST")) != 0;
+    return on;
+}
+
 // Same row-per-item rule the launcher instantiates. Multi-column paths retain
 // their existing 4/2-row schedule.
 static constexpr __host__ __device__ int ptq1_0_pt_rows_per_item(const int ncols_dst) {
@@ -342,11 +357,19 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
 
 // Bytes the launch requests: one fp32 partial per (column, row, K block + 1 pad) for the CTA,
 // twice that with gate fusion. The +1 is the odd stride the epilogue uses to avoid bank conflicts.
+// With the hoist on, one window of TB K-blocks of the 9 activation planes per column is
+// appended (int4-aligned; the partials block is rounded up to a whole int4 first).
 // Guard and launcher both call this so a shape that would exceed smpb falls back to the generic kernel.
 static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int ncols_dst, const int nrows_x,
         const int rows_per_item, const bool has_gate) {
     const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item);
-    return (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
+    size_t bytes = (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
+    if (ptq1_0_pt_hoist_enabled()) {
+        // pad the partials region to an int4 boundary so the staged planes are 16B-aligned
+        const size_t partials = (bytes + sizeof(int4) - 1) & ~(sizeof(int4) - 1);
+        bytes = partials + (size_t) ncols_dst * PTQ1_0_PT_HOIST_TB * PTQ1_0_PT_PLANES * sizeof(int4);
+    }
+    return bytes;
 }
 
 template <int ncols, int ROWS, bool has_fusion, bool has_gate>
@@ -384,6 +407,82 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
         ycol[j] = (const char *) ((const block_q8_1 *) vy + j*stride_col_y);
     }
 
+    // hoist (GGML_CUDA_PTQ_HOIST=1, default OFF): K is walked window by window.
+    // Each window's planar activation pieces (9 int4 per column per K block) are
+    // staged in dynamic shared memory once by the whole block, all row groups
+    // consume them from smem, one barrier releases the buffer for the next
+    // window. Same int4s, same dp4a/fold order, same one-partial-per-(row, K
+    // block) layout, so the output is bit-identical; the trade is smem against
+    // L1 traffic. With one row group per CTA there is nothing to share.
+    const int groups = rows_per_cta / ROWS;
+    const int tb     = min(PTQ1_0_PT_HOIST_TB, bpr);
+    const int nwin   = (bpr + tb - 1) / tb;
+    const bool hoist = ptq1_0_pt_hoist_enabled() && tb > 0 && groups > 1;
+    [[maybe_unused]] int4 * hs[PTQ1_0_PT_MAX_COLS];
+    if (hoist) {
+        size_t base = ((size_t) ncols*rows_per_cta*bprp*(has_gate ? 2 : 1) * sizeof(float) + sizeof(int4) - 1) & ~(sizeof(int4) - 1);
+        for (int j = 0; j < ncols; ++j) {
+            hs[j] = (int4 *) ((char *) partials + base) + j * tb * PTQ1_0_PT_PLANES;
+        }
+    }
+
+    if (hoist) {
+        for (int win = 0; win < nwin; ++win) {
+            const int kb0 = win*tb;
+            const int tw  = min(tb, bpr - kb0);
+            for (int w = tid; w < tw*ncols*PTQ1_0_PT_PLANES; w += PTQ1_0_PT_THREADS) {
+                const int p = w % PTQ1_0_PT_PLANES;
+                const int j = (w / PTQ1_0_PT_PLANES) % ncols;
+                const int s = w / (PTQ1_0_PT_PLANES*ncols);
+                hs[j][s*PTQ1_0_PT_PLANES + p] = *((const int4 *) ycol[j] + p*nblk + kb0 + s);
+            }
+            __syncthreads();
+            for (int item = tid; item < groups*tw; item += PTQ1_0_PT_THREADS) {
+                const int rg  = item / tw;
+                const int wo  = item - rg*tw;
+                const int kbx = kb0 + wo;
+                const block_ptq1_0 * bq[ROWS];
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    int r = rg*ROWS + i;
+                    r = r < n_rows_cta ? r : n_rows_cta - 1; // clamp the tail, that result is not written
+                    bq[i] = (const block_ptq1_0 *) vx + (int64_t) (row0 + r)*stride_row_x + kbx;
+                }
+                const char * ys[ncols];
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    ys[j] = (const char *) (hs[j] + wo);
+                }
+                float dots[ncols][ROWS];
+                ptq1_0_pt_block_dot<ncols, ROWS>(bq, ys, kbx, nblk, dots);
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        partials[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots[j][i];
+                    }
+                }
+                if constexpr (has_gate) {
+                    const block_ptq1_0 * bg[ROWS];
+#pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        int r = rg*ROWS + i;
+                        r = r < n_rows_cta ? r : n_rows_cta - 1;
+                        bg[i] = (const block_ptq1_0 *) fusion.gate + (int64_t) (row0 + r)*stride_row_x + kbx;
+                    }
+                    ptq1_0_pt_block_dot<ncols, ROWS>(bg, ys, kbx, nblk, dots);
+#pragma unroll
+                    for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+                        for (int i = 0; i < ROWS; ++i) {
+                            partials_gate[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots[j][i];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else {
     const int n_items = (rows_per_cta / ROWS) * bpr;
     for (int idx = tid; idx < n_items; idx += PTQ1_0_PT_THREADS) {
         const int rg  = fastdiv((uint32_t) idx, bpr_fd); // row group within the CTA
@@ -422,6 +521,7 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                 }
             }
         }
+    }
     }
 
     // the last CTAs have finished their loads and the DRAM is about to go idle: pull the head of the next
