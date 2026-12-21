@@ -2339,8 +2339,9 @@ int loop_proj_bit_of(const char * proj) {
 //   h = a @ x; if gated: h *= 1 + pass_delta[p] + rem_delta[r]; y += scale * (b @ h)
 // Slot clamp 384-388: cap = min(rows-1, max(0, max_slot)); idx = clamp(0, cap).
 // Gated only when p_idx/rem_idx >= 0 (core extra passes); coda runs ungated.
-// Null ctx (every non-looped graph, pass 0, coda at T=1, kill-switch env)
-// returns y untouched: zero graph changes, zero extra nodes.
+// Null ctx (every non-looped graph, pass 0, coda at T=1 without the gh #69
+// opt-in flag, kill-switch env) returns y untouched: zero graph changes,
+// zero extra nodes.
 ggml_tensor * llm_graph_context::loop_lora_apply(const char * proj, ggml_tensor * y, ggml_tensor * x, int il) const {
     if (loop_lora == nullptr || loop_lora->by_proj == nullptr) {
         return y;

@@ -56,7 +56,7 @@ def seeded(seed):
     return rng, w
 
 
-def build(flavor, out_path, seed, mrope=False, mtp=False):
+def build(flavor, out_path, seed, mrope=False, mtp=False, coda_t1=False):
     rng, w = seeded(seed)
     arch = "qwen35" if flavor == "stock" else "qwen35_looped"
     ww = GGUFWriter(str(out_path), arch=arch)
@@ -118,6 +118,10 @@ def build(flavor, out_path, seed, mrope=False, mtp=False):
         ww.add_float32(f"{ARCH_KEY_PREFIX}.think_omega_t2", 0.25)
         ww.add_float32(f"{ARCH_KEY_PREFIX}.think_omega_t3", 0.15)
         ww.add_bool(f"{ARCH_KEY_PREFIX}.rms_match", True)
+        # gh #69: opt-in coda attach at T=1. Off by default (omitted key);
+        # --coda-t1 writes the key so a designated fixture attaches coda at T=1.
+        if coda_t1:
+            ww.add_bool(f"{ARCH_KEY_PREFIX}.coda_attach_at_t1", True)
 
     def add(name, arr):
         ww.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32))
@@ -296,13 +300,16 @@ def main():
                          "MTP sidecar block at blk.<n_slots> (issue #21 fixture)")
     ap.add_argument("--mrope", action="store_true",
                     help="posmask C6 fixture: ship rope_sections [11, 11, 10, 0]")
+    ap.add_argument("--coda-t1", action="store_true",
+                    help="looped flavor: write loop.coda_attach_at_t1=1 (gh #69)")
     args = ap.parse_args()
 
     out = Path(args.out)
     if args.flavor in ("stock", "both"):
         build("stock", out.with_name(out.stem + "-stock.gguf"), args.seed, args.mrope, args.mtp)
     if args.flavor in ("looped", "both"):
-        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed, args.mrope, args.mtp)
+        build("looped", out.with_name(out.stem + "-looped.gguf"), args.seed, args.mrope, args.mtp,
+              coda_t1=args.coda_t1)
 
 
 if __name__ == "__main__":
