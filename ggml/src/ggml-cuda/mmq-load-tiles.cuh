@@ -4,7 +4,7 @@
 
 #include "vecdotq.cuh"
 
-// fork mmq.cuh provides its own config machinery; upstream mmq-config.cuh otherwise
+// mmq.cuh includes mmq-config.cuh before this header (single source of config truth)
 #ifndef GGML_CUDA_MMQ_FORK_CONFIG
 #include "mmq-config.cuh"
 #endif
