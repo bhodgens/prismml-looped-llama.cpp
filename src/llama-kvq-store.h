@@ -526,10 +526,16 @@ public:
         // the schedule rate of the position class (issue #81); the default-off
         // values (0 or >= 1) land exactly on avg_bits, so the codes below are the
         // pre-change codes to the byte
-        const float rate   = (sched_rate > 0.0f && sched_rate < 1.0f) ? sched_rate : 1.0f;
+        const float rate   = (sched_rate > 0.0f) ? sched_rate : 1.0f;
         float       frob   = 0.0f;
         bool        refit  = false;
-        llama_kvq_fit_bits(t_, avg_bits*rate);
+        // above-average L1 allocation is bounded by the provisioned row words:
+        // the page layout is fixed at store init (nwk/nwv_row), so a rate above
+        // the base can only spend spare words, never exceed the row (D % 32 == 0
+        // makes the cap exact; the assert below stays the hard backstop)
+        const int32_t code_words = is_v ? nwv_row - 1 : nwk;
+        const float   word_cap   = (float) (code_words*32)/(float) D;
+        llama_kvq_fit_bits(t_, std::min(avg_bits*rate, word_cap));
         if (frob_thresh > 0.0f || frob_out != nullptr) {
             frob = llama_kvq_frob_est(t_);
             if (frob_out != nullptr) {
@@ -655,6 +661,11 @@ public:
     // static knobs from the env, read once per store; off = all zeros
     struct kvq_adaptive_cfg {
         bool on = false;
+        // feature level: 0 = off, 1 = L1 position schedule only (#81),
+        // 2 = L1 + L2 frob re-fit/BMS gate (#82). LLAMA_KVQ_ADAPTIVE_BITS,
+        // with LLAMA_KVQ_ADAPTIVE as the kill switch: ADAPTIVE=0 forces off,
+        // ADAPTIVE=<other> implies level 2 (the pre-level behavior).
+        int32_t level = 0;
         // L1 (#81): per-chunk position class rates, fractions of the base bits
         // (class of a chunk: 0 = sink chunk (chunk 0, holds the pinned rows),
         // 1 = sliding window (the newest chunks), 2 = aged). Rates >= 1 or a
@@ -686,17 +697,29 @@ public:
     // knob parse, shared by the fit path and the tests
     static kvq_adaptive_cfg kvq_adaptive_cfg_parse() {
         kvq_adaptive_cfg c;
-        if (getenv("LLAMA_KVQ_ADAPTIVE") == nullptr) {
+        const char * lvl = getenv("LLAMA_KVQ_ADAPTIVE_BITS");
+        if (getenv("LLAMA_KVQ_ADAPTIVE") != nullptr) {
+            // kill switch: ADAPTIVE=0 forces off, any other value keeps the
+            // pre-level behavior (full feature set)
+            c.on = getenv("LLAMA_KVQ_ADAPTIVE")[0] != '0';
+            c.level = c.on ? 2 : 0;
+        } else if (lvl != nullptr && atoi(lvl) > 0) {
+            c.on = true;
+            c.level = std::min(2, atoi(lvl));
+        }
+        if (!c.on) {
             return c; // default OFF: identical rates, no re-fit
         }
-        c.on            = true;
         c.sink_rate     = kvq_env_float("LLAMA_KVQ_BITS_SINK", 1.0f);
         c.window_rate   = kvq_env_float("LLAMA_KVQ_BITS_WINDOW", 1.0f);
         c.aged_rate     = kvq_env_float("LLAMA_KVQ_BITS_AGED", 1.0f);
         c.window_chunks = kvq_env_int("LLAMA_KVQ_BITS_WINDOW_N", 2);
-        c.frob_thresh   = kvq_env_float("LLAMA_KVQ_FROB_THRESH", 0.0f);
-        c.refit_budget  = kvq_env_int("LLAMA_KVQ_FROB_BUDGET", 0);
-        c.bms_gate      = getenv("LLAMA_KVQ_BMS_GATE") != nullptr;
+        // L2 knobs only at level 2: L1 is the pure position schedule
+        if (c.level >= 2) {
+            c.frob_thresh  = kvq_env_float("LLAMA_KVQ_FROB_THRESH", 0.0f);
+            c.refit_budget = kvq_env_int("LLAMA_KVQ_FROB_BUDGET", 0);
+            c.bms_gate     = getenv("LLAMA_KVQ_BMS_GATE") != nullptr;
+        }
         return c;
     }
 

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1299,6 +1300,129 @@ static void test_adaptive_bits() {
         CHECK(!llama_kvq_store::kvq_adaptive_refit(0.21f, cfg, 4), "budget exhausted: no re-fit");
         cfg.frob_thresh = 0.0f;
         CHECK(!llama_kvq_store::kvq_adaptive_refit(9.0f, cfg, 0), "gate off (thresh 0): never re-fit");
+    }
+
+    // e) knob parse levels (issue #81 dispatch spec): BITS=1 is the pure L1
+    //    schedule (L2 knobs stay zero), BITS=2 arms the L2 knobs, the
+    //    ADAPTIVE kill switch wins over BITS
+    {
+        // scrape the env, run the parse, restore
+        std::map<std::string, std::string> saved;
+        (void) saved;
+        for (const char * k : {"LLAMA_KVQ_ADAPTIVE", "LLAMA_KVQ_ADAPTIVE_BITS", "LLAMA_KVQ_FROB_THRESH",
+                "LLAMA_KVQ_FROB_BUDGET", "LLAMA_KVQ_BMS_GATE", "LLAMA_KVQ_BITS_SINK",
+                "LLAMA_KVQ_BITS_WINDOW", "LLAMA_KVQ_BITS_AGED", "LLAMA_KVQ_BITS_WINDOW_N"}) {
+            const char * v = getenv(k);
+            if (v) {
+                saved[k] = v;
+                unsetenv(k);
+            }
+        }
+        auto restore = [&]() {
+            for (const auto & kv : saved) {
+                setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+        };
+        auto with_env = [&](const std::vector<std::pair<const char *, const char *>> & kvps) {
+            for (const auto & kvp : kvps) {
+                setenv(kvp.first, kvp.second, 1);
+            }
+        };
+
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}, {"LLAMA_KVQ_BITS_AGED", "0.5"},
+                  {"LLAMA_KVQ_FROB_THRESH", "0.99"}, {"LLAMA_KVQ_FROB_BUDGET", "7"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 1, "BITS=1: on at level 1");
+            CHECK(c.aged_rate == 0.5f, "BITS=1: schedule rates parsed");
+            CHECK(c.frob_thresh == 0.0f && c.refit_budget == 0 && !c.bms_gate,
+                    "BITS=1: L2 knobs stay off regardless of their env values");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "2"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 2, "BITS=2: on at level 2");
+            CHECK(c.frob_thresh == 0.99f && c.refit_budget == 7, "BITS=2: L2 knobs parsed");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "9"}, {"LLAMA_KVQ_FROB_THRESH", "0.4"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.level == 2, "BITS>=2 clamps to level 2");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "0"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(!c.on && c.level == 0, "BITS=0: off (current behavior)");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}, {"LLAMA_KVQ_ADAPTIVE", "0"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(!c.on && c.level == 0, "kill switch: ADAPTIVE=0 forces off despite BITS=1");
+        }
+        with_env({{"LLAMA_KVQ_ADAPTIVE", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.on && c.level == 2, "legacy ADAPTIVE=1: full feature set (pre-level behavior)");
+        }
+        restore();
+    }
+
+    // f) L1 frob delta (issue #81 evidence): same rows, the scheduled frob of
+    //    each class rate vs the base fit - the schedule must MOVE frob toward
+    //    the high-rate classes, and every scheduled fit must stay inside the
+    //    #159 aux-bits guard (alloc_bits clamps at max_bits 8, checked by the
+    //    host-side refusal added in 42052e9e88; the word-capacity assert in
+    //    fit_unit is the packing-side guard)
+    {
+        double fr_sink = -1, fr_window = -1, fr_aged = -1;
+        CHECK(fit(0, 1.0f, 0.0f, nullptr), "base fit for the delta cells");
+        CHECK(fit(1, 1.0f, 0.0f, &fr_window), "window-class fit (rate 1.0) runs");
+        CHECK(fit(2, 0.5f, 0.0f, &fr_aged), "aged-class fit (rate 0.5) runs");
+        CHECK(fr_window > 0 && fr_aged > 0, "class frobs read out");
+        CHECK(fr_window < fr_aged,
+                "frob is monotone in the class rate (schedule moves error toward the aged class)");
+        // the packing constraints: no component above 8 aux bits (#159) and the
+        // bits sum inside the provisioned row words (the page layout is fixed
+        // at store init, so an above-base rate clamps at the word cap - base 2
+        // with a 2-word row is already at the cap, so this fixture saturates)
+        for (int p = 0; p < 3; ++p) {
+            const float * aux = (const float *) (pool.tab_ptr(p, 0) + (size_t) D*D);
+            int32_t mx = 0, sum = 0;
+            for (int c = 0; c < D; ++c) {
+                mx  = std::max(mx,  (int32_t) aux[2*D + c]);
+                sum += (int32_t) aux[2*D + c];
+            }
+            CHECK(mx <= 8, "no component above 8 aux bits (#159 guard, all classes)");
+            CHECK(sum <= nwk*32, "bits sum inside the provisioned row words (word-cap clamp)");
+        }
+        // above-base rate clamps to the provisioned row words: with the exact
+        // D=64 packing (base n bits = n words) there is no headroom, so a
+        // 1.5-rate fit lands exactly on the base - the word-cap path, no assert
+        {
+            const int32_t bits_k3 = 1;
+            const int32_t nwk3 = (bits_k3*D + 31)/32;
+            uint8_t * tab3 = pool.tab_ptr(2, 0);
+            uint8_t * dst3 = pool.kc_ptr(2, 0);
+            double fr3 = -1.0, fr1 = -1.0;
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(2, 0), 0, 0, C, D, ROW,
+                        nwk3, nwv_row, (float) bits_k3, tab3, dst3, nullptr, 1.5f, 0.0f, &fr3),
+                    "sink-class 1.5-rate fit at the word cap runs (no capacity assert)");
+            const float * aux3 = (const float *) (tab3 + (size_t) D*D);
+            int32_t sum3 = 0, mx3 = 0;
+            for (int c = 0; c < D; ++c) {
+                sum3 += (int32_t) aux3[2*D + c];
+                mx3 = std::max(mx3, (int32_t) aux3[2*D + c]);
+            }
+            CHECK(sum3 == bits_k3*D, "1.5-rate on an exact-width row clamps to the base budget");
+            CHECK(mx3 <= 8, "1.5-rate fit inside the #159 aux-bits guard");
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(2, 0), 0, 0, C, D, ROW,
+                        nwk3, nwv_row, (float) bits_k3, tab3, dst3, nullptr, 0.0f, 0.0f, &fr1),
+                    "base-1 fit runs");
+            CHECK(fr3 == fr1, "word-capped rate is byte-identical to the base fit");
+            // the V row accounts the gain word exactly: nwv_row words = nwv code
+            // words (1 word at base 1) + 1 gain word
+            CHECK(nwv_row == (bits_v*D + 31)/32 + 1, "V row width accounts the gain word exactly");
+        }
     }
 }
 
