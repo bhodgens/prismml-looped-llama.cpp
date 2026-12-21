@@ -575,7 +575,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_store_q8_0_block(
 template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
-        const int e0, const int ne, const int stride_KV, const int i_sup) {
+        const int e0, const int ne, const int stride_KV, const int i_sup,
+        const int32_t * const __restrict__ indices, const int k_VKQ_0) {
     static_assert(type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q8_0, "unsupported quantized K/V type");
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = nwarps*warp_size;
@@ -598,7 +599,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
                 buf[k] = make_half2(0.0f, 0.0f);
             }
         } else {
-            const uint32_t * src = (const uint32_t *) (KV + int64_t(i)*stride_KV + ((e0 + p*2*bs)/bs)*ts);
+            // K/V rows given per mask column, negative rows are padding: gather row 0, the -inf mask removes it
+            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+            const uint32_t * src = (const uint32_t *) (KV + i_KV*stride_KV + ((e0 + p*2*bs)/bs)*ts);
             uint32_t w[nwords];
 #pragma unroll
             for (int k = 0; k < nwords; ++k) {
@@ -866,7 +869,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
             } else {
                 flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_K, nwarps, nbatch_fa, oob_check>
-                    ((const char *) K_h2 + int64_t(k_VKQ_0)*stride_K, tile_K, 2*k0_start, 2*k0_diff, stride_K, k_VKQ_sup);
+                    ((const char *) K_h2, tile_K, 2*k0_start, 2*k0_diff, stride_K, k_VKQ_sup, indices, k_VKQ_0);
             }
             __syncthreads();
         }
@@ -1238,7 +1241,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     }
                 } else {
                     flash_attn_ext_f16_load_tile_q<type_KV, stride_tile_V, nwarps, nbatch_fa, oob_check>
-                        ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_V, i0_start, i0_diff, stride_V, k_VKQ_sup);
+                        ((const char *) V_h2, tile_V, i0_start, i0_diff, stride_V, k_VKQ_sup, indices, k_VKQ_0);
                 }
                 __syncthreads();
             }
