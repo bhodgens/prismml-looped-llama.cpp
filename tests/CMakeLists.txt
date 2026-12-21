@@ -708,6 +708,12 @@ llama_build_and_test(test-kvq-scan-sel.cpp ../src/llama-kvq-scan-sel.cpp
     LABEL kvq LINK ggml)
 target_include_directories(test-kvq-scan-sel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# gh #121 two-level striping: the exact top-K proof (per-stripe partial top-K
+# + merge vs the full scan) on real codec-table fixtures
+llama_build_and_test(test-kvq-stripesel.cpp ../src/llama-kvq-codec.cpp
+    LABEL kvq LINK ggml)
+target_include_directories(test-kvq-stripesel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)

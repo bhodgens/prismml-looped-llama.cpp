@@ -228,7 +228,7 @@ static bool test_t6_scorer() {
     // query; the max of maxes is the max).
     const int D = 16, G = 2, n_rep = 2, L = 4;
     const int n_head = G*n_rep;
-    const int n_coarse = 20, n_crow = 5, n_sink = 2;
+    const int n_coarse = 20, n_sink = 2;
     std::mt19937 rng(5);
     std::normal_distribution<float> N(0.0f, 1.0f);
     std::vector<float> q((size_t) n_head*L*D);
