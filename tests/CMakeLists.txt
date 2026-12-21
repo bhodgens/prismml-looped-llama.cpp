@@ -523,6 +523,22 @@ if (Python3_Interpreter_FOUND)
         COMMAND Python3::Interpreter "${TINYGEN}" --out "${CMAKE_CURRENT_BINARY_DIR}/tiny.gguf"
         DEPENDS "${TINYGEN}"
         VERBATIM)
+    # gh #69: same looped fixture with loop.coda_attach_at_t1=1 for the T=1
+    # attach gates, then the nonzero LoRA patch (zero adapters are numerically
+    # identity, so the attach must be observable through nonzero coda values)
+    set(LOOPT1 "${CMAKE_CURRENT_BINARY_DIR}/t1-looped.gguf")
+    set(LOOPT1NZ "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped-t1-nz.gguf")
+    add_custom_command(
+        OUTPUT "${LOOPT1}"
+        COMMAND Python3::Interpreter "${TINYGEN}" --flavor looped --coda-t1
+            --out "${CMAKE_CURRENT_BINARY_DIR}/t1.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LOOPT1NZ}"
+        COMMAND Python3::Interpreter "${NZPATCH}" "${LOOPT1}" "${LOOPT1NZ}"
+        DEPENDS "${NZPATCH}" "${LOOPT1}"
+        VERBATIM)
     add_custom_command(
         OUTPUT "${LOOPNZ}"
         COMMAND Python3::Interpreter "${NZPATCH}" "${LOOPTINY}" "${LOOPNZ}"
@@ -547,9 +563,9 @@ if (Python3_Interpreter_FOUND)
             --out "${CMAKE_CURRENT_BINARY_DIR}/stock-mtp.gguf"
         DEPENDS "${TINYGEN}"
         VERBATIM)
-    add_custom_target(looped-lora-fixtures DEPENDS "${LOOPTINY}" "${LOOPNZ}" "${LOOPMIX}" "${LOOPMTP}" "${STOCKMTP}" "${STOCKT}")
+    add_custom_target(looped-lora-fixtures DEPENDS "${LOOPTINY}" "${LOOPNZ}" "${LOOPMIX}" "${LOOPMTP}" "${STOCKMTP}" "${STOCKT}" "${LOOPT1NZ}")
     llama_build_and_test(test-looped-lora.cpp LABEL behavior ARGS
-        "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}")
+        "${LOOPNZ}" "${LOOPMIX}" "${LOOPTINY}" "${STOCKT}" "${LOOPT1NZ}")
     add_dependencies(test-looped-lora looped-lora-fixtures)
 
     # gh88: graph-node dump tool (not a test; run manually with LLAMA_DOT_DUMP)

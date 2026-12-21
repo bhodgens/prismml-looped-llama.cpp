@@ -15,6 +15,10 @@
 //   G. issue #2 O3 gain knob: T=1 is gain-invariant (bit-identical sweep),
 //      gain=1.0/unset are identical, T>=2 outputs move with gain, and a
 //      garbage value falls back to 1.0
+//   H. gh #69 opt-in coda attach at T=1 (GGUF loop.coda_attach_at_t1):
+//      flag-on T=1 attaches nonzero coda (differs from kill-switch), default
+//      fixtures stay LoRA-free at T=1, the kill-switch still wins over the
+//      flag, and T=2 with the flag stays the ordinary lora-live graph
 // The in-graph coverage kill-circuit (every loaded family must be applied)
 // is a GGML_ASSERT in the shared builders: a violation aborts these runs.
 
@@ -209,14 +213,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s NONZERO.gguf MIXER.gguf ZERO.gguf STOCK.gguf\n", argv[0]);
+    if (argc < 6) {
+        fprintf(stderr, "usage: %s NONZERO.gguf MIXER.gguf ZERO.gguf STOCK.gguf T1.gguf\n", argv[0]);
         return 2;
     }
     const char * nz    = argv[1];
     const char * mixer = argv[2];
     const char * zero  = argv[3];
     const char * stock = argv[4];
+    const char * t1    = argv[5];
 
     llama_log_set(log_capture, nullptr);
 
@@ -349,6 +354,31 @@ int main(int argc, char ** argv) {
     run_result nz_t2_bad = run_gain(nz, 2, "not-a-number", 8);
     CHECK_BOOL("G5 T=2 gain=garbage == gain-unset bits",
             logits_equal(nz_t2_bad.logits.data(), nz_t2.logits.data(), nvp), true);
+
+    // H (gh #69): opt-in coda attach at T=1 via loop.coda_attach_at_t1.
+    // The t1 fixture carries the same weights/seed as nz/mixer/zero with the
+    // flag key set, so its T=1 run isolates the flag's effect.
+    run_result t1_on  = run_case(t1, 1, false, 8);   // flag on, coda attaches
+    run_result t1_off = run_case(t1, 1, true, 8);    // kill-switch wins at T=1
+    run_result t1_t2  = run_case(t1, 2, false, 8);   // flag on, T=2 normal path
+    const int nvt1 = (int) t1_on.logits.size();
+    // H1: flag on -> nonzero coda moves T=1 (was the invisible-at-T=1 bug).
+    // Bit-level logits check is the contract; greedy tokens may coincide
+    // (the tiny coda delta does not always flip the argmax within 8 steps).
+    CHECK_BOOL("H1 flag-on T=1 != kill-switch T=1 (coda attaches)",
+            logits_differ(t1_on.logits.data(), t1_off.logits.data(), nvt1), true);
+    // H2: default fixtures unchanged - nonzero T=1 still equals zero T=1
+    // (no flag key in those GGUFs -> attach stays off)
+    CHECK_BOOL("H2 default fixture T=1 stays LoRA-free",
+            logits_equal(nz_t1.logits.data(), zero_t1.logits.data(), nvp), true);
+    // H3: kill-switch still wins over the flag (env precedes metadata)
+    CHECK_BOOL("H3 flag-on kill-switch T=1 == default T=1 bits (no attach)",
+            logits_equal(t1_off.logits.data(), zero_t1.logits.data(),
+                (int) t1_off.logits.size()), true);
+    // H4: flag on at T=2 stays the ordinary lora-live graph (no double attach)
+    CHECK_BOOL("H4 flag-on T=2 != flag-on T=1 (T=2 full path)",
+            logits_differ(t1_t2.logits.data(), t1_on.logits.data(),
+                (int) t1_t2.logits.size()), true);
 
     // issue #23: the three overlay weight-norm sites (ws norm_s/norm_a, mixer
     // norm) normalize at 1e-5 like the reference (plugin.zig:668-669,699); the
