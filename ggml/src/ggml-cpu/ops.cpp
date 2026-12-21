@@ -11640,7 +11640,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     GGML_ASSERT(K >= 1);
     // rows mode (src[6] set): state is a 2D cache view (D, n_rows) and each
     // sequence's live state is read at row rows[seq] -- no gathered scratch.
-    const ggml_tensor * src_rows = dst->src[6];
+    // replay (ext) nodes also use src[6], for pend_k - only the plain rows variant
+    // carries the state-row indices there (replay nodes set src[9]).
+    const bool is_replay = dst->src[9] != nullptr;
+    const ggml_tensor * src_rows = is_replay ? nullptr : dst->src[6];
     const int32_t * state_rows_idx = src_rows ? (const int32_t *) src_rows->data : nullptr;
     // scratch mode: per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_rows ? 0 : (int64_t) (src_state->nb[3] / sizeof(float));
