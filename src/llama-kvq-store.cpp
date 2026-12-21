@@ -2351,6 +2351,10 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
     std::atomic<int32_t> n_refit{ 0 };
     std::atomic<int32_t> n_bms_on{ 0 };
     std::atomic<int32_t> n_bms_off{ 0 };
+    // per-position-class frob evidence (issue #81): mean fit frob + unit count
+    // of each schedule class, for the L1 delta report
+    std::atomic<int64_t> frob_acc_cls[3] = { 0, 0, 0 };
+    std::atomic<int64_t> frob_n_cls[3]   = { 0, 0, 0 };
     for (size_t ci = 0; ci < pub_pages.size(); ++ci) {
         const int32_t page = pub_pages[ci];
         const int32_t chunk_ci = (int32_t) ci + pub_c0;
@@ -2398,6 +2402,10 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
                 frob_n++;
             }
             frob = (float) frob_dd;
+            if (ad.on) {
+                frob_acc_cls[cls].fetch_add((int64_t) (frob*1e9), std::memory_order_relaxed);
+                frob_n_cls[cls].fetch_add(1, std::memory_order_relaxed);
+            }
             if (thr > 0.0f) {
                 if (frob <= ad.frob_thresh) {
                     refit_left.fetch_add(1, std::memory_order_relaxed); // no trigger: slot back
@@ -2467,6 +2475,18 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
         LLAMA_LOG_INFO("kvq: adaptive: %d chunk(s), schedule sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, re-fits %d, budget left %d\n",
                 (int32_t) pub_pages.size(), ad.sink_rate, ad.window_rate, ad.aged_rate, ad.window_chunks,
                 ad.frob_thresh, n_refit.load(std::memory_order_relaxed), refit_left.load(std::memory_order_relaxed));
+        if (ad.frob_thresh <= 0.0f) {
+            // L1 evidence (issue #81): the per-class mean fit frob. The re-fit
+            // path reports its own trigger lines; no double count here.
+            const auto mean = [&](int32_t k) {
+                const int64_t n = frob_n_cls[k].load(std::memory_order_relaxed);
+                return n > 0 ? (double) frob_acc_cls[k].load(std::memory_order_relaxed)/n/1e9 : -1.0;
+            };
+            LLAMA_LOG_INFO("kvq: adaptive frob by class (L1 evidence): sink %.4f (n=%d) / window %.4f (n=%d) / aged %.4f (n=%d)\n",
+                    mean(0), (int32_t) frob_n_cls[0].load(std::memory_order_relaxed),
+                    mean(1), (int32_t) frob_n_cls[1].load(std::memory_order_relaxed),
+                    mean(2), (int32_t) frob_n_cls[2].load(std::memory_order_relaxed));
+        }
     }
 }
 
