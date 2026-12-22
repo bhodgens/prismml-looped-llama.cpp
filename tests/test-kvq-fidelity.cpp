@@ -1601,6 +1601,11 @@ static int run_sim(dump_params dp) {
                 g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
                 g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
                 g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, (int) g_cfg.auto_on);
+        if (dp.pass1.empty()) {
+            fprintf(stderr, "sim --loadcap: --pass1 <dump> required for the differing-dump proof\n");
+            return 2;
+        }
+        g_pass1_path = dp.pass1;
         fit_offline(g_cfg.chunk);
         g_bits.exact_values = g_bits.total_values - g_bits.k_values - g_bits.v_values;
         g_bits.exact_bits   = g_bits.exact_values*16;
@@ -1613,11 +1618,6 @@ static int run_sim(dump_params dp) {
                 std::sqrt(g_stats.rt_k_err/std::max(1e-30, g_stats.rt_k_mag)),
                 std::sqrt(g_stats.rt_v_err/std::max(1e-30, g_stats.rt_v_mag)));
         print_bits_account();
-        if (dp.pass1.empty()) {
-            fprintf(stderr, "sim --loadcap: --pass1 <dump> required for the differing-dump proof\n");
-            return 2;
-        }
-        g_pass1_path = dp.pass1;
         dp.sim_pass1_out = dp.pass1;
         return run_pass2(model.get(), dp, n_tok, n_vocab, toks);
     }
