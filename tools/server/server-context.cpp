@@ -4316,6 +4316,18 @@ private:
                                 n_past = 0;
                             }
 
+                            // recurrent memory: the crop below cuts the seq tail at p0, which needs the
+                            // rollback snapshots (n_rs_seq) to rewind the state; without a budget the tail
+                            // state is erased instead, so the cached prefix cannot be trusted - reprocess
+                            if (n_past > 0 && (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt))) {
+                                const auto mem_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                                if (!common_recr_rollback_fits(mem_pos_max, (llama_pos) n_past, llama_n_rs_seq(ctx_tgt))) {
+                                    SLT_INF(slot, "cached prefix of %d tokens exceeds the recurrent rollback budget (%u) - reprocessing\n",
+                                            n_past, llama_n_rs_seq(ctx_tgt));
+                                    n_past = 0;
+                                }
+                            }
+
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored

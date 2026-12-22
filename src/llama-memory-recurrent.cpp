@@ -348,7 +348,15 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     cell.pos = p0 - 1;
                     return true;
                 }
-                return false;
+                // no rollback budget for this crop: with no snapshot planes at all the open-ended
+                // tail crop is an erase-to-end, not a rewind - clear the tail and let the caller
+                // reprocess the tokens (returning false here aborts plain servers on slot reuse)
+                if (n_rs_seq == 0) {
+                    LLAMA_LOG_WARN("%s: erasing tail of sequence %d at pos %d, crop [%d, %d) has no rollback snapshots\n",
+                        __func__, seq_id, cell.pos, p0, p1);
+                } else {
+                    return false;
+                }
             }
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
