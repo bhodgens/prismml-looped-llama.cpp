@@ -2474,7 +2474,7 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
         stat_refit  += n_refit.load(std::memory_order_relaxed);
         stat_bms_on += n_bms_on.load(std::memory_order_relaxed);
         stat_bms_off+= n_bms_off.load(std::memory_order_relaxed);
-        LLAMA_LOG_INFO("kvq: adaptive: %d chunk(s), schedule sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, re-fits %d, budget left %d\n",
+        LLAMA_LOG_INFO("kvq: adaptive: %d chunk(s), schedule (sub-base cap) sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, re-fits %d, budget left %d\n",
                 (int32_t) pub_pages.size(), ad.sink_rate, ad.window_rate, ad.aged_rate, ad.window_chunks,
                 ad.frob_thresh, n_refit.load(std::memory_order_relaxed), refit_left.load(std::memory_order_relaxed));
         if (ad.frob_thresh <= 0.0f) {

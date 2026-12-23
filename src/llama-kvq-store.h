@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -666,21 +667,29 @@ public:
         // with LLAMA_KVQ_ADAPTIVE as the kill switch: ADAPTIVE=0 forces off,
         // ADAPTIVE=<other> implies level 2 (the pre-level behavior).
         int32_t level = 0;
-        // L1 (#81): per-chunk position class rates, fractions of the base bits.
-        // (class of a chunk: 0 = sink chunk (chunk 0, holds the pinned rows),
-        // 1 = sliding window (the newest chunks), 2 = aged). Sub-base rates
-        // (< 1) are the expressible direction: alloc_bits water-fills on the
-        // fractional TOTAL target round(rate*base*D), and the packing is
-        // bit-contiguous (pack_words = ceil(sum/32)), so e.g. 0.75 at base 2
-        // lands some components at 2 bits, the rest at 0 - no word
-        // quantization per component, no layout change. Rates >= 1 clamp at
-        // the provisioned row words, which equals the base at exact D%32==0
-        // packing (#81 evidence comment: above-base is a structural no-op
-        // without spare words); the re-fit (L2) is therefore the only path
-        // back UP, from a scheduled sub-base rate to the base bits.
-        float sink_rate   = 1.0f; // LLAMA_KVQ_BITS_SINK   (e.g. 1.0 = base)
-        float window_rate = 1.0f; // LLAMA_KVQ_BITS_WINDOW (e.g. 1.0 = base)
-        float aged_rate   = 1.0f; // LLAMA_KVQ_BITS_AGED   (e.g. 0.5 = fewer)
+        // L1 (#81, owner ruling: SUB-BASE-ONLY schedule): per-chunk position
+        // class rates, fractions of the base bits. No class ever allocates
+        // ABOVE the base: sink and window stay at the base (they are the
+        // quality anchor - sinks are pinned rows, the window is what
+        // attention reads), aged defaults below it (0.5 of base, the frob
+        // evidence direction). (class of a chunk: 0 = sink chunk (chunk 0,
+        // holds the pinned rows), 1 = sliding window (the newest chunks),
+        // 2 = aged). Sub-base rates are the expressible direction:
+        // alloc_bits water-fills on the fractional TOTAL target
+        // round(rate*base*D), and the packing is bit-contiguous
+        // (pack_words = ceil(sum/32)), so e.g. 0.75 at base 2 lands some
+        // components at 2 bits, the rest at 0 - no word quantization per
+        // component, no layout change. The parse clamps every rate at 1.0
+        // and kvq_adaptive_rate re-clamps defensively: with the exact
+        // D%32==0 packing the word cap equals the base (#81 evidence
+        // comment), so above-base rates are structural no-ops anyway - the
+        // word-cap clamp in fit_unit stays only as a safety net and is
+        // never hit by a sub-base schedule. The ONLY path back up is the
+        // L2 re-fit (level 2): a high-frob chunk re-fits ONCE at the base
+        // bits - the designed exception, since the base is the ceiling.
+        float sink_rate   = 1.0f; // LLAMA_KVQ_BITS_SINK   (1.0 = base, clamped at 1)
+        float window_rate = 1.0f; // LLAMA_KVQ_BITS_WINDOW (1.0 = base, clamped at 1)
+        float aged_rate   = 0.5f; // LLAMA_KVQ_BITS_AGED   (0.5 default: the schedule spends down)
         int32_t window_chunks = 2; // LLAMA_KVQ_BITS_WINDOW_N (newest chunks = window)
         // L2 (#82): frob-triggered per-chunk re-fit, one at most, from the
         // scheduled sub-base rate back up to the base bits (the ceiling: the
@@ -721,9 +730,12 @@ public:
         if (!c.on) {
             return c; // default OFF: identical rates, no re-fit
         }
-        c.sink_rate     = kvq_env_float("LLAMA_KVQ_BITS_SINK", 1.0f);
-        c.window_rate   = kvq_env_float("LLAMA_KVQ_BITS_WINDOW", 1.0f);
-        c.aged_rate     = kvq_env_float("LLAMA_KVQ_BITS_AGED", 1.0f);
+        // sub-base-only schedule (owner ruling): every rate clamps into
+        // (0, 1] - a rate above 1 would be a structural no-op at the word
+        // cap anyway, so the parse drops it to the base explicitly
+        c.sink_rate     = std::min(1.0f, std::max(kvq_env_float("LLAMA_KVQ_BITS_SINK",   1.0f), std::numeric_limits<float>::min()));
+        c.window_rate   = std::min(1.0f, std::max(kvq_env_float("LLAMA_KVQ_BITS_WINDOW", 1.0f), std::numeric_limits<float>::min()));
+        c.aged_rate     = std::min(1.0f, std::max(kvq_env_float("LLAMA_KVQ_BITS_AGED",   0.5f), std::numeric_limits<float>::min()));
         c.window_chunks = kvq_env_int("LLAMA_KVQ_BITS_WINDOW_N", 2);
         // L2 knobs only at level 2: L1 is the pure position schedule
         if (c.level >= 2) {
@@ -767,7 +779,11 @@ public:
     }
 
     static float kvq_adaptive_rate(int32_t cls, const kvq_adaptive_cfg & cfg) {
-        return cls == 0 ? cfg.sink_rate : (cls == 1 ? cfg.window_rate : cfg.aged_rate);
+        // defensive re-clamp: the schedule never allocates above the base
+        // (sub-base-only ruling); fit_unit's word-cap clamp is the packing
+        // safety net, not a schedule feature
+        const float r = cls == 0 ? cfg.sink_rate : (cls == 1 ? cfg.window_rate : cfg.aged_rate);
+        return std::min(1.0f, std::max(r, 0.0f));
     }
 
     // the LRU core of place(), one kv head, static inline so the CPU unit

@@ -1610,6 +1610,164 @@ static void test_adaptive_bits() {
         }
         restore();
     }
+
+    // k) sub-base-only schedule semantics (the owner ruling): the parse
+    //    clamps every rate into (0, 1], the aged default is 0.5, sink/window
+    //    default at the base, and kvq_adaptive_rate re-clamps defensively
+    {
+        std::map<std::string, std::string> saved;
+        for (const char * k : {"LLAMA_KVQ_ADAPTIVE", "LLAMA_KVQ_ADAPTIVE_BITS", "LLAMA_KVQ_BITS_SINK",
+                "LLAMA_KVQ_BITS_WINDOW", "LLAMA_KVQ_BITS_AGED", "LLAMA_KVQ_BITS_WINDOW_N"}) {
+            const char * v = getenv(k);
+            if (v) {
+                saved[k] = v;
+                unsetenv(k);
+            }
+        }
+        auto restore = [&]() {
+            for (const auto & kv : saved) {
+                setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+        };
+        auto with_env = [&](const std::vector<std::pair<const char *, const char *>> & kvps) {
+            for (const char * k : {"LLAMA_KVQ_ADAPTIVE", "LLAMA_KVQ_ADAPTIVE_BITS", "LLAMA_KVQ_BITS_SINK",
+                    "LLAMA_KVQ_BITS_WINDOW", "LLAMA_KVQ_BITS_AGED", "LLAMA_KVQ_BITS_WINDOW_N"}) {
+                unsetenv(k);
+            }
+            for (const auto & kvp : kvps) {
+                setenv(kvp.first, kvp.second, 1);
+            }
+        };
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.sink_rate == 1.0f && c.window_rate == 1.0f,
+                    "default schedule: sink/window AT the base (quality anchor)");
+            CHECK(c.aged_rate == 0.5f,
+                    "default schedule: aged 0.5 of base (the sub-base direction)");
+        }
+        // above-base env values clamp DOWN to the base at parse time
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}, {"LLAMA_KVQ_BITS_SINK", "1.25"},
+                  {"LLAMA_KVQ_BITS_WINDOW", "4.0"}, {"LLAMA_KVQ_BITS_AGED", "2.0"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.sink_rate == 1.0f && c.window_rate == 1.0f && c.aged_rate == 1.0f,
+                    "rates above 1 clamp to the base at parse (sub-base-only)");
+        }
+        // below-base env values pass through; negative clamps into [0, 1]
+        with_env({{"LLAMA_KVQ_ADAPTIVE_BITS", "1"}, {"LLAMA_KVQ_BITS_AGED", "0.75"},
+                  {"LLAMA_KVQ_BITS_SINK", "-1"}});
+        {
+            auto c = llama_kvq_store::kvq_adaptive_cfg_parse();
+            CHECK(c.aged_rate == 0.75f, "sub-base rate passes through");
+            CHECK(c.sink_rate >= 0.0f && c.sink_rate <= 1.0f, "negative rate clamps into [0, 1]");
+        }
+        // kvq_adaptive_rate re-clamps defensively: any cfg hand-built above
+        // 1 still schedules at the base
+        {
+            llama_kvq_store::kvq_adaptive_cfg cfg;
+            cfg.sink_rate = 1.5f;
+            cfg.window_rate = 9.0f;
+            cfg.aged_rate = 2.0f;
+            CHECK(llama_kvq_store::kvq_adaptive_rate(0, cfg) == 1.0f, "rate(0) re-clamps at 1");
+            CHECK(llama_kvq_store::kvq_adaptive_rate(1, cfg) == 1.0f, "rate(1) re-clamps at 1");
+            CHECK(llama_kvq_store::kvq_adaptive_rate(2, cfg) == 1.0f, "rate(2) re-clamps at 1");
+        }
+        restore();
+    }
+
+    // l) the word-cap clamp never fires under a sub-base schedule (the
+    //    safety-net assertion): at every supported base (1/2/4/8) and every
+    //    schedule rate in (0, 1], the bits sum fits the provisioned words
+    //    with room - the pack width is strictly below the row width whenever
+    //    the rate is below 1, and equal-but-not-over at 1. The GGML_ASSERT
+    //    in fit_unit is the backstop; these cells prove the schedule cannot
+    //    reach it.
+    {
+        const float rates[] = {1.0f, 0.75f, 0.5f, 0.25f};
+        const int32_t bases[] = {1, 2, 4, 8};
+        for (int32_t base : bases) {
+            const int32_t nwkc = (base*D + 31)/32;
+            for (float rate : rates) {
+                double fr = -1.0;
+                CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                            nwkc, nwv_row, (float) base, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                            nullptr, rate, 0.0f, &fr),
+                        "sub-base matrix fit runs (no capacity assert)");
+                const float * aux = (const float *) (pool.tab_ptr(1, 0) + (size_t) D*D);
+                int32_t sum = 0, mx = 0;
+                for (int c = 0; c < D; ++c) {
+                    sum += (int32_t) aux[2*D + c];
+                    mx  = std::max(mx, (int32_t) aux[2*D + c]);
+                }
+                const int32_t words = (sum + 31)/32;
+                CHECK(words <= nwkc, "pack words inside the provisioned code words (cap never hit)");
+                if (rate < 1.0f) {
+                    // the sub-base invariant: the spend lands strictly below
+                    // the base budget. (The pack can fill the last word at an
+                    // odd boundary - e.g. base 1 rate 0.75 sums 48 of the 64
+                    // bits a 2-word row holds - which is still 25% under
+                    // base, not a cap hit.)
+                    CHECK(sum < base*D, "sub-base spend strictly below the base budget");
+                }
+                CHECK(mx <= 8, "sub-base matrix inside the #159 aux-bits guard");
+            }
+        }
+        // V at base 1: the tighter row (gain word rides nwv_row) - the
+        // sub-base pack stays strictly under the code words there too
+        for (float rate : {1.0f, 0.5f}) {
+            const int32_t nwv = nwv_row - 1;
+            CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 1, C, D, ROW,
+                        nwv_row, nwv_row, 1.0f, pool.tab_ptr(1, 0), (uint8_t *) pool.vc_ptr(1, 0),
+                        nullptr, rate, 0.0f, nullptr),
+                    "V sub-base fit runs (no capacity assert)");
+            const float * auxv = (const float *) (pool.tab_ptr(1, 0) + (size_t) D*D);
+            int32_t sumv = 0;
+            for (int c = 0; c < D; ++c) {
+                sumv += (int32_t) auxv[2*D + c];
+            }
+            const int32_t wordsv = (sumv + 31)/32;
+            CHECK(wordsv <= nwv, "V pack words inside the code words (gain word excluded)");
+            if (rate < 1.0f) {
+                CHECK(sumv < 1*D, "V sub-base spend strictly below the base budget");
+            }
+        }
+    }
+
+    // m) frob monotonicity at a coarser base + the L2 climb interaction at
+    //    base 4: the schedule spends down, the re-fit restores the base -
+    //    never above it (the designed exception)
+    {
+        const int32_t base4 = 4;
+        const int32_t nwk4 = (base4*D + 31)/32;
+        double fr10 = -1, fr075 = -1, fr05 = -1;
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk4, nwv_row, (float) base4, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 1.0f, 0.0f, &fr10), "base-4 rate-1 fit runs");
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk4, nwv_row, (float) base4, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 0.75f, 0.0f, &fr075), "base-4 rate-0.75 fit runs");
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(1, 0), 0, 0, C, D, ROW,
+                    nwk4, nwv_row, (float) base4, pool.tab_ptr(1, 0), pool.kc_ptr(1, 0),
+                    nullptr, 0.5f, 0.0f, &fr05), "base-4 rate-0.5 fit runs");
+        CHECK(fr10 < fr075 && fr075 < fr05, "frob monotone in the rate at base 4 (1.0 < 0.75 < 0.5)");
+        // the L2 climb: scheduled 0.5 at base 4, trigger below the scheduled
+        // frob -> one re-fit lands EXACTLY at the base budget, never above
+        double fr_sched = -1.0, fr_refit = -1.0;
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(2, 0), 0, 0, C, D, ROW,
+                    nwk4, nwv_row, (float) base4, pool.tab_ptr(2, 0), pool.kc_ptr(2, 0),
+                    nullptr, 0.5f, 0.0f, &fr_sched), "base-4 scheduled fit with frob readout");
+        CHECK(llama_kvq_store::kvq_test_fit_unit(pool.rows_ptr(2, 0), 0, 0, C, D, ROW,
+                    nwk4, nwv_row, (float) base4, pool.tab_ptr(2, 0), pool.kc_ptr(2, 0),
+                    nullptr, 0.5f, fr_sched*0.75f, &fr_refit), "base-4 re-fit runs");
+        CHECK(fr_refit < fr_sched, "base-4 re-fit frob below the scheduled frob");
+        const float * aux4 = (const float *) (pool.tab_ptr(2, 0) + (size_t) D*D);
+        int32_t sum4 = 0;
+        for (int c = 0; c < D; ++c) {
+            sum4 += (int32_t) aux4[2*D + c];
+        }
+        CHECK(sum4 == base4*D, "base-4 re-fit restores the base budget exactly (never above base)");
+    }
 }
 
 int main() {
