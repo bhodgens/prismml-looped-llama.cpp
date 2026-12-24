@@ -2388,7 +2388,7 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             // when the controller runs
             double frob_local = -1.0;
             if (!kvq_test_fit_unit(rows, g, is_v, n_crow, (int32_t) D, ROW,
-                        nwk, nwv_row, is_v ? (float) params.bits_v : (float) params.bits_k,
+                        nwk, nwv_row, is_v ? (float) fit_v : (float) fit_k,
                         tab_row, dst, prof ? local : nullptr, rate, thr, &frob_dd,
                         auto_on ? &frob_local : nullptr)) {
                 if (thr > 0.0f) {
