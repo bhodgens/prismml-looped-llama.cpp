@@ -28,8 +28,12 @@
 #         override. CA-18: the dense f16-KV "off" baseline at 256K is marginal
 #         on 31.86 GiB (31.60 GiB needed) - pass --off-fallback q8 at 256K and
 #         the script substitutes the q8 row as the recorded baseline.
-#   socrates: CUDA_VISIBLE_DEVICES=0, pgrep pre-flight, wait-and-retry 240 s
-#         backoff, never kill foreign pids, load-avg < 1 before every rep.
+#   socrates: pgrep pre-flight, wait-and-retry 240 s backoff, never kill foreign
+#         pids, load-avg < 1 before every rep. Device pin resolved by probe: the
+#         2026-12 socrates reboot moved ordinals (GPU 0 is now an RTX 3090, the
+#         V100 is GPU 1), so the CUDA arm requires a Tesla V100 - see the
+#         GPU_TAG/kvq_cuda_dev resolution below; HIP_VISIBLE_DEVICES=0 (R9700)
+#         on borg is unchanged.
 #   VRAM/pinned byte deltas recorded per cell from -lv 4 logs at -c 262144.
 #
 # usage: scripts/kvq-perf.sh <build-dir> <model.gguf> <out-dir> [--tier tiny]
@@ -74,6 +78,25 @@ JSON="$OUT/kvq-perf.json"
 : > "$JSON"; echo "[" >> "$JSON"
 FIRST=1
 BAR_MISS=0
+
+# CUDA device guard for the socrates V100 rows (informative). GPU_TAG=<ordinal|UUID>
+# wins. The 2026-12 socrates reboot put an RTX 3090 at ordinal 0 and the V100 at
+# ordinal 1, so a blind ordinal pin would silently bench the wrong card: on a
+# host with nvidia-smi, a Tesla V100 must be found or the run dies. On a host
+# without nvidia-smi (borg HIP leg) the guard is a no-op. Borg HIP pins
+# (R9700 = HIP 0) are unchanged. Resolved in the main shell so a die() here
+# really stops the script (a $(...) subshell would swallow it).
+CUDA_DEV=""
+if [[ -n "${GPU_TAG:-}" ]]; then
+    CUDA_DEV=$GPU_TAG
+else
+    _KVQ_SMI=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null)
+    if [[ -n "$_KVQ_SMI" ]]; then
+        CUDA_DEV=$(printf '%s\n' "$_KVQ_SMI" | awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+        [[ -n "$CUDA_DEV" ]] || die "nvidia-smi shows no Tesla V100 (found: $_KVQ_SMI); set GPU_TAG=<ordinal|UUID>"
+    fi
+fi
+[[ -n "$CUDA_DEV" ]] && echo "kvq-perf: CUDA device = $CUDA_DEV ($(nvidia-smi --query-gpu=name --format=csv,noheader -i "$CUDA_DEV" 2>/dev/null))"
 
 # load-avg gate (copy of kvq-band-sweep.sh:22-31 semantics, macOS portable)
 loadavg() {

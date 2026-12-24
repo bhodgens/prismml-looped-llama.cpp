@@ -114,7 +114,7 @@ int main() {
             double frob_local = -1.0;
             if (!llama_kvq_store::kvq_test_fit_unit(rows, g, is_v, C, D, ROW,
                         nwk, nwv_row, is_v ? (float) fit_v : (float) fit_k,
-                        tab_row, dst, nullptr, &frob_local)) {
+                        tab_row, dst, nullptr, 0.0f, 0.0f, nullptr, &frob_local)) {
                 CHECK(false, "fit unit failed");
             }
             if (frob_local >= 0.0) {

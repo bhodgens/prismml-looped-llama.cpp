@@ -461,12 +461,19 @@ try:
 except Exception as exc:
     json.dump({"qid": qid, "error": f"{type(exc).__name__}: {exc}"}, open(outj, "w"))
     sys.exit(0)
+# gh104 canonical parse (qwen35_looped/deepseek-think family): text inside
+#  lands in reasoning_content, text after in content; truncation
+# mid-think leaves content empty. Fall back to reasoning_content so grading
+# sees real text; flag rows where BOTH fields are empty (vacuous class).
+parsed = content if content.strip() else reasoning
+empty_text = not (content.strip() or reasoning.strip())
 dt = time.time() - t0
-code = extract_code(content, LMStyle.OpenAIChat)
+code = extract_code(parsed, LMStyle.OpenAIChat)
 wall = finish == "length"
 rec = {"qid": qid, "finish": finish, "wall": wall, "wall_position": usage.get("completion_tokens"),
        "completion_tokens": usage.get("completion_tokens"), "prompt_tokens_reported": usage.get("prompt_tokens"),
        "seconds": round(dt, 1), "code_chars": len(code), "code": code,
+       "content_chars": len(content), "reasoning_chars": len(reasoning), "empty_text": empty_text,
        "content_tail": content[-400:]}
 # EXECUTED-TEST grading (no LLM judges): run the problem's unit tests
 if code:
@@ -584,6 +591,10 @@ except Exception:
     print('ERR'); sys.exit()
 if 'error' in r or not r.get('finish'):
     print('ERR'); sys.exit()
+# gh104 vacuity: parsed text (content OR reasoning_content) empty => the row
+# measures nothing, never a silent pass/fail.
+if r.get('empty_text'):
+    print('VOID-EMPTY'); sys.exit()
 print('pass' if r.get('pass') else 'fail')" > /tmp/step9.verdict.$$
     local v; v=$(cat /tmp/step9.verdict.$$); rm -f /tmp/step9.verdict.$$
     if [[ "$arm" == "kvq" && "$v" != "ERR" ]]; then
@@ -643,7 +654,22 @@ SUMMARY="$OUT/step9-summary.txt"
 echo
 echo "artifacts: $RESULTS_TSV $SUMMARY $OUT/requests/ $OUT/logs/ $OUT/prompt-tokens-measured.txt"
 
+# gh104 cell-level vacuity guard: if parsed text was empty for >20% of the
+# cell rows, the whole cell is VOID (never a silent pass) - exit nonzero.
+CONTENT_VOID=$($PY -c "
+import json, glob
+rows = [json.load(open(p)) for p in glob.glob('$OUT/requests/*.json')]
+err = [r for r in rows if 'error' not in r]
+if not err:
+    print(0); raise SystemExit
+bad = sum(1 for r in err if r.get('empty_text'))
+print(1 if bad * 5 > len(err) else 0)")
+if [[ "$CONTENT_VOID" == "1" ]]; then
+    echo "gh104 GUARD: >20% of cell rows had EMPTY parsed text (content+reasoning_content) - cell VOID"
+fi
+
 # exit contract: 1 if any kvq cell is VOID (a vacuous cell is never a pass);
 # band report itself is NOT a gate and never sets the exit code.
 if (( BAND_VOID > 0 )); then exit 1; fi
+if [[ "$CONTENT_VOID" == "1" ]]; then exit 1; fi
 exit 0

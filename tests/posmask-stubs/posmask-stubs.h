@@ -36,7 +36,7 @@ GGML_API void ggml_flash_attn_ext_set_posmask(
 GGML_API bool ggml_flash_attn_ext_get_posmask(const struct ggml_tensor * a,
     struct ggml_tensor ** kpos, struct ggml_tensor ** qpos, int32_t * n_window);
 // shapes: kpos I32 [n_kv], qpos I32 [n_tps]; n_window INT32_MAX = unbounded.
-// Op slot layout: kpos = src[6], qpos = src[7].
+// Op slot layout: kpos = src[8], qpos = src[9] (src[6]/src[7] hold any indexed bias).
 
 // ---- C2: backend capability (byte-match master.md C2) ----
 // true: CUDA, HIP. false: everything else (CPU stays FALSE).

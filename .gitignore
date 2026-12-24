@@ -158,3 +158,6 @@ AGENTS.local.md
 build-looped/
 .venv-looped/
 Testing/
+
+# session scratch (#162): never track
+.scratch/

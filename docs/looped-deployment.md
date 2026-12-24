@@ -170,8 +170,18 @@ branch `prism` and its `llama-server` binary contains **no looped strings**. Tha
 NOT apply to the looped repo: `~/git/bhodgens-llama.cpp/build-cuda/bin/llama-cli` is a
 current `looped-qwen35`/`ws1-mtp-map` CUDA build (verified 2026-12-02: contains
 `llama_model_qwen35_looped` symbols and runs `looped graph passes = N`). Use that path
-for all commands below. Never touch the RTX 3060 (GPU 1) per standing
-GPU-window etiquette; pin `CUDA_VISIBLE_DEVICES=0`.
+for all commands below. Never touch the RTX 3060 (GPU 2 since the 2026-12 reboot) per
+standing GPU-window etiquette. Pin the device by MODEL, not ordinal: the same reboot
+moved the V100 from GPU 0 to GPU 1 (GPU 0 is now an RTX 3090), so a blind
+`CUDA_VISIBLE_DEVICES=0` silently lands on the wrong card. Resolve it once per shell:
+
+```
+SOCRATES_GPU=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | \
+  awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+```
+
+or force it with `SOCRATES_GPU=<ordinal|UUID>` (repo scripts accept this, and
+`scripts/looped-run.sh` also accepts `GPU_TAG`).
 
 Command lines (policy corrected 2026-12-09: rms-guard (c867e0fd5) + reuse fix (2afb5102a)
 retired the -fa-off mandate at T>=2 - ws55 re-gate T=3+MTP with -fa on + BATCH_INVARIANT =
@@ -184,20 +194,21 @@ medium-40 37/40 vs 28 free-think (+9/0, p=0.0039; seed-43 replicate 36/40), easy
 no regression; mean output tokens 4819->3309 on medium (-31%), easy arm mean 1002. Hard tier (ws82 interim): budget ties free-thinking (net 0) - safe there too; do NOT default enable_thinking=false (net -4 on hard, p=0.42, 21 fail_exec - hard problems need the derivation; think-off stays a latency-only opt-in):
 
 ```
+# resolve the V100 by model first (see the pinning note above); then:
 # T=1 + coding default --reasoning-budget 4096 (add it to any pass count for coding traffic)
 # (FA stays ON here; MTP pays: 81.0 t/s vs 61.8 MTP-off)
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES=1 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf --reasoning-budget 4096 \
   -ngl 999 --flash-attn on --spec-type draft-mtp -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
 # T=2 SHIP (-fa on + MTP, 63.1 t/s V100, 72/75 ws62):
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
   --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
 
 # T=3 SHIP (-fa on + MTP, 52.7 t/s V100 / 57.0 R9700, 72/75 ws62):
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 2 \
   --spec-draft-n-min 0 --spec-draft-p-min 0.1 -c 4096 --host 0.0.0.0 --port 8080 --jinja
@@ -207,7 +218,7 @@ env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=3 \
 # EXPERIMENTAL alternate combo (restores FA prefill throughput without the wall):
 # GGML_CUDA_BATCH_INVARIANT=1 + -fa on. Wall-free on the 8-prompt repro set; the
 # n=20 + MTP validation is pending -- treat as experimental, not a ship default.
-env CUDA_VISIBLE_DEVICES=0 GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" GGML_CUDA_BATCH_INVARIANT=1 LLAMA_LOOPED_PASSES=2 \
   llama-server --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
   -ngl 999 --flash-attn on -c 4096 --host 0.0.0.0 --port 8080 --jinja
 ```
@@ -241,7 +252,10 @@ After=network-online.target
 [Service]
 Type=simple
 User=caimlas
-Environment=CUDA_VISIBLE_DEVICES=0
+# MUST be the Tesla V100's ordinal. Verify with nvidia-smi before install:
+# after the 2026-12 socrates reboot the V100 is GPU 1 (GPU 0 = RTX 3090,
+# GPU 2 = RTX 3060). systemd cannot probe, so re-check on every host change.
+Environment=CUDA_VISIBLE_DEVICES=1
 Environment=LLAMA_LOOPED_PASSES=1
 ExecStart=/home/caimlas/git/looped-v100/build/bin/llama-server \
   --model /home/caimlas/models/looped-omega0-vendorhead.gguf \
@@ -285,7 +299,7 @@ before shipping.
 
 ```
 # looped T=1, greedy, fixed prompt, 24 tokens
-env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=1 llama-cli \
+env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES=1 llama-cli \
   --model /home/caimlas/models/looped-omega0-vendorhead.gguf -ngl 999 \
   --flash-attn off --temp 0 -p "The capital of France is" -n 24
 # vs stock trunk same prompt; compare token streams (use -verbose prompt tokens
@@ -432,9 +446,14 @@ scripts/looped-run.sh --platform 9700  --T 3 --exec    # maintenance window only
 ```
 
 Default is dry-run (prints the command). `--exec` runs it. Env overrides:
-`LLAMA_SERVER`, `PORT` (8080), `CTX_SIZE` (4096). The script bakes in: `-ngl 999`
-always; `--flash-attn off` on v100 T>=2 (confirmed policy, section 0.3); the `HIP_VISIBLE_DEVICES`
-pin per card; the AMD MTP-loss warning on stderr; `--nomtp-for-prefill` forcing MTP off.
+`LLAMA_SERVER`, `PORT` (8080), `CTX_SIZE` (4096), `GPU_TAG` (v100 device ordinal
+or UUID; without it the v100 arm probes nvidia-smi for a Tesla V100 and hard
+fails if none is found - the 2026-12 socrates reboot moved ordinals). The
+script bakes in: `-ngl 999`
+always; `--flash-attn off` on v100 T>=2 (confirmed policy, section 0.3); the
+device pin per card (borg HIP ordinals unchanged: strix = HIP 1, 9700 = HIP 0;
+v100 = probe or `GPU_TAG`); the AMD MTP-loss warning on stderr; `--nomtp-for-prefill`
+forcing MTP off.
 
 ---
 
@@ -545,6 +564,13 @@ NOT 4x on the whole cache. Host pages at 256K/T=1 are ~10.07 GiB pinned RAM.
 | `--kvq-bits-k` / `--kvq-bits-v` | 2 / 1 | K2V1 default bit budgets |
 | `--kvq-lead` | 2 | N-2 lookahead depth in chunks (T=1 assumption) |
 | `LLAMA_KVQ_DISABLE=<any>` | unset | kill switch -> full dense/f16 path, zero kvq nodes (src/llama-graph.cpp:87-90; getenv-presence, so `=0` STILL disables) |
+| `LLAMA_KVQ_DENSE_FALLBACK=<any>` | unset | gh #66/#71 escape hatch: in ring mode the store otherwise overrides the posmask gate so the packed node runs (llama-graph.cpp:3348-3349); setting this restores the dense q8_0 FA path - bit-exact vs stock q8 (verified in the campaign). getenv-presence, so `=0` still disables |
+| `LLAMA_KVQ_FORCE_NP=<any>` | unset | gh #73: `--kvq` clamps `-np` to 1 (single-stream contract OQ4); setting this keeps `-np N` (common/common.cpp:1462-1466). Eligibility then refuses multi-seq, so inference stays dense via OQ4 - bit-exact vs stock q8. getenv-presence |
+| `LLAMA_KVQ_SYNC_PUBLISH=<any>` | unset | gh #64 opt-out: the chunk fit runs on the worker thread by default now (async handoff, src/llama-kvq-store.cpp:1965); unpublished rows ride the precise tail window until the next poll's join. Setting this restores the old inline fit on the poll thread (the decode-thread stall at chunk boundaries) |
+| `LLAMA_KVQ_FIT_THREADS=<N>` | unset | gh #64 test knob: fit fan width; 0/unset = auto (one thread per unit up to hw concurrency), 1 = the old serial fit path (src/llama-kvq-store.h:433) |
+| `LLAMA_KVQ_FIT_PROFILE=<any>` | unset | gh #64 test knob: prints the per-phase fit histogram (src/llama-kvq-store.cpp:1846) |
+| `LLAMA_KVQ_UP_REPEAT=<k>` | unset (=1) | test knob: repeats every base upload k times to emulate a slower bus (src/llama-kvq-store.cpp:535) |
+| `LLAMA_KVQ_TEST_GEOM=<crow,prefetch_n,cap>` | unset | test knob: shrinks the coarse geometry so a tiny fixture can cross chunk boundaries; unit/e2e cells only (src/llama-kvq-store.cpp:79) |
 | chunk rows | 8192 | rows per codec chunk (`--kvq` has no CLI override; cparam `kvq_chunk_rows`) |
 | pinned sinks | 4 | `kvq_n_sink` rows never evicted |
 | (2026-12-08) quality status | - | band pending owner ruling - DO NOT cite any kvq quality number except this 32K table (the CA-30 32K sim row in 7.4) |
@@ -611,6 +637,13 @@ KERNEL VERIFICATION (2026-12-08, CA-26/27/32; leaves 02a/02b/06 all REVIEWED + C
 | F5, V100 SIMT | socrates V100 | green, nmse <= 7.3e-07, bitwise (2 determinism bugs found + fixed, CA-27) |
 | F9, HIP SIMT | borg gfx1201 + gfx1151 | green BOTH targets, nmse <= 7.3e-07, 30/30 bitwise |
 
+W1 STOCK BASELINE (2026-12-10, R9700, build b12424, STOCK decode no-MTP, labeled rows):
+R9700 tg128 15.21 +-0.05 t/s (r5) @load 3.1; pp2048 346.76 +-1.11 t/s (r3).
+
+POST-FIX PARITY (2026-12-12): tg128 llama-bench q8 56.02 +-0.11 t/s | kvq tier-2
+55.80 t/s (0.996x) | kvq tier-1 55.68 t/s (r3, build b12553). kvq now within 0.4 pct
+of the q8 baseline at tg128.
+
 FLEET NOTE (CA-25): findings-s3's premise "no Ampere+ GPU in the fleet" was WRONG - socrates
 has a third GPU, RTX 3060 12GB (sm_86). It serves correctness cells only; the 11.9 GB VRAM
 cannot hold deep-context cells, so the perf bar stays on borg R9700 per #9.
@@ -674,3 +707,91 @@ stop-recommendation on top-1 < 0.90 at 128K), `scripts/kvq-perf.sh` (matrix + ba
 (step 9: identical ~126K filler preamble both arms + per-request activation proof +
 saturation screening, CA-17 item 3) run from the same evidence dirs under
 ~/git/kvq-eval/ on the hosts.
+
+### 7.7 Dials reference + shipped config + sweep plan (issue #79)
+
+Every knob that changes kvq behavior, one row per dial. "Ship status" labels:
+**proven** (default-off identity + band or parity evidence on the ruling config),
+**band-re-arm-required** (works, but any ship claim needs the C5b band re-run for
+that config first - owner gate), **research** (no ship path, evidence sim-only or
+placeholder thresholds).
+
+#### 7.7.1 Dial table
+
+| dial | CLI / env | values | default | measured effect | interactions | ship status |
+|---|---|---|---|---|---|---|
+| mode enable | `--kvq` / `LLAMA_ARG_KVQ` | flag | OFF | default-off doctrine: absent flag = zero kvq nodes, byte-identical (parity cell P4) | implies `-ctk q8_0 -ctv q8_0` and `-fa on` (arg.cpp:2498-2511) | proven (identity) |
+| tier | `--kvq-tier N` / `LLAMA_ARG_KVQ_TIER` | 1 (VRAM) / 2 (host) | 2 | tier-1 = capacity mode: q8 parity at shallow-mid ctx + VRAM win; tier-2 depth cost is the #66/#67/#110 line | tier-1 never engages below ~131K on 12 GB cards (gh80: 4096 resident slots < 8192-row chunks, chunks_fit=0, dense no-op at 31K/65K); Strix host tier is same-LPDDR5x (downgraded, leaf 06) | tier-1 proven (capacity); tier-2 band-re-arm-required |
+| K bits | `--kvq-bits-k N\|auto` / `LLAMA_ARG_KVQ_BITS_K` | 1..8, or `auto` (#83 branch) | 2 | THE quality lever at fixed kernels: sealkv A/B + #71 re-gate show 2/1 fails band + adversarial-text degeneration, 4/4 generates clean; effective bits per chunk-8192 b/v: base 1.794, +BMS 2.048, +sink 2.548 (tables 0.263 = biggest single lever) | in auto mode the explicit value is the CAP (floor 2bK/1bV); interacts with resident-cap (bigger tables = more VRAM per resident row) | band-re-arm-required |
+| V bits | `--kvq-bits-v N\|auto` / `LLAMA_ARG_KVQ_BITS_V` | 1..8, or `auto` (#83 branch) | 1 | see K bits; V rides the same effective-bits accounting | in auto mode the explicit value is the CAP (floor 1bV) | band-re-arm-required |
+| resident cap | `--kvq-resident-cap N` / `LLAMA_ARG_KVQ_RESIDENT_CAP` | rows | 4096 | more q8 rows in VRAM = less coarse-scan load = faster AND closer to q8, VRAM linear; ALSO the engagement floor: cap < 8192 means no chunk ever fits resident (gh80 dense no-op) | gates tier-1 engagement at shallow ctx on 12 GB cards; trades against bits (table VRAM per row) | proven (mechanism); swept value pending #67/#110 |
+| lookahead | `--kvq-lead N` / `LLAMA_ARG_KVQ_LEAD` | chunks | 2 | N-2 lookahead; lead window = recall vs state-machine cost | T=1 assumption; lead=1 halves the window but recall cliff unproven (leaf 05 trigger 4) | proven at 2 (default); other values research |
+| sinks | (no CLI; `kvq_n_sink`) | rows | 4 | pinned attention-sink rows never evicted | sink-exact(128) is a sim-only shaping lever (2.548 b/v effective); live CLI form does not exist | proven at 4; sink-exact research |
+| chunk rows | (no CLI; `kvq_chunk_rows`) | rows | 8192 | frozen by leaf 01 from C2; the engagement granularity | resident-cap must be >= chunk rows for any packed-path engagement | frozen |
+| BMS-K | sim harness only: `--bms 16` (test-kvq-fidelity), `--bms-v 0` to keep V legacy | dim count | off in ship binaries | effective bits 1.794 -> 2.048 b/v; BMS-on-V is net-negative (ruled OFF in every fair cell) | sim shaping lever; interacts with sink/window-exact | research (sim-only) |
+| RHT / window-exact / v-writeback | sim harness only: `--rht`, `--window 256`, `--v-writeback 0/1` | - | off | shaping cell D/E levers (issue #27 sweep); no live CLI | sim-only, pairs with BMS rows | research (sim-only) |
+| kill switch | `LLAMA_KVQ_DISABLE=<any>` | presence | unset | full dense/f16 path, zero kvq nodes; presence-based (`=0` STILL disables) | overrides everything, emergency-only | proven |
+| dense fallback | `LLAMA_KVQ_DENSE_FALLBACK` | presence | unset | restores the old dense numerics of the q8-identical path (llama-graph.cpp:3574-3577) | none at ship defaults | proven |
+| fit threads | `LLAMA_KVQ_FIT_THREADS=N` | 0 = auto | 0 | fit fan width, perf-only, codes unchanged | none (determinism-safe) | proven |
+| N-parallel guard | `LLAMA_KVQ_FORCE_NP=1` | presence | unset | keeps n_parallel=N instead of forcing 1 -> stays dense (OQ4 refusal escape) | multi-seq is hard-refused anyway | proven |
+
+Feature-branch dials (UNMERGED, no ship status until they land + band re-arm):
+
+| dial | branch | CLI / env | values | default | effect | ship status |
+|---|---|---|---|---|---|---|
+| adaptive bits L1 (#81) | feat/kvq-adaptive-bits @ 84da33df9 | `LLAMA_KVQ_ADAPTIVE=<presence>` + per-class rates | rates 0.0..x fractions of base bits | OFF; on = all rates 1.0 (identity) | per-chunk position-class bit schedule: `LLAMA_KVQ_BITS_SINK` (chunk 0), `LLAMA_KVQ_BITS_WINDOW` (newest `LLAMA_KVQ_BITS_WINDOW_N` chunks, default 2), `LLAMA_KVQ_BITS_AGED` (the rest) | band-re-arm-required (default-off identity proven) |
+| adaptive bits L2 (#82) | feat/kvq-adaptive-bits @ 84da33df9 | `LLAMA_KVQ_FROB_THRESH=f`, `LLAMA_KVQ_FROB_BUDGET=n`, `LLAMA_KVQ_BMS_GATE=<presence>` | thresh > 0 arms; budget caps re-fits per publish | 0 / 0 / off | frob-triggered per-chunk re-fit at base bits, one at most, budget-capped; BMS-on-K only when frob ok | band-re-arm-required (default-off identity proven) |
+| autobits (#83) | feat/kvq-autobits @ 1984b0be0 | `--kvq-bits-k auto` / `--kvq-bits-v auto`; explicit N = CAP | floor 2bK/1bV, caps default 4bK/2bV | OFF | quality-at-budget closed loop on frob / margin-EWMA / gap proxies; budget-capped allocation; edge-triggered with hold=8 (deterministic schedule) | band-re-arm-required - thresholds are PLACEHOLDERS until the C5b band re-arm recalibrates them (owner gate, llama-kvq-autobits.h header note); tunable via `LLAMA_KVQ_AUTO_FROB_HI` / `LLAMA_KVQ_AUTO_MARGIN_LO` / `LLAMA_KVQ_AUTO_MARGIN_HI` |
+
+#### 7.7.2 Recommended shipped config (per tier)
+
+Tier-1, capacity mode (the shippable-today AMD config post-#65/#71):
+
+```
+--kvq --kvq-tier 1 -fa on -ctk q8_0 -ctv q8_0 \
+  --kvq-bits-k 4 --kvq-bits-v 4 \
+  --kvq-resident-cap 8192 \
+  LLAMA_ATTN_POS_MASK_DISABLE=1
+```
+
+- bits 4/4 not the 2/1 defaults: 2/1 fails band + adversarial-text degeneration, 4/4
+  generates clean (sealkv A/B + #71 re-gate). Ship status: band-re-arm-required for the
+  exact 4/4 tier-1 cell (one C5b re-run closes it).
+- resident-cap 8192 not 4096: 4096 < one 8192-row chunk = packed path never engages
+  (gh80). This is the documented engagement floor: tier-1 never engages below ~131K ctx
+  on 12 GB cards at any cap that fits VRAM; below that it is a dense no-op by design.
+- Proven facts to cite: q8 parity at 127.5K (20.5 vs 20.4 t/s) + the big VRAM win;
+  C5b owner bars top-1 0.9779@32K / 0.9686@128K hold on the ruling config.
+- Requires posmask OFF (CA-2 ruling, section 7.3).
+
+Tier-2, host mirror (default tier): NO shipped config yet. The depth cost is the
+#66/#67/#110 line; every combination (bits x cap x tier-2) is band-re-arm-required
+and the perf matrix has no recorded e2e tier-2 depth rows. Recommend nothing here
+until the sweep below produces a winner.
+
+Adaptive (L1/L2) and autobits: research. Not recommended in any shipped config:
+both branches need the band re-arm on their own configs before any ship claim, and
+autobits thresholds are placeholders by the branch's own header.
+
+#### 7.7.3 Sweep plan (produces swept defaults once #67/#110 land)
+
+Cells: {bits 2/1, 2/4, 4/4} x {resident-cap 8192, 16384} x {tier 1, 2}, plus the
+autobits arm (auto/auto at default caps) as a fifth bits cell once #83 lands.
+Ctx depths: 32K, 64K, 127.5K, 256K (32K documents the tier-1 dense no-op floor
+per gh80; 127.5K is the #9 bar depth). Bars per cell, same harness as
+scripts/kvq-parity.sh + kvq-perf.sh:
+
+1. t/s ratio kvq/q8 (paired same-session, medians of 3) - the #9 bar >= 1.15 at ctx
+   >= 131072 stays the headline gate.
+2. VRAM + pinned-host footprint per cell (the capacity claim).
+3. Band cell: KLD <= 0.005, top-1 >= frozen C5b bar (0.9779@32K / 0.9686@128K),
+   max pre-flip margin <= 12.0 - one band run per WINNING cell, not per cell in the
+   matrix (cost control).
+4. Adversarial-text degeneration probe on the winning cell (the 2/1 failure mode).
+
+Output: the winning cell per tier becomes the baked default in llama-kvq-params.h +
+server defaults, gets a band cell in section 7.4, and this section's table flips its
+ship status to proven. Until then the recommendation in 7.7.2 stands with its
+band-re-arm-required label. Constraint carried forward: tier-1 never engages below
+~131K on 12 GB cards (gh80) - sweep rows below that depth are no-op-documenting
+cells only, not quality evidence.

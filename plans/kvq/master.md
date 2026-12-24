@@ -7,7 +7,7 @@
 - Issue: bhodgens/prismml-looped-llama.cpp#9 (prototype scope, NOT full port)
 - Findings (outside this dir, do not move): ../kvq-findings.md (vendor mechanism digest + our-fork map + framing deltas).
   The structural scanner treats EVERY .md under this dir as a leaf; a findings doc placed here fails forever.
-- Vendor source snapshot (read-only, fetched 2026-12-04): /Users/caimlas/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
+- Vendor source snapshot (read-only, fetched 2026-12-04; archived 2026-12-08 to repo home-archive): /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/ (branch JetBrains-Hardware/llama.cpp
   inkling2-mini-500k). NEVER add a remote to the repo checkout; trees travel to hosts via git push origin + clone/fetch
   (rsync is denied by the approval layer; borg has no github access -> Mac git bundle + scp).
 
@@ -172,7 +172,7 @@ on their model at 32K-384K. Campaign doctrine: no lossy path on the default line
 --kvq is default OFF and the band is a gate, not a license.
 C5b: leaf 00T MUST append to this file's "## Contract Amendments" section:
   KLD_MAX = <f32>, TOP1_MIN = <f32>, MARGIN_MAX = <f32> measured on our qwen35_looped weights through
-  the vendor CPU-reference codec (kvq-survey/tests/kvq-ref.h ported into tests/kvq-ref.h), BEFORE any
+  the vendor CPU-reference codec (kvq-survey/kvq-ref.h ported into tests/kvq-ref.h), BEFORE any
   kernel leaf (02a/02b/06) dispatches. Blocked until recorded. If the band cannot be authored (our model
   diverges beyond any acceptable threshold on vendor stock), tree status = STOPPED-WITH-EVIDENCE (valid
   outcome per #9).
@@ -891,6 +891,101 @@ Delta log: (append dated rows: feature ID, direction, one-line reason)
   MEMORY: 256.6 MiB fixed at ship shape. The e2e GPU cell (gate flip + nmse
   cell + clean-card timing) is the remaining GO proof for the port.
 
+- CA-72 (F16 TILES CRASH CHAIN RESOLVED + GATE DEFAULT ON, 2026-12-14/15,
+  main fb6450102 lineage): the #67 round-3 tile segfault chain closed. Three
+  stacked defects: (1) tiles allocated on the device buft - first CPU host store
+  into hipMalloc memory faulted (c888647ee, alloc moved to a host-accessible
+  buffer); (2) the tile writer put V rows + gains one row past the per-(layer,
+  head) tk16 slice - last slice overran the 464.7 MiB buffer (sibling commit
+  e0f5f1b1d, gains at row cap16-1, tk16 nullable V-only write, WMMA feed takes
+  the stride at runtime); (3) the R9700 driver maps only part of a large
+  hipHostMalloc region around the returned pointer - CPU writes past ~half the
+  464.7 MiB pinned buffer faulted at publish (ae76de550: tiles now live on the
+  DEVICE, CPU decode writes a plain-malloc staging mirror uploaded per layer
+  with tensor_set, the kc/vc/tab pattern). Verified: kvq ctest 10/10 incl. new
+  T23 store-level tile invariants (94d560715: tile data pointers + extents
+  inside their buffer, staging->device upload byte-exact). e2e on borg gfx1201:
+  tiles enabled, 16/16 layers' uploads fired, coherent generation, no segv.
+  Gate C3b flipped to default ON (fb6450102). REMAINING: tile_rows > 0 via the
+  publish decode is unproven end-to-end - long-gen cells die at ~0.3 min in the
+  async ROCm illegal access (issue #116). Diagnostic round 2 (job 290, kill
+  switch fixed at 91681ec8f - the ae76de550 rework had broken F16_TILES=0 into
+  a degenerate alloc, invalidating earlier OFF evidence): tiles OFF aborts on a
+  deterministic host assert, store.cpp:1691 sel[i] outside [n_sink, n_coarse)
+  (lead filed on #108, matches its 2/5 long-gen SIGABRT), NO GPU fault; tiles
+  ON faults in decode with the kernel never executed (probe declined, graphs
+  dense) - the fault tracks tile BUFFER presence/uploads, not tile kernel
+  execution. The publish tile_rows proof still needs the
+  post-generation fault fixed first (phase 2 of job 292 was skipped).
+  ROUND 4 (jobs 296-298): #108 fix VERIFIED (tiles-off 4k gen EXIT=0, assert
+  gone, e8c845d14). #116 root cause ISOLATED to the tile buffer allocation
+  itself: uploads fully disabled + graph gate held shut (buffer merely present)
+  still faults; tiles-off never faults. All upload/kernel/graph hypotheses
+  eliminated. borg runs ROCm 7.2.1 / kernel 7.0.0-44 - behind the 7.2.10 SDMA
+  fix the teardown analysis flagged (TheRock #9189). Resolution: owner-gated
+  driver/kernel upgrade on borg; code-side mitigation options (split the 487 MB
+  tile buffer, move the allocation earlier) remain untested. Long-gen borg
+  cells stay blocked until then; packed path (tiles OFF) is the safe default.
+  ROUND 5 (post-upgrade + jobs 314/318/325): borg userland upgraded to amdgpu
+  26.17/libdrm 2.4.134 (dkms already latest 7.2.3; no newer kernel exists in
+  any configured repo - 7.0.0-44 retained and booted). Fault persists: split
+  allocation (two 244 MB buffers, 72596cb7d) faults identically; with the gate
+  shut and uploads off (3c8d50328) it still faults. Tile tensors fully unwired
+  from graphs + buffer merely allocated = fault. Nothing in our code avoids it
+  while the allocation exists; tiles-off (no allocation) is the only clean
+  config. Code-side search CLOSED. Resolution requires the ROCm/kernel stack
+  upgrade past 7.2.1 on borg. The tile implementation itself (layout, gate,
+  ordering, invariants) is verified and ready for when the environment is
+  fixed.
+  ROUND 7 (job 351 + manual server cells): ROCm upgraded to 7.2.4 (sibling
+  agent) - fault REPRODUCES on 7.2.4; the "behind the 7.2.10 fix" hypothesis
+  is dead. llama-server tiles-ON dies on the FIRST decode request (tensor_set
+  "tensor buffer not set" - the split-alloc never links tensor->buffer); with
+  a manual ->buffer link it instead dies with heap corruption in the refresh
+  path (malloc_consolidate invalid chunk). The split refactor is not
+  production-viable; reverted borg clone to 72596cb7d single-buffer (best
+  behavior: cli completes all work, dies only post-generation). Usable
+  posture until the environment changes: llama-cli tiles-ON (work completes)
+  or tiles OFF for servers/exit-sensitive workloads.
+  ROUND 8 (GO PROOF, socrates:0 RTX 3090, 0a027105f): the 3090 sidestep paid
+  off. The "post-generation fault" on borg was actually TWO stacked host-side
+  publish-path bugs, visible only on CUDA where they surface as a plain segv
+  instead of an async ROCm error: (1) split-buffer/staging sized one layer's
+  slice (tk_b) while the tensors span all layers; (2) publish_tile_rows
+  indexed f16* with BYTE strides (nb2) - double-scaled head offsets, last
+  layer wrote one staging-malloc past its end. Fixed in 0a027105f (buffers +
+  staging sized ggml_nbytes(tk16_all), tensor->buffer bound, nb2/2 element
+  strides at publish, sink decode through staging). VERIFIED on the 3090:
+  repro rc=0, published 2 chunks, tile_rows = 1,049,040 - first
+  publish-boundary crossing with tiles ON anywhere. GO for the tile path on
+  CUDA/sm_86. R9700 re-check CONFIRMED (job 417, 0a027105f): tiles-ON repro
+  that died at 0.3-0.5 min on every pre-fix run now exits rc=0, no ROCm error,
+  publish fired (2 chunks, 16384 rows), tile refresh decoded, generation
+  complete. The borg async faults WERE this publish OOB surfacing via the ROCm
+  async error path. Tiles-ON is clean on BOTH vendors (3090 sm_86 + R9700
+  gfx1201) for the cli path. Remaining: llama-server split-alloc tensor->buffer
+  issues (round 7); gate-default decision can be revisited. Main = 0a027105f.
+  MMQ CROSSOVER SWEEP (job 419, tiles OFF, -ub 512/1024/2048/4096): 443/481/
+  509/509 tok/s - monotonic, plateaus at 2048+, no crossover signature. Verdict:
+  dispatch already optimal on gfx1201, no tuning table needed; operators get
+  ~13% decode by raising -ub above the 512 default. Posted on #116.
+  ROUND 9 (llama-server fix, d653e2438c on main): tile tensors bound to their
+  split buffers (tensor->buffer set - init_tensor callback does not do it) AND
+  issue_base tile uploads re-sourced from the staging mirror (they were a
+  self-referencing H2D copy from the device base, never carrying refreshed
+  rows). VERIFIED on R9700 (job 421): llama-server tiles-ON starts, serves 4/4
+  coherent generations, stays alive, no abort/ROCm error. CAMPAIGN COMPLETE:
+  tiles-ON clean on cli + server, both 3090/CUDA and R9700/ROCm. #116 ready to
+  close. Remaining optional: the upstream rebase (1473 commits, biggest perf
+  win) and #18411 upstream tracking.
+  ROUND 3 (job 292, upload gate 8eb899b10): the graph-build gate (tile pointers
+  enter args only while uploads are complete) pushed survival from 0.3-0.5 min
+  to a FULL 4000-token generation (8.4 min: prefill 18 s + gen + print); the
+  fault now fires only post-generation. Upload race fixed; the residue is the
+  post-generation fault also seen pre-tiles (td.log/e2e4) - tracked on #116
+  with the teardown analysis. The publish tile_rows proof still needs the
+  post-generation fault fixed first (phase 2 of job 292 was skipped).
+
 - CA-20 (orchestrator, sim NaN resolution 2026-12-06): the roundtrip NaN was NEVER codec math - root cause
   was the sim harness capture callback treating every FA post-eval observation as L new rows; on the 3-pass
   looped graph 24 observations re-captured the same ubatch, reading past the 512-row view into unrelated
@@ -1162,8 +1257,8 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
   explicit __float2half round sites, NMSE 2e-5 compatible. Risks: register pressure at N=48, uncoalesced
   LDS gather, per-lane serial k-loops, lost cp.async overlap. 02b must add a coarse-vs-precise timing split
   on V100 before freezing launch configs.
-- CA-15 (orchestrator, rebase surface 2026-12-05, /Users/caimlas/kvq-audit/rebase-surface.md): R4 inputs for
-  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts (looped-qwen35 tip is 4 commits ahead of the kvq
+- CA-15 (orchestrator, rebase surface 2026-12-05, rebase-surface.md now archived at /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-audit/rebase-surface.md): R4 inputs for
+  leaf 07. kvq -> looped-qwen35 = 0 expected conflicts AT WRITING (superseded, see the CA-35 correction below; looped-qwen35 tip is 4 commits ahead of the kvq
   base, none touch kvq-owned files) - the throwaway merge target is looped-qwen35. CORRECTION
  (CA-35): as of 2026-12-09 tips this predicts 3 trivial conflicts, not 0 - resolutions rehearsed. kvq -> upstream/prism =
   a FULL FORK MERGE (fork is 70 commits ahead, ~25 shared files diverged) - do not attempt as part of this
@@ -1240,10 +1335,10 @@ parse rejects "1" - use int split). Bench numbers supersede the llama-cli tg for
 
 ## Frozen Documents
 - ../kvq-findings.md (vendor digest + our-fork map; normative for file:line anchors)
-- /Users/caimlas/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit)
-- /Users/caimlas/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/kvq-survey/* (vendor source snapshot, read-only; leaves cite by path, never edit; moved from /Users/caimlas/kvq-survey/ in the 2026-12-08 home cleanup)
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/loopedqwen-link-assessment.md items 1, 4, 5, 9 (capability inventory, claims, integration audit,
   fidelity methodology) - context
-- /Users/caimlas/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc) - context
+- /Users/caimlas/git/prismml-looped-llama.cpp/home-archive/2026-12-08-home-cleanup/posmask-survey/kvq-algorithm.md (196-line vendor algorithm doc; moved from /Users/caimlas/posmask-survey/) - context
 - bhodgens/prismml-looped-llama.cpp#9 + #12 comment thread (how rulings land as amendments)
 Leaf documents freeze at dispatch; corrections ride dispatch context as dated addenda.
 

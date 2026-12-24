@@ -55,7 +55,10 @@ GGML_API struct ggml_tensor * ggml_kvq_attn(
         struct ggml_tensor * rkv,   // [D, cap, G, 2*S]        q8_0 resident K/V
         struct ggml_tensor * ridx,  // [cap, G, S]             i32
         struct ggml_tensor * mask,  // [n_kv, L, 1, S]         f16, optional NULL
-        float scale, int n_coarse, int n_chunk_rows, int mode);
+        float scale, int n_coarse, int n_chunk_rows, int mode,
+        struct ggml_tensor * loopres_plane_k,
+        struct ggml_tensor * loopres_plane_v,
+        struct ggml_tensor * loopres_dtab);
 
 #ifdef __cplusplus
 }

@@ -349,6 +349,7 @@ bool llama_kvq_eigh(int32_t n, std::vector<double> & a, std::vector<double> & w)
 
 // integer bits per component, sum == round(avg_bits * n), each in [0, max_bits]
 std::vector<uint8_t> llama_kvq_alloc_bits(const std::vector<double> & var, float avg_bits, int max_bits) {
+    GGML_ASSERT(max_bits >= 0 && max_bits <= 8); // gh #159: the CUDA permute sorts walk b = 8..0
     const int n = (int) var.size();
     std::vector<uint8_t> res(n, 0);
     if (n == 0) {
@@ -593,10 +594,38 @@ void llama_kvq_fit_bits(llama_kvq_table & t, float avg_bits) {
         var[c] = (double) t.sigma[c]*t.sigma[c];
     }
     t.bits = llama_kvq_alloc_bits(var, avg_bits);
+    // gh #159: the CUDA permute sorts walk b = 8..0, and kvq_gauss_step below
+    // is sized 9; a bits value outside [0, 8] would read the step table out of
+    // bounds here and feed the kernels uninitialized permute slots. The default
+    // max_bits = 8 clamps every fit (anchor, refit, the loopres delta planes),
+    // so a value above 8 means a producer changed the clamp - refuse loudly.
+    for (int c = 0; c < n; c++) {
+        if (t.bits[c] > 8) {
+            GGML_ABORT("kvq: fitted bits %d above 8 (layer %d, head %d, %s, component %d, avg_bits %.2f) would feed the CUDA permute sort uninitialized slots (gh #159)",
+                    (int) t.bits[c], t.il, t.head, t.is_v ? "V" : "K", c, (double) avg_bits);
+        }
+    }
     t.step.resize(n);
     for (int c = 0; c < n; c++) {
         t.step[c] = kvq_gauss_step[t.bits[c]]*t.sigma[c];
     }
+}
+
+// expected roundtrip frob (rel): per component step^2/12 is the Gaussian
+// uniform-quantizer MSE, 0 bits loses the full variance; sum over the total
+float llama_kvq_frob_est(const llama_kvq_table & t) {
+    double err = 0.0, mag = 0.0;
+    for (int c = 0; c < t.n; c++) {
+        const double var = (double) t.sigma[c]*t.sigma[c];
+        mag += var;
+        if (t.bits[c] == 0) {
+            err += var;
+            continue;
+        }
+        const double s = kvq_gauss_step[t.bits[c]]*t.sigma[c];
+        err += s*s/12.0;
+    }
+    return mag > 0.0 ? (float) std::sqrt(err/mag) : 0.0f;
 }
 
 // ---- pack functions (llama-kvq-pack.h contract; the vendor snapshot ships
@@ -622,8 +651,17 @@ int32_t llama_kvq_pack_words(const llama_kvq_table & t) {
 }
 
 // one table in the layout of ggml_kvq_attn: inv [t.n*t.n] i8, aux [3*t.n] f32
+// gh #159: the CUDA consumers (kvq_permute_tab, the loopres delta sort in
+// kvq-coarse) counting-sort the aux bits plane over b = 8..0; a table with a
+// bits value outside [0, 8] leaves shared memory slots uninitialized and the
+// kernel reads garbage. Every host producer (fit, refit, the delta planes)
+// funnels through this pack, so refuse here before the table reaches a kernel.
 void llama_kvq_pack_table(const llama_kvq_table & t, int8_t * inv, float * aux) {
     for (int c = 0; c < t.n; c++) {
+        if (t.bits[c] > 8) {
+            GGML_ABORT("kvq: table bits %d above 8 (layer %d, head %d, %s, component %d) would feed the CUDA permute sort uninitialized slots (gh #159)",
+                    (int) t.bits[c], t.il, t.head, t.is_v ? "V" : "K", c);
+        }
         const float * row = t.inv.data() + (size_t) c*t.n;
         float mx = 0.0f;
         for (int i = 0; i < t.n; i++) {

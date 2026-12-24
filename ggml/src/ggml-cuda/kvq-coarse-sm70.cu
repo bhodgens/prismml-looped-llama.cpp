@@ -24,8 +24,11 @@
 // SIMT kernels; CA-29 item 3 deduped it: both paths now instantiate the shared kvq_op_body
 // (kvq-attn-launch.cuh) with a launcher policy struct (kvq_launcher_simt below).
 
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "kvq-attn.cuh"        // the C6 per-cc capability gate
 #include "kvq-attn-launch.cuh" // the 02a seam: kvq_args, decode + softmax helpers, arch-neutral kernels and launchers
+#include "kvq-attn-wmma.cuh"   // gh #67 r3: the WMMA resident-tile kernel + tile launcher policy (textual include; uses this TU's kvq_launch_simt)
 #include "top-k.cuh"           // ggml_cuda_top_k_f32 (the SCORE_TOPK path, same as the 02a launcher)
 
 #include <cstdlib>
@@ -94,10 +97,26 @@ static __device__ __forceinline__ void kvq_stage_words(uint32_t * sk, const char
 template <bool ATTN>
 static __device__ __forceinline__ void kvq_stage_tile(const kvq_args & a, const int tab, const int g, const int64_t tr0,
         uint32_t * sk, uint32_t * sv, const int nr, const int tid) {
-    const char * ksrc = a.kc + (tr0 - (int64_t) (tab/a.G)*a.n_crow)*a.kc_nb1 + g*a.kc_nb2 + (int64_t) a.pt[tab/a.G]*a.kc_nb3;
+    const int t = tab/a.G;
+    const int page = a.pt[t];
+    const char * ksrc = a.kc + (tr0 - (int64_t) t*a.n_crow)*a.kc_nb1 + g*a.kc_nb2 + (int64_t) page*a.kc_nb3;
     kvq_stage_words(sk, ksrc, a.kc_nb1, nr, a.nwk, tid);
+    // #68 loopres (design 4.3): the pass-p delta rows of the same page/row index
+    // space, staged past the anchor words (same one-bit-early word-major shape)
+    if (a.loopres) {
+        uint32_t * sdk = sk + a.nrk*KVQ_LDR;
+        const char * dksrc = a.dk + (int64_t) a.lr_plane*a.dk_nb3
+            + (tr0 - (int64_t) t*a.n_crow)*a.dk_nb1 + g*a.dk_nb2 + (int64_t) page*a.dk_nb3;
+        kvq_stage_words(sdk, dksrc, a.dk_nb1, nr, a.nwdk, tid);
+        if constexpr (ATTN) {
+            uint32_t * sdv = sk + (a.nrk + a.nwdk)*KVQ_LDR;
+            const char * dvsrc = a.dv + (int64_t) a.lr_plane*a.dv_nb3
+                + (tr0 - (int64_t) t*a.n_crow)*a.dv_nb1 + g*a.dv_nb2 + (int64_t) page*a.dv_nb3;
+            kvq_stage_words(sdv, dvsrc, a.dv_nb1, nr, a.nwvd + 1, tid);
+        }
+    }
     if constexpr (ATTN) {
-        const char * vsrc = a.vc + (tr0 - (int64_t) (tab/a.G)*a.n_crow)*a.vc_nb1 + g*a.vc_nb2 + (int64_t) a.pt[tab/a.G]*a.vc_nb3;
+        const char * vsrc = a.vc + (tr0 - (int64_t) t*a.n_crow)*a.vc_nb1 + g*a.vc_nb2 + (int64_t) page*a.vc_nb3;
         kvq_stage_words(sv, vsrc, a.vc_nb1, nr, a.no_vgain ? a.nwv : a.nwv + 1, tid);
     }
 }
@@ -144,7 +163,9 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
     const int64_t r0 = (int64_t) t*a.n_crow + (int64_t) bx*a.rows;
     const int64_t r1 = min(c1, r0 + a.rows);
 
-    const int ld_st = (a.nrk + (ATTN ? a.nrv : 0))*KVQ_LDR; // words per staging buffer
+    // words per staging buffer; the loopres delta rows stage past the anchor K/V words
+    const int ld_st = (a.nrk + (a.loopres ? a.nwdk : 0)
+            + (ATTN ? a.nrv + (a.loopres ? a.nwvd + 1 : 0) : 0))*KVQ_LDR;
 
     extern __shared__ __align__(16) char kvq_smem[];
     float    * s_q    = (float *) kvq_smem;                       // [NG][KVQ_LDT_S] rounded qt as f32
@@ -153,6 +174,8 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
     uint4    * s_kp   = (uint4 *) (s_log + KVQ_T*NG);             // [D/2]
     uint32_t * s_st   = (uint32_t *) (s_kp + KVQ_D/2);            // [NBUF][ld_st]
     half     * s_mask = (half *) (s_st + KVQ_NBUF*ld_st);         // [NBUF][L][T]
+    uint4    * s_dkp  = (uint4 *) (s_mask + KVQ_NBUF*a.L*KVQ_T);  // [D/2] loopres delta K fields
+    uint2    * s_dvfld = (uint2 *) (s_dkp + KVQ_D/2);             // [D] loopres delta V fields (uint4* + offset, cast)
 
     // zero-fill the whole staging area once per block (the vendor cp.async zfill semantics): the
     // one-bit-early decode reads the leading word row (bit 31, masked) and, when a field ends at
@@ -169,7 +192,7 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
     const int nwv_load = a.no_vgain ? a.nwv : a.nwv + 1;
 
     auto sk_of = [&](const int buf) { return s_st + buf*ld_st; };
-    auto sv_of = [&](const int buf) { return sk_of(buf) + a.nrk*KVQ_LDR; };
+    auto sv_of = [&](const int buf) { return sk_of(buf) + (a.nrk + (a.loopres ? a.nwdk : 0))*KVQ_LDR; };
 
     if (r0 < r1) {
         const int nr = (int) min((int64_t) KVQ_T, r1 - r0);
@@ -216,13 +239,67 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
     if (tid < KVQ_D/2) {
         s_kp[tid] = a.kpair[tab*(KVQ_D/2) + tid];
     }
-    __syncthreads(); // s_q, s_kp, staging buffer 0, mask buffer 0 visible
+
+    // #68 loopres: rebuild the delta unpack fields from the dtab plane of this
+    // page (the kvq_prep slice-1 body against the refit rows; kvq_permute_tab's
+    // counting sort). Thread 0 builds, one barrier publishes.
+    __shared__ int s_nstd[2];
+    if (a.loopres && tid == 0) {
+        const int8_t * dtab_pg = a.dtab + (int64_t) a.pt[tab/a.G]*(2*a.G*a.n_planes)*a.dtab_nb1;
+        int bits[2][KVQ_D];
+        int off[2][KVQ_D + 1];
+        int offs[2] = { 0, 0 };
+        for (int kv = 0; kv < 2; ++kv) {
+            const int8_t * inv = dtab_pg + (int64_t) ((2*g + kv)*a.n_planes + a.lr_plane)*a.dtab_nb1;
+            const float * aux = (const float *) (inv + KVQ_D*KVQ_D);
+            int p = 0;
+            for (int b = 8; b >= 0; --b) {
+                for (int c = 0; c < KVQ_D; ++c) {
+                    if ((int) aux[2*KVQ_D + c] == b) {
+                        bits[kv][p++] = b;
+                    }
+                }
+            }
+            for (int c = 0; c < KVQ_D; ++c) {
+                off[kv][c] = offs[kv];
+                offs[kv] += bits[kv][c];
+            }
+            off[kv][KVQ_D] = offs[kv];
+        }
+        s_nstd[0] = offs[0];
+        s_nstd[1] = offs[1];
+        auto sub = [](const int b) { return b > 0 ? 512.0f + (float) (1 << (b - 1)) : 512.5f; };
+        for (int i = 0; i < KVQ_D/2; ++i) {
+            const int b0 = bits[0][2*i], b1 = bits[0][2*i + 1];
+            const int o = off[0][2*i] + 31; // one bit early (the staging leading word)
+            const half2 sb = __floats2half2_rn(sub(b0), sub(b1));
+            s_dkp[i] = make_uint4((o / 32)*KVQ_LDR, (o % 32) | (b0 << 8),
+                (((1u << b0) - 1) << 1) | (((1u << b1) - 1) << 17), *(const uint32_t *) &sb);
+        }
+        for (int i = 0; i < KVQ_D; ++i) {
+            const int b = bits[1][i];
+            const int o = off[1][i] + 31;
+            const half2 sb = __floats2half2_rn(sub(b), sub(b));
+            s_dvfld[i] = make_uint2((o / 32)*KVQ_LDR | ((o % 32) << 16) | (((1u << b) - 1) << 24), *(const uint32_t *) &sb);
+        }
+    }
+    __syncthreads(); // s_q, s_kp, staging buffer 0, mask buffer 0, loopres fields visible
 
     const int ln     = n < a.cols ? n / a.n_rep : -1;
     const float kinv = a.scale2/qs;
     const float kmu  = a.scale2*a.kmu[tab*NA + n];
     const int nst_k  = a.nst[tab*2 + 0];
     const int nst_v  = a.nst[tab*2 + 1];
+    const int nst_dk = a.loopres ? s_nstd[0] : 0;
+    const int nst_dv = a.loopres ? s_nstd[1] : 0;
+    // #68 loopres: the delta K mu term of my column (the refit table keeps the
+    // anchor basis, so mu_d rides the dtab aux plane; exactly one mu per decode)
+    float kdmu = 0.0f;
+    if (a.loopres && ln >= 0) {
+        const int8_t * dinv = a.dtab + (int64_t) a.pt[tab/a.G]*(2*a.G*a.n_planes)*a.dtab_nb1
+            + (int64_t) (2*g*a.n_planes + a.lr_plane)*a.dtab_nb1;
+        kdmu = a.scale2*((const float *) (dinv + KVQ_D*KVQ_D))[KVQ_D + n];
+    }
 
     // the phase-V decode fields of my dims (vfld: word*LDR | shift << 16 | bits << 24, sub half2)
     uint2 vf[DPB];
@@ -270,9 +347,26 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
                 const float2 q2 = *(const float2 *) (s_q + nn*KVQ_LDT_S + 2*i);
                 dot += c.x*q2.x + c.y*q2.y;
             }
+            // #68 loopres (design 4.3): the pass-p delta K dot, the T19 oracle
+            // order - the anchor dot then the delta dot, one add (the refit
+            // shares the anchor basis; K deltas carry no gain word)
+            if (a.loopres) {
+                const uint32_t * sdk = sk + a.nrk*KVQ_LDR;
+#pragma unroll 4
+                for (int i = 0; i < KVQ_D/2; ++i) {
+                    if (2*i >= nst_dk) {
+                        break;
+                    }
+                    const uint4 kp = s_dkp[i];
+                    const uint32_t * pa = sdk + kp.x + rr;
+                    const float2 c = kvq_pair_f32(pa[0], pa[KVQ_LDR], kp);
+                    const float2 q2 = *(const float2 *) (s_q + nn*KVQ_LDT_S + 2*i);
+                    dot += c.x*q2.x + c.y*q2.y;
+                }
+            }
             float x = -INFINITY;
             if (ln >= 0) {
-                x = dot*kinv + kmu + KVQ_LOG2E*__half2float(sm[ln*KVQ_T + rr]);
+                x = dot*kinv + kmu + kdmu + KVQ_LOG2E*__half2float(sm[ln*KVQ_T + rr]);
                 if (ATTN && a.cap > 0 && ((a.resmap[g*a.nres_words + (tr + rr)/32] >> ((tr + rr) % 32)) & 1)) {
                     x = -INFINITY; // resident rows are scored by the precise kernels
                 }
@@ -299,10 +393,15 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
                     + (rr + 1 < nr ? kvq_exp2_to(s_log[(int64_t) (rr + 1)*NG + nn], mx) : 0.0f);
             }
             z = z*alpha + zs;
-            // P weights of my rows into s_p, vgain folded (the vendor store site :928)
+            // P weights of my rows into s_p, vgain folded (the vendor store site :928);
+            // #68 loopres: the delta V per-row gain folds into the same P value
             for (int rr = sub; rr < nr; rr += NT) {
                 const float p  = kvq_exp2_to(s_log[(int64_t) rr*NG + nn], mx);
-                const float ga = a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[nwv_load*KVQ_LDR + rr] & 0xFFFF)));
+                float ga = a.no_vgain ? 1.0f : __half2float(__ushort_as_half((unsigned short) (sv[nwv_load*KVQ_LDR + rr] & 0xFFFF)));
+                if (a.loopres) {
+                    const uint32_t * dvb = sk + (a.nrk + a.nwdk)*KVQ_LDR;
+                    ga *= __half2float(__ushort_as_half((unsigned short) (dvb[(a.nwvd + 1)*KVQ_LDR + rr] & 0xFFFF)));
+                }
                 s_p[nn*KVQ_LDP + rr] = __float2half_rn(p*ga);
             }
         }
@@ -380,6 +479,45 @@ static __global__ void __launch_bounds__(KVQ_NTHREADS) kvq_coarse_simt(const kvq
                             const uint32_t x = kvq_funnelshift_r(pa[0], pa[KVQ_LDR], vf[c].x >> 16);
                             const uint32_t y = ((x & ((vf[c].x >> 24)*0x2u)) | 0x6001u); // lane 0 only (row rr)
                             const uint32_t h = kvq_to_half2(y, vf[c].y & 0xFFFFu);
+                            acc[c] += p*__half2float(*(const half *) &h);
+                        }
+                    }
+                }
+            }
+            // #68 loopres (design 4.3): the pass-p delta V dot, the T19 oracle
+            // order - the anchor V sum then the delta V sum into the same acc
+            // partial; same P weights, the delta gain word rides the last staged word
+            if (a.loopres && sub*DPB < nst_dv) {
+                // the delta V rows stage right past the delta K rows (kvq_stage_tile);
+                // the per-row delta gain is already folded into s_p (phase S)
+                const uint32_t * dvb = sk + (a.nrk + a.nwdk)*KVQ_LDR;
+                const half * pcol2 = s_p + nn*KVQ_LDP;
+#pragma unroll 1
+                for (int rr = 0; rr + 1 < nr; rr += 2) {
+                    const float2 p2 = __half22float2(*(const half2 *) (pcol2 + rr));
+#pragma unroll 2
+                    for (int c = 0; c < DPB; ++c) {
+                        if (sub*DPB + c < nst_dv) {
+                            const uint2 df = s_dvfld[sub*DPB + c];
+                            const uint32_t * pa = dvb + (df.x & 0xFFFF) + rr;
+                            const uint2 lo = make_uint2(pa[0], pa[1]);
+                            const uint2 hi = make_uint2(pa[KVQ_LDR], pa[KVQ_LDR + 1]);
+                            const float2 v2 = kvq_rows_f32(lo, hi, df.x >> 16, (df.x >> 24)*0x20002u, df.y);
+                            acc[c] += p2.x*v2.x + p2.y*v2.y;
+                        }
+                    }
+                }
+                if (nr & 1) {
+                    const int rr = nr - 1;
+                    const float p = __half2float(pcol2[rr]);
+#pragma unroll 2
+                    for (int c = 0; c < DPB; ++c) {
+                        if (p != 0.0f && sub*DPB + c < nst_dv) {
+                            const uint2 df = s_dvfld[sub*DPB + c];
+                            const uint32_t * pa = dvb + (df.x & 0xFFFF) + rr;
+                            const uint32_t x = kvq_funnelshift_r(pa[0], pa[KVQ_LDR], df.x >> 16);
+                            const uint32_t y = ((x & ((df.x >> 24)*0x2u)) | 0x6001u);
+                            const uint32_t h = kvq_to_half2(y, df.y & 0xFFFFu);
                             acc[c] += p*__half2float(*(const half *) &h);
                         }
                     }
@@ -643,10 +781,13 @@ static __global__ void __launch_bounds__(NTH_P) kvq_precise_simt(const kvq_args 
 
 template <int KVQ_D, int NG>
 static size_t kvq_coarse_simt_smem(const kvq_args & a, const bool attn) {
-    const int ld_st = (a.nrk + (attn ? a.nrv : 0))*KVQ_LDR;
+    const int ld_st = (a.nrk + (a.loopres ? a.nwdk : 0)
+            + (attn ? a.nrv + (a.loopres ? a.nwvd + 1 : 0) : 0))*KVQ_LDR;
+    // + the loopres delta field LUTs (s_dkp [D/2] uint4, s_dvfld [D] uint2)
     return (size_t) NG*(KVQ_D + 2)*sizeof(float) + (attn ? (size_t) NG*KVQ_LDP*sizeof(half) : 0)
         + (size_t) KVQ_T*NG*sizeof(float) + KVQ_D/2*sizeof(uint4)
-        + (size_t) KVQ_NBUF*ld_st*sizeof(uint32_t) + (size_t) KVQ_NBUF*a.L*KVQ_T*sizeof(half);
+        + (size_t) KVQ_NBUF*ld_st*sizeof(uint32_t) + (size_t) KVQ_NBUF*a.L*KVQ_T*sizeof(half)
+        + (a.loopres ? KVQ_D/2*sizeof(uint4) + (size_t) KVQ_D*sizeof(uint2) : 0);
 }
 
 template <int KVQ_D, int N, int TILE>
@@ -691,17 +832,20 @@ static constexpr int kvq_precise_simt_threads() {
 template <int KVQ_D, int N, bool ATTN, bool SCORE, bool MS>
 static void kvq_launch_coarse_simt(const kvq_args & a, const int c0, const int n_chunk_launch, cudaStream_t stream) {
     if constexpr (N == 8) {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc, n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN), stream>>>(a, 0, 1, c0);
+                smem, stream>>>(a, 0, 1, c0);
     } else if constexpr (KVQ_D == 128 && N % 16 == 0) {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 16>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 16, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc*(N/16), n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 16>(a, ATTN), stream>>>(a, 0, N/16, c0);
+                smem, stream>>>(a, 0, N/16, c0);
     } else {
-        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>();
+        const size_t smem = kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN);
+        kvq_set_smem<kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS>>(smem);
         kvq_coarse_simt<KVQ_D, 8, N, ATTN, SCORE, MS><<<dim3(a.n_cbpc*(N/8), n_chunk_launch, a.G*a.S), KVQ_NTHREADS,
-                kvq_coarse_simt_smem<KVQ_D, 8>(a, ATTN), stream>>>(a, 0, N/8, c0);
+                smem, stream>>>(a, 0, N/8, c0);
     }
 }
 
@@ -712,8 +856,9 @@ static void kvq_launch_precise_simt(const kvq_args & a, const kvq_src & src, con
     }
     constexpr int NTH_P = kvq_precise_simt_threads<KVQ_D, N>();
     constexpr int TILE  = kvq_precise_simt_tile<KVQ_D, N>();
-    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS>>();
-    kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, kvq_precise_simt_smem<KVQ_D, N, TILE>(), stream>>>(a, src, part0, rows_blk);
+    constexpr size_t smem = kvq_precise_simt_smem<KVQ_D, N, TILE>();
+    kvq_set_smem<kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS>>(smem);
+    kvq_precise_simt<KVQ_D, N, NTH_P, TILE, ATTN, RES, MS><<<dim3(n_blk, a.G, a.S), NTH_P, smem, stream>>>(a, src, part0, rows_blk);
 }
 
 // KVQ_SIMT_TIMING=1: cudaEvent split of the coarse vs precise launch groups per call, printed to

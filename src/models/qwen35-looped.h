@@ -127,6 +127,10 @@ struct llama_model_qwen35_looped : public llama_model_qwen35 {
         float omega_t2 = 0.0f;
         float omega_t3 = 0.0f;
         bool rms_match = true;
+        // gh #69: opt-in coda attach at T=1 (GGUF
+        // qwen35_looped.loop.coda_attach_at_t1). Default off: T=1 stays
+        // LoRA-free (issue #19/#22 identity contract).
+        bool coda_attach_at_t1 = false;
     };
     loop_model_cfg cfg;
 

@@ -15,7 +15,7 @@ static __device__ __forceinline__ float gdn_l8_reduce(float (&p)[4]) {
     float x = __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
 #    pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, 32);
+        x += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, offset, 32);
     }
     return x;
 }
@@ -142,8 +142,8 @@ __global__ void __launch_bounds__(128, 6) gated_delta_net_l8v_cuda(const float *
         const float * q_t    = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * tok_sm = stage[t];
 
-        const float beta_val = __shfl_sync(0xffffffff, beta_lane, t, 32);
-        const float g_val    = __shfl_sync(0xffffffff, g_lane, t, 32);
+        const float beta_val = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, beta_lane, t, 32);
+        const float g_val    = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, g_lane, t, 32);
         float       kr[GDN_L8_ROWS];
         float       qr[GDN_L8_ROWS];
 #        pragma unroll

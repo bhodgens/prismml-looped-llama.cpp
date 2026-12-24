@@ -1,0 +1,401 @@
+0	GET_ROWS	model.input_embed	64	32	1	1
+1	GET_ROWS	node_1	64	32	1	1
+2	DUP	node_2	64	32	1	1
+3	SET_ROWS	 (view)	64	32	1	1
+4	RMS_NORM	norm-0	64	32	1	1
+5	MUL	attn_norm-0	64	32	1	1
+6	RESHAPE	cache_r_l0 (reshaped)	384	1	1	1
+7	VIEW	cache_r_l0 (reshaped) (view)	0	1	1	1
+8	SCALE	cache_r_l0 (reshaped) (view) (view)	0	1	1	1
+9	GET_ROWS	conv_states-0	384	1	1	1
+10	RESHAPE	conv_states_reshaped-0	3	128	1	1
+11	MUL_MAT	node_11	128	32	1	1
+12	RESHAPE	linear_attn_qkv_mixed-0	128	32	1	1
+13	TRANSPOSE	qkv_mixed_transposed-0	32	128	1	1
+14	CONCAT	conv_input-0	35	128	1	1
+15	VIEW	conv_state_last-0	3	128	1	1
+16	VIEW	conv_state_update-0	384	1	1	1
+17	CPY	conv_state_update-0 (copy of conv_state_last-0)	384	1	1	1
+18	RESHAPE	cache_s_l0 (reshaped)	1024	1	1	1
+19	VIEW	cache_s_l0 (reshaped) (view)	0	1	1	1
+20	SCALE	cache_s_l0 (reshaped) (view) (view)	0	1	1	1
+21	GET_ROWS	node_21	1024	1	1	1
+22	SSM_CONV	conv_output_raw-0	128	32	1	1
+23	UNARY	conv_output_silu-0	128	32	1	1
+24	VIEW	conv_output_silu-0 (view)	16	4	32	1
+25	L2_NORM	qk_conv_l2-0	16	4	32	1
+26	VIEW	q_conv_predelta-0	16	2	32	1
+27	VIEW	k_conv_predelta-0	16	2	32	1
+28	VIEW	v_conv_predelta-0	16	4	32	1
+29	MUL_MAT	node_29	4	32	1	1
+30	RESHAPE	alpha-0	4	32	1	1
+31	RESHAPE	alpha-0 (reshaped)	1	4	32	1
+32	MUL_MAT	node_32	4	32	1	1
+33	RESHAPE	beta-0	1	4	32	1
+34	RESHAPE	state_predelta-0	16	16	4	1
+35	GATED_DELTA_NET	node_35	64	48	1	1
+36	VIEW	new_state-0	16	16	4	1
+37	VIEW	cache_s_l0 (view)	1024	1	1	1
+38	CPY	cache_s_l0 (view) (copy of new_state-0)	1024	1	1	1
+39	MUL_MAT	z-0	64	32	1	1
+40	RESHAPE	z-0 (reshaped)	16	4	32	1
+41	VIEW	attn_output-0	16	4	32	1
+42	RMS_NORM	norm-0	16	4	32	1
+43	MUL	node_43	16	4	32	1
+44	GLU	node_44	16	4	32	1
+45	RESHAPE	final_output-0	64	32	1	1
+46	MUL_MAT	linear_attn_out-0	64	32	1	1
+47	ADD	attn_residual-0	64	32	1	1
+48	RMS_NORM	norm-0	64	32	1	1
+49	MUL	attn_post_norm-0	64	32	1	1
+50	MUL_MAT	ffn_gate-0	128	32	1	1
+51	MUL_MAT	ffn_up-0	128	32	1	1
+52	GLU	ffn_swiglu-0	128	32	1	1
+53	MUL_MAT	ffn_out-0	64	32	1	1
+54	ADD	l_out-0	64	32	1	1
+55	RMS_NORM	norm-1	64	32	1	1
+56	MUL	attn_norm-1	64	32	1	1
+57	RESHAPE	cache_r_l1 (reshaped)	384	1	1	1
+58	VIEW	cache_r_l1 (reshaped) (view)	0	1	1	1
+59	SCALE	cache_r_l1 (reshaped) (view) (view)	0	1	1	1
+60	GET_ROWS	conv_states-1	384	1	1	1
+61	RESHAPE	conv_states_reshaped-1	3	128	1	1
+62	MUL_MAT	node_62	128	32	1	1
+63	RESHAPE	linear_attn_qkv_mixed-1	128	32	1	1
+64	TRANSPOSE	qkv_mixed_transposed-1	32	128	1	1
+65	CONCAT	conv_input-1	35	128	1	1
+66	VIEW	conv_state_last-1	3	128	1	1
+67	VIEW	conv_state_update-1	384	1	1	1
+68	CPY	conv_state_update-1 (copy of conv_state_last-1)	384	1	1	1
+69	RESHAPE	cache_s_l1 (reshaped)	1024	1	1	1
+70	VIEW	cache_s_l1 (reshaped) (view)	0	1	1	1
+71	SCALE	cache_s_l1 (reshaped) (view) (view)	0	1	1	1
+72	GET_ROWS	node_72	1024	1	1	1
+73	SSM_CONV	conv_output_raw-1	128	32	1	1
+74	UNARY	conv_output_silu-1	128	32	1	1
+75	VIEW	conv_output_silu-1 (view)	16	4	32	1
+76	L2_NORM	qk_conv_l2-1	16	4	32	1
+77	VIEW	q_conv_predelta-1	16	2	32	1
+78	VIEW	k_conv_predelta-1	16	2	32	1
+79	VIEW	v_conv_predelta-1	16	4	32	1
+80	MUL_MAT	node_80	4	32	1	1
+81	RESHAPE	alpha-1	4	32	1	1
+82	RESHAPE	alpha-1 (reshaped)	1	4	32	1
+83	MUL_MAT	node_83	4	32	1	1
+84	RESHAPE	beta-1	1	4	32	1
+85	RESHAPE	state_predelta-1	16	16	4	1
+86	GATED_DELTA_NET	node_86	64	48	1	1
+87	VIEW	new_state-1	16	16	4	1
+88	VIEW	cache_s_l1 (view)	1024	1	1	1
+89	CPY	cache_s_l1 (view) (copy of new_state-1)	1024	1	1	1
+90	MUL_MAT	z-1	64	32	1	1
+91	RESHAPE	z-1 (reshaped)	16	4	32	1
+92	VIEW	attn_output-1	16	4	32	1
+93	RMS_NORM	norm-1	16	4	32	1
+94	MUL	node_94	16	4	32	1
+95	GLU	node_95	16	4	32	1
+96	RESHAPE	final_output-1	64	32	1	1
+97	MUL_MAT	linear_attn_out-1	64	32	1	1
+98	ADD	attn_residual-1	64	32	1	1
+99	RMS_NORM	norm-1	64	32	1	1
+100	MUL	attn_post_norm-1	64	32	1	1
+101	MUL_MAT	ffn_gate-1	128	32	1	1
+102	MUL_MAT	ffn_up-1	128	32	1	1
+103	GLU	ffn_swiglu-1	128	32	1	1
+104	MUL_MAT	ffn_out-1	64	32	1	1
+105	ADD	l_out-1	64	32	1	1
+106	RMS_NORM	norm-2	64	32	1	1
+107	MUL	attn_norm-2	64	32	1	1
+108	RESHAPE	cache_r_l2 (reshaped)	384	1	1	1
+109	VIEW	cache_r_l2 (reshaped) (view)	0	1	1	1
+110	SCALE	cache_r_l2 (reshaped) (view) (view)	0	1	1	1
+111	GET_ROWS	conv_states-2	384	1	1	1
+112	RESHAPE	conv_states_reshaped-2	3	128	1	1
+113	MUL_MAT	node_113	128	32	1	1
+114	RESHAPE	linear_attn_qkv_mixed-2	128	32	1	1
+115	TRANSPOSE	qkv_mixed_transposed-2	32	128	1	1
+116	CONCAT	conv_input-2	35	128	1	1
+117	VIEW	conv_state_last-2	3	128	1	1
+118	VIEW	conv_state_update-2	384	1	1	1
+119	CPY	conv_state_update-2 (copy of conv_state_last-2)	384	1	1	1
+120	RESHAPE	cache_s_l2 (reshaped)	1024	1	1	1
+121	VIEW	cache_s_l2 (reshaped) (view)	0	1	1	1
+122	SCALE	cache_s_l2 (reshaped) (view) (view)	0	1	1	1
+123	GET_ROWS	node_123	1024	1	1	1
+124	SSM_CONV	conv_output_raw-2	128	32	1	1
+125	UNARY	conv_output_silu-2	128	32	1	1
+126	VIEW	conv_output_silu-2 (view)	16	4	32	1
+127	L2_NORM	qk_conv_l2-2	16	4	32	1
+128	VIEW	q_conv_predelta-2	16	2	32	1
+129	VIEW	k_conv_predelta-2	16	2	32	1
+130	VIEW	v_conv_predelta-2	16	4	32	1
+131	MUL_MAT	node_131	4	32	1	1
+132	RESHAPE	alpha-2	4	32	1	1
+133	RESHAPE	alpha-2 (reshaped)	1	4	32	1
+134	MUL_MAT	node_134	4	32	1	1
+135	RESHAPE	beta-2	1	4	32	1
+136	RESHAPE	state_predelta-2	16	16	4	1
+137	GATED_DELTA_NET	node_137	64	48	1	1
+138	VIEW	new_state-2	16	16	4	1
+139	VIEW	cache_s_l2 (view)	1024	1	1	1
+140	CPY	cache_s_l2 (view) (copy of new_state-2)	1024	1	1	1
+141	MUL_MAT	z-2	64	32	1	1
+142	RESHAPE	z-2 (reshaped)	16	4	32	1
+143	VIEW	attn_output-2	16	4	32	1
+144	RMS_NORM	norm-2	16	4	32	1
+145	MUL	node_145	16	4	32	1
+146	GLU	node_146	16	4	32	1
+147	RESHAPE	final_output-2	64	32	1	1
+148	MUL_MAT	linear_attn_out-2	64	32	1	1
+149	ADD	attn_residual-2	64	32	1	1
+150	RMS_NORM	norm-2	64	32	1	1
+151	MUL	attn_post_norm-2	64	32	1	1
+152	MUL_MAT	ffn_gate-2	128	32	1	1
+153	MUL_MAT	ffn_up-2	128	32	1	1
+154	GLU	ffn_swiglu-2	128	32	1	1
+155	MUL_MAT	ffn_out-2	64	32	1	1
+156	ADD	l_out-2	64	32	1	1
+157	RMS_NORM	norm-3	64	32	1	1
+158	MUL	attn_norm-3	64	32	1	1
+159	MUL_MAT	wqkv-3	160	32	1	1
+160	VIEW	wqkv-3 (view)	128	32	1	1
+161	CONT	Qcur_full-3	128	32	1	1
+162	VIEW	Qcur_reshaped-3	8	8	32	1
+163	RMS_NORM	norm-3	8	8	32	1
+164	MUL	Qcur_normed-3	8	8	32	1
+165	ROPE	Qcur-3	8	8	32	1
+166	VIEW	wqkv-3 (view)	16	32	1	1
+167	CONT	Vcur-3	16	32	1	1
+168	RESHAPE	Vcur-3	8	2	32	1
+169	VIEW	wqkv-3 (view)	16	32	1	1
+170	CONT	Kcur-3	16	32	1	1
+171	RESHAPE	Kcur-3 (reshaped)	8	2	32	1
+172	RMS_NORM	norm-3	8	2	32	1
+173	MUL	Kcur_normed-3	8	2	32	1
+174	ROPE	k_cache_in-3	8	2	32	1
+175	VIEW	k_cache_in-3 (view)	16	32	1	1
+176	SET_ROWS	cache_k_l3 (view)	16	256	1	1
+177	VIEW	Vcur-3 (view)	16	32	1	1
+178	SET_ROWS	cache_v_l3 (view)	16	256	1	1
+179	VIEW	Qcur-3 (view)	8	8	32	1
+180	PERMUTE	Qcur-3 (view) (permuted)	8	32	8	1
+181	VIEW	cache_k_l3 (view)	8	2	256	1
+182	PERMUTE	cache_k_l3 (view) (permuted)	8	256	2	1
+183	VIEW	cache_v_l3 (view)	8	2	256	1
+184	PERMUTE	cache_v_l3 (view) (permuted)	8	256	2	1
+185	FLASH_ATTN_EXT	node_185	8	8	32	1
+186	RESHAPE	attn_pregate-3	64	32	1	1
+187	VIEW	Qcur_full-3 (view)	8	8	32	1
+188	CONT	gate_reshaped-3	64	32	1	1
+189	UNARY	gate_sigmoid-3	64	32	1	1
+190	MUL	attn_gated-3	64	32	1	1
+191	MUL_MAT	attn_output-3	64	32	1	1
+192	ADD	attn_residual-3	64	32	1	1
+193	RMS_NORM	norm-3	64	32	1	1
+194	MUL	attn_post_norm-3	64	32	1	1
+195	MUL_MAT	ffn_gate-3	128	32	1	1
+196	MUL_MAT	ffn_up-3	128	32	1	1
+197	GLU	ffn_swiglu-3	128	32	1	1
+198	MUL_MAT	ffn_out-3	64	32	1	1
+199	ADD	l_out-3	64	32	1	1
+200	RMS_NORM	norm-4	64	32	1	1
+201	MUL	attn_norm-4	64	32	1	1
+202	RESHAPE	cache_r_l4 (reshaped)	384	1	1	1
+203	VIEW	cache_r_l4 (reshaped) (view)	0	1	1	1
+204	SCALE	cache_r_l4 (reshaped) (view) (view)	0	1	1	1
+205	GET_ROWS	conv_states-4	384	1	1	1
+206	RESHAPE	conv_states_reshaped-4	3	128	1	1
+207	MUL_MAT	node_207	128	32	1	1
+208	RESHAPE	linear_attn_qkv_mixed-4	128	32	1	1
+209	TRANSPOSE	qkv_mixed_transposed-4	32	128	1	1
+210	CONCAT	conv_input-4	35	128	1	1
+211	VIEW	conv_state_last-4	3	128	1	1
+212	VIEW	conv_state_update-4	384	1	1	1
+213	CPY	conv_state_update-4 (copy of conv_state_last-4)	384	1	1	1
+214	RESHAPE	cache_s_l4 (reshaped)	1024	1	1	1
+215	VIEW	cache_s_l4 (reshaped) (view)	0	1	1	1
+216	SCALE	cache_s_l4 (reshaped) (view) (view)	0	1	1	1
+217	GET_ROWS	node_217	1024	1	1	1
+218	SSM_CONV	conv_output_raw-4	128	32	1	1
+219	UNARY	conv_output_silu-4	128	32	1	1
+220	VIEW	conv_output_silu-4 (view)	16	4	32	1
+221	L2_NORM	qk_conv_l2-4	16	4	32	1
+222	VIEW	q_conv_predelta-4	16	2	32	1
+223	VIEW	k_conv_predelta-4	16	2	32	1
+224	VIEW	v_conv_predelta-4	16	4	32	1
+225	MUL_MAT	node_225	4	32	1	1
+226	RESHAPE	alpha-4	4	32	1	1
+227	RESHAPE	alpha-4 (reshaped)	1	4	32	1
+228	MUL_MAT	node_228	4	32	1	1
+229	RESHAPE	beta-4	1	4	32	1
+230	RESHAPE	state_predelta-4	16	16	4	1
+231	GATED_DELTA_NET	node_231	64	48	1	1
+232	VIEW	new_state-4	16	16	4	1
+233	VIEW	cache_s_l4 (view)	1024	1	1	1
+234	CPY	cache_s_l4 (view) (copy of new_state-4)	1024	1	1	1
+235	MUL_MAT	z-4	64	32	1	1
+236	RESHAPE	z-4 (reshaped)	16	4	32	1
+237	VIEW	attn_output-4	16	4	32	1
+238	RMS_NORM	norm-4	16	4	32	1
+239	MUL	node_239	16	4	32	1
+240	GLU	node_240	16	4	32	1
+241	RESHAPE	final_output-4	64	32	1	1
+242	MUL_MAT	linear_attn_out-4	64	32	1	1
+243	ADD	attn_residual-4	64	32	1	1
+244	RMS_NORM	norm-4	64	32	1	1
+245	MUL	attn_post_norm-4	64	32	1	1
+246	MUL_MAT	ffn_gate-4	128	32	1	1
+247	MUL_MAT	ffn_up-4	128	32	1	1
+248	GLU	ffn_swiglu-4	128	32	1	1
+249	MUL_MAT	ffn_out-4	64	32	1	1
+250	ADD	l_out-4	64	32	1	1
+251	RMS_NORM	norm-5	64	32	1	1
+252	MUL	attn_norm-5	64	32	1	1
+253	RESHAPE	cache_r_l5 (reshaped)	384	1	1	1
+254	VIEW	cache_r_l5 (reshaped) (view)	0	1	1	1
+255	SCALE	cache_r_l5 (reshaped) (view) (view)	0	1	1	1
+256	GET_ROWS	conv_states-5	384	1	1	1
+257	RESHAPE	conv_states_reshaped-5	3	128	1	1
+258	MUL_MAT	node_258	128	32	1	1
+259	RESHAPE	linear_attn_qkv_mixed-5	128	32	1	1
+260	TRANSPOSE	qkv_mixed_transposed-5	32	128	1	1
+261	CONCAT	conv_input-5	35	128	1	1
+262	VIEW	conv_state_last-5	3	128	1	1
+263	VIEW	conv_state_update-5	384	1	1	1
+264	CPY	conv_state_update-5 (copy of conv_state_last-5)	384	1	1	1
+265	RESHAPE	cache_s_l5 (reshaped)	1024	1	1	1
+266	VIEW	cache_s_l5 (reshaped) (view)	0	1	1	1
+267	SCALE	cache_s_l5 (reshaped) (view) (view)	0	1	1	1
+268	GET_ROWS	node_268	1024	1	1	1
+269	SSM_CONV	conv_output_raw-5	128	32	1	1
+270	UNARY	conv_output_silu-5	128	32	1	1
+271	VIEW	conv_output_silu-5 (view)	16	4	32	1
+272	L2_NORM	qk_conv_l2-5	16	4	32	1
+273	VIEW	q_conv_predelta-5	16	2	32	1
+274	VIEW	k_conv_predelta-5	16	2	32	1
+275	VIEW	v_conv_predelta-5	16	4	32	1
+276	MUL_MAT	node_276	4	32	1	1
+277	RESHAPE	alpha-5	4	32	1	1
+278	RESHAPE	alpha-5 (reshaped)	1	4	32	1
+279	MUL_MAT	node_279	4	32	1	1
+280	RESHAPE	beta-5	1	4	32	1
+281	RESHAPE	state_predelta-5	16	16	4	1
+282	GATED_DELTA_NET	node_282	64	48	1	1
+283	VIEW	new_state-5	16	16	4	1
+284	VIEW	cache_s_l5 (view)	1024	1	1	1
+285	CPY	cache_s_l5 (view) (copy of new_state-5)	1024	1	1	1
+286	MUL_MAT	z-5	64	32	1	1
+287	RESHAPE	z-5 (reshaped)	16	4	32	1
+288	VIEW	attn_output-5	16	4	32	1
+289	RMS_NORM	norm-5	16	4	32	1
+290	MUL	node_290	16	4	32	1
+291	GLU	node_291	16	4	32	1
+292	RESHAPE	final_output-5	64	32	1	1
+293	MUL_MAT	linear_attn_out-5	64	32	1	1
+294	ADD	attn_residual-5	64	32	1	1
+295	RMS_NORM	norm-5	64	32	1	1
+296	MUL	attn_post_norm-5	64	32	1	1
+297	MUL_MAT	ffn_gate-5	128	32	1	1
+298	MUL_MAT	ffn_up-5	128	32	1	1
+299	GLU	ffn_swiglu-5	128	32	1	1
+300	MUL_MAT	ffn_out-5	64	32	1	1
+301	ADD	l_out-5	64	32	1	1
+302	RMS_NORM	norm-6	64	32	1	1
+303	MUL	attn_norm-6	64	32	1	1
+304	RESHAPE	cache_r_l6 (reshaped)	384	1	1	1
+305	VIEW	cache_r_l6 (reshaped) (view)	0	1	1	1
+306	SCALE	cache_r_l6 (reshaped) (view) (view)	0	1	1	1
+307	GET_ROWS	conv_states-6	384	1	1	1
+308	RESHAPE	conv_states_reshaped-6	3	128	1	1
+309	MUL_MAT	node_309	128	32	1	1
+310	RESHAPE	linear_attn_qkv_mixed-6	128	32	1	1
+311	TRANSPOSE	qkv_mixed_transposed-6	32	128	1	1
+312	CONCAT	conv_input-6	35	128	1	1
+313	VIEW	conv_state_last-6	3	128	1	1
+314	VIEW	conv_state_update-6	384	1	1	1
+315	CPY	conv_state_update-6 (copy of conv_state_last-6)	384	1	1	1
+316	RESHAPE	cache_s_l6 (reshaped)	1024	1	1	1
+317	VIEW	cache_s_l6 (reshaped) (view)	0	1	1	1
+318	SCALE	cache_s_l6 (reshaped) (view) (view)	0	1	1	1
+319	GET_ROWS	node_319	1024	1	1	1
+320	SSM_CONV	conv_output_raw-6	128	32	1	1
+321	UNARY	conv_output_silu-6	128	32	1	1
+322	VIEW	conv_output_silu-6 (view)	16	4	32	1
+323	L2_NORM	qk_conv_l2-6	16	4	32	1
+324	VIEW	q_conv_predelta-6	16	2	32	1
+325	VIEW	k_conv_predelta-6	16	2	32	1
+326	VIEW	v_conv_predelta-6	16	4	32	1
+327	MUL_MAT	node_327	4	32	1	1
+328	RESHAPE	alpha-6	4	32	1	1
+329	RESHAPE	alpha-6 (reshaped)	1	4	32	1
+330	MUL_MAT	node_330	4	32	1	1
+331	RESHAPE	beta-6	1	4	32	1
+332	RESHAPE	state_predelta-6	16	16	4	1
+333	GATED_DELTA_NET	node_333	64	48	1	1
+334	VIEW	new_state-6	16	16	4	1
+335	VIEW	cache_s_l6 (view)	1024	1	1	1
+336	CPY	cache_s_l6 (view) (copy of new_state-6)	1024	1	1	1
+337	MUL_MAT	z-6	64	32	1	1
+338	RESHAPE	z-6 (reshaped)	16	4	32	1
+339	VIEW	attn_output-6	16	4	32	1
+340	RMS_NORM	norm-6	16	4	32	1
+341	MUL	node_341	16	4	32	1
+342	GLU	node_342	16	4	32	1
+343	RESHAPE	final_output-6	64	32	1	1
+344	MUL_MAT	linear_attn_out-6	64	32	1	1
+345	ADD	attn_residual-6	64	32	1	1
+346	RMS_NORM	norm-6	64	32	1	1
+347	MUL	attn_post_norm-6	64	32	1	1
+348	MUL_MAT	ffn_gate-6	128	32	1	1
+349	MUL_MAT	ffn_up-6	128	32	1	1
+350	GLU	ffn_swiglu-6	128	32	1	1
+351	MUL_MAT	ffn_out-6	64	32	1	1
+352	ADD	l_out-6	64	32	1	1
+353	RMS_NORM	norm-7	64	32	1	1
+354	MUL	attn_norm-7	64	32	1	1
+355	MUL_MAT	wqkv-7	160	32	1	1
+356	VIEW	wqkv-7 (view)	128	32	1	1
+357	CONT	Qcur_full-7	128	32	1	1
+358	VIEW	Qcur_reshaped-7	8	8	32	1
+359	RMS_NORM	norm-7	8	8	32	1
+360	MUL	Qcur_normed-7	8	8	32	1
+361	ROPE	Qcur-7	8	8	32	1
+362	VIEW	wqkv-7 (view)	16	32	1	1
+363	CONT	Vcur-7	16	32	1	1
+364	RESHAPE	Vcur-7	8	2	32	1
+365	VIEW	wqkv-7 (view)	16	32	1	1
+366	CONT	Kcur-7	16	32	1	1
+367	RESHAPE	Kcur-7 (reshaped)	8	2	32	1
+368	RMS_NORM	norm-7	8	2	32	1
+369	MUL	Kcur_normed-7	8	2	32	1
+370	ROPE	k_cache_in-7	8	2	32	1
+371	VIEW	k_cache_in-7 (view)	16	32	1	1
+372	SET_ROWS	cache_k_l7 (view)	16	256	1	1
+373	VIEW	Vcur-7 (view)	16	32	1	1
+374	SET_ROWS	cache_v_l7 (view)	16	256	1	1
+375	VIEW	Qcur-7 (view)	8	8	32	1
+376	PERMUTE	Qcur-7 (view) (permuted)	8	32	8	1
+377	VIEW	cache_k_l7 (view)	8	2	256	1
+378	PERMUTE	cache_k_l7 (view) (permuted)	8	256	2	1
+379	VIEW	cache_v_l7 (view)	8	2	256	1
+380	PERMUTE	cache_v_l7 (view) (permuted)	8	256	2	1
+381	FLASH_ATTN_EXT	node_381	8	8	32	1
+382	RESHAPE	attn_pregate-7	64	32	1	1
+383	VIEW	Qcur_full-7 (view)	8	8	32	1
+384	CONT	gate_reshaped-7	64	32	1	1
+385	UNARY	gate_sigmoid-7	64	32	1	1
+386	MUL	attn_gated-7	64	32	1	1
+387	MUL_MAT	attn_output-7	64	32	1	1
+388	GET_ROWS	node_388	64	1	1	1
+389	GET_ROWS	node_389	64	1	1	1
+390	ADD	attn_residual-7	64	1	1	1
+391	RMS_NORM	norm-7	64	1	1	1
+392	MUL	attn_post_norm-7	64	1	1	1
+393	MUL_MAT	ffn_gate-7	128	1	1	1
+394	MUL_MAT	ffn_up-7	128	1	1	1
+395	GLU	ffn_swiglu-7	128	1	1	1
+396	MUL_MAT	ffn_out-7	64	1	1	1
+397	ADD	l_out-7	64	1	1	1
+398	RMS_NORM	norm	64	1	1	1
+399	MUL	result_norm	64	1	1	1
+400	MUL_MAT	result_output	128	1	1	1

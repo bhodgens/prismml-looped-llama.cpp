@@ -16,7 +16,8 @@ usage: $PROGRAM --platform v100|strix|9700 --T 1|2|3 [--mtp on|off]
   --nomtp-for-prefill     force --mtp off: MTP costs 9.6-14 pct prefill on
                           long-prompt short-answer workloads
   --exec                  run the command instead of printing it
-Env overrides: LLAMA_SERVER (binary), PORT (default 8080), CTX_SIZE (default 4096)
+Env overrides: LLAMA_SERVER (binary), PORT (default 8080), CTX_SIZE (default 4096),
+GPU_TAG (v100 device ordinal or UUID; default = nvidia-smi V100 probe)
 EOF
     exit 1
 }
@@ -58,12 +59,26 @@ esac
 PORT="${PORT:-8080}"
 CTX_SIZE="${CTX_SIZE:-4096}"
 
-# Device pinning on borg: hip:0 = R9700 (gfx1201), hip:1 = Strix iGPU (gfx1151).
-# The R9700 is usually VRAM-blocked by tenants; see docs/looped-deployment.md.
+# Device pinning. Borg mapping is unchanged: hip:0 = R9700 (gfx1201), hip:1 =
+# Strix iGPU (gfx1151); the R9700 is usually VRAM-blocked by tenants; see
+# docs/looped-deployment.md. Socrates ordinals moved in the 2026-12 reboot
+# (GPU 0 is now an RTX 3090, the V100 is GPU 1), so the v100 arm resolves its
+# device by probe instead of a blind ordinal: GPU_TAG=<n|UUID> wins, else one
+# nvidia-smi query, else hard fail naming the expected model.
+resolve_v100() {
+    if [ -n "${GPU_TAG:-}" ]; then printf '%s' "$GPU_TAG"; return 0; fi
+    _smi=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null) ||
+        { echo "$PROGRAM: GPU_TAG unset and nvidia-smi unavailable; cannot locate the V100" >&2; exit 1; }
+    _idx=$(printf '%s\n' "$_smi" | awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+    [ -n "$_idx" ] || { echo "$PROGRAM: no V100 found by nvidia-smi (expected Tesla V100); set GPU_TAG=<ordinal|UUID>" >&2; exit 1; }
+    printf '%s' "$_idx"
+}
+V100_DEV=""
+[ "$platform" = v100 ] && { V100_DEV=$(resolve_v100) || exit 1; }
 case "$platform" in
     strix) DEVENV="HIP_VISIBLE_DEVICES=1 " ;;
     9700)  DEVENV="HIP_VISIBLE_DEVICES=0 " ;;
-    v100)  DEVENV="CUDA_VISIBLE_DEVICES=0 " ;;
+    v100)  DEVENV="CUDA_VISIBLE_DEVICES=$V100_DEV " ;;
 esac
 [ "$platform" = v100 ] || DEVENV="env $DEVENV"
 

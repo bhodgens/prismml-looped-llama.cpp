@@ -1,17 +1,22 @@
-cmake_minimum_required(VERSION 3.19)
-cmake_policy(SET CMP0114 NEW)
-cmake_policy(SET CMP0116 NEW)
+cmake_minimum_required(VERSION 3.22.1)
 if (POLICY CMP0147)
     # Parallel build custom build steps
     cmake_policy(SET CMP0147 NEW)
 endif()
 
-find_package(Vulkan COMPONENTS glslc REQUIRED)
-
-if (DEFINED ENV{VULKAN_SDK})
-    list(APPEND CMAKE_PREFIX_PATH "$ENV{VULKAN_SDK}")
+if (GGML_STATIC AND GGML_VULKAN_SHADERC_SHARED AND UNIX AND NOT APPLE AND NOT CYGWIN)
+    message(FATAL_ERROR "GGML_STATIC uses -static and cannot link a shared Shaderc wrapper. Disable GGML_VULKAN_SHADERC_SHARED or GGML_STATIC.")
 endif()
-find_package(SPIRV-Headers CONFIG REQUIRED)
+
+find_package(Vulkan REQUIRED)
+# clang-cl's checked STL iterators break the Vulkan backend in Debug builds.
+# Set the flag here so the separately built Shaderc library uses the same STL ABI.
+if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    string(APPEND CMAKE_CXX_FLAGS " -D_ITERATOR_DEBUG_LEVEL=0")
+endif()
+
+include(cmake/shaderc.cmake)
+ggml_vk_add_shaderc()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # Parallel build object files
@@ -30,31 +35,26 @@ function(detect_host_compiler)
     set(HOST_CXX_COMPILER "${HOST_CXX_COMPILER}" PARENT_SCOPE)
 endfunction()
 
-# Function to test shader extension support
-# Parameters:
-#  EXTENSION_NAME - Name of the extension to test (e.g., "GL_EXT_integer_dot_product")
-#  TEST_SHADER_FILE - Path to the test shader file
-#  RESULT_VARIABLE - Name of the variable to set (ON/OFF) based on test result
-function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VARIABLE)
-    execute_process(
-        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
-        OUTPUT_VARIABLE glslc_output
-        ERROR_VARIABLE glslc_error
-    )
+ggml_add_backend_library(ggml-vulkan
+                         ggml-vulkan.cpp
+                         ../../include/ggml-vulkan.h
+                         ggml-vulkan-types.h
+                         ggml-vulkan-push-constants.h
+                         ggml-vulkan-common.h
+                         ggml-vulkan-codegen.h
+                         ggml-vulkan-codegen.cpp
+                         ggml-vulkan-buffers.cpp
+                         ggml-vulkan-comm.cpp
+                         ggml-vulkan-debug.cpp
+                        )
 
-    if (${glslc_error} MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
-        message(STATUS "${EXTENSION_NAME} not supported by glslc")
-        set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
-    else()
-        message(STATUS "${EXTENSION_NAME} supported by glslc")
-        set(${RESULT_VARIABLE} ON PARENT_SCOPE)
-        add_compile_definitions(${RESULT_VARIABLE})
+# hide symbols, so dlclosed duplicate copies cannot interpose them
+set_target_properties(ggml-vulkan PROPERTIES
+                      CXX_VISIBILITY_PRESET hidden
+                      VISIBILITY_INLINES_HIDDEN ON)
 
-        # Ensure the extension support is forwarded to vulkan-shaders-gen
-        list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -D${RESULT_VARIABLE}=ON)
-        set(VULKAN_SHADER_GEN_CMAKE_ARGS "${VULKAN_SHADER_GEN_CMAKE_ARGS}" PARENT_SCOPE)
-    endif()
-endfunction()
+target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
+target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 if (Vulkan_FOUND)
     message(STATUS "Vulkan found")

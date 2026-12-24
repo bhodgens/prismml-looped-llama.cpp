@@ -377,8 +377,8 @@ llama_model_dspark::graph::graph(const llama_model & model, const llm_graph_para
         // mask built here is fully open (no hybrid causal/bidirectional
         // complexity -- same masking style as build_attn_inp_no_cache() with
         // causal_attn=false, just backed by a real growing cache instead).
-        cur = build_attn(inp_attn, model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s, Qcur, Kcur, Vcur,
-                         nullptr, nullptr, nullptr, kq_scale, il);
+        cur = build_attn(inp_attn, model.layers[il].wo, model.layers[il].wo_b, Qcur, Kcur, Vcur,
+                         nullptr, nullptr, nullptr, kq_scale, il, model.layers[il].wo_s);
         cb(cur, "dspark_attn_out_full", il);
 
         // discard the leading n_ctx_rows columns: those are attention output
@@ -400,7 +400,7 @@ llama_model_dspark::graph::graph(const llama_model & model, const llm_graph_para
         cur = build_norm(cur, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        cur = build_ffn(cur, model.layers[il].ffn_up, nullptr, model.layers[il].ffn_up_s, model.layers[il].ffn_gate,
+        cur = build_ffn_s(cur, model.layers[il].ffn_up, nullptr, model.layers[il].ffn_up_s, model.layers[il].ffn_gate,
                         nullptr, model.layers[il].ffn_gate_s, model.layers[il].ffn_down, nullptr,
                         model.layers[il].ffn_down_s, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);

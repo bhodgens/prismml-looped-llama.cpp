@@ -1,4 +1,6 @@
+#include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "convert.cuh"
 
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
@@ -31,10 +33,11 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
     dst[token * n_embd + col] = sum;
 }
 
-static void launch_moe_weighted_reduction(const float * experts,
+template <typename T>
+static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
                                           const float * weights,
-                                          float *       dst,
+                                          T *           dst,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
@@ -58,7 +61,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(experts->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == experts->type);
     GGML_ASSERT(ggml_is_contiguous(experts));
     GGML_ASSERT(ggml_is_contiguous(weights));
     GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));

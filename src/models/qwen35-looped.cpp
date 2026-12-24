@@ -172,6 +172,8 @@ void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key<float>("qwen35_looped.loop.think_omega_t2", cfg.omega_t2, true);
     ml.get_key<float>("qwen35_looped.loop.think_omega_t3", cfg.omega_t3, true);
     ml.get_key<bool>("qwen35_looped.loop.rms_match", cfg.rms_match, true);
+    // gh #69: optional; absent key keeps the default-OFF T=1 identity
+    ml.get_key<bool>("qwen35_looped.loop.coda_attach_at_t1", cfg.coda_attach_at_t1, false);
 
     // n_layer_all here is still the physical block count (expansion below)
     const uint32_t n_phys = hparams.n_layer_all;
@@ -185,6 +187,12 @@ void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
     // master C5: expand the cache slots BEFORE load_tensors allocates layers
     // and memory (inkling2 pattern). T_max scales: n_slots = n_phys + (T_max-1)*span.
     const uint32_t n_slots = looped_n_slots(n_phys, cfg.start, cfg.end, cfg.count);
+
+    // kvq #68 loopres: the cache surface needs the geometry the slots alias with
+    hparams.loop_core_start = cfg.start;
+    hparams.loop_core_end   = cfg.end;
+    hparams.loop_passes_max = cfg.count;
+    hparams.loop_n_phys     = n_phys;
     if (n_slots > (uint32_t) LLAMA_MAX_LAYERS) {
         throw std::runtime_error(format("qwen35_looped: %u cache slots exceed the maximum of %d", n_slots, LLAMA_MAX_LAYERS));
     }
@@ -530,9 +538,10 @@ void llama_model_qwen35_looped::load_arch_tensors(llama_model_loader & ml) {
     }
     GGML_ASSERT(n_unrecognised == 0 && "loop lora coverage: file families not covered by any hook site (issue #19)");
 
-    LLAMA_LOG_INFO("loop lora: core=%d coda=%d gated=%s disabled_env=%d\n",
+    LLAMA_LOG_INFO("loop lora: core=%d coda=%d gated=%s disabled_env=%d coda_attach_at_t1=%d\n",
             n_core_families, n_coda_families,
-            cfg.count > 1 ? "yes" : "no", (int) loop_lora_disabled_env);
+            cfg.count > 1 ? "yes" : "no", (int) loop_lora_disabled_env,
+            (int) cfg.coda_attach_at_t1);
 
     static const char * bit_names[] = { "q_proj", "k_proj", "v_proj", "o_proj",
         "in_proj_qkv", "in_proj_a", "in_proj_b", "out_proj", "up_proj", "down_proj" };
@@ -670,6 +679,13 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     // T=1 == stock identity holds with loras live.
     const bool lora_disabled_env = m.loop_lora_disabled_env;
     const bool lora_live = !lora_disabled_env && passes > 1;
+    // gh #69: coda-only opt-in attach at T=1. GGUF key
+    // qwen35_looped.loop.coda_attach_at_t1=1 lets the (ungated, exit-layer)
+    // coda family run at T=1. Default off keeps T=1 bit-identical to stock
+    // (issue #19/#22 contract). Core LoRA stays pass-gated on extra passes:
+    // its attach sites live inside the p>=1 loop, and pass_delta/rem_delta
+    // have no T=1 row, so there is no core attach point at T=1 to enable.
+    const bool coda_live_t1 = !lora_disabled_env && m.cfg.coda_attach_at_t1;
 
     // issue #2 O3: per-family LoRA gain. Read per build (LLAMA_MTP_STAGED
     // pattern) so gate tests A/B arms in-process. Global LLAMA_LOOPED_LORA_GAIN,
@@ -709,6 +725,10 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         coda_ctx.counter = &m.coda_lora_applied;
         core_ctx.gain = gain_core;
         coda_ctx.gain = gain_coda;
+    } else if (coda_live_t1) {
+        // gh #69: T=1 coda-only attach; core ctx stays inert
+        coda_ctx.counter = &m.coda_lora_applied;
+        coda_ctx.gain = gain_coda;
     }
 
     // thinking flag: off -> omega_eff 0 -> LoopCD short-circuits (spec section 4)
@@ -743,7 +763,7 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
         if (hparams.is_recr(il)) {
             out = build_layer_attn_linear(inp->get_recr(), tmp, il);
         } else {
-            out = build_layer_attn(inp->get_attn(), tmp, inp_pos_m, sections_m, il);
+            out = build_layer_attn_sect(inp->get_attn(), tmp, inp_pos_m, sections_m, il);
         }
 
         // NOTE: stock crops the last layer's output here (narrow_last). The looped
@@ -856,8 +876,11 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     {
         auto run_exit_layer = [&](ggml_tensor * cur, int il) -> ggml_tensor * {
             const int slot_j = il - (int) m.cfg.end;
+            // gh #69: coda attach at T=1 via the opt-in flag; without the flag
+            // this stays lora-free at T=1 (identity contract)
+            const bool coda_ctx_live = (lora_live || (passes == 1 && coda_live_t1));
             loop_lora_ctx * ctx = nullptr;
-            if (lora_live && slot_j < (int) m.coda_lora.size() && !m.coda_lora[slot_j].empty()) {
+            if (coda_ctx_live && slot_j < (int) m.coda_lora.size() && !m.coda_lora[slot_j].empty()) {
                 coda_ctx.by_proj = &m.coda_lora[slot_j];
                 coda_ctx.required_bits = m.coda_lora_projs[slot_j];
                 coda_ctx.applied_bits = 0;
@@ -1085,7 +1108,7 @@ ggml_tensor * llama_model_qwen35_looped::graph::build_core_pass(ggml_tensor * cu
         if (hparams.is_recr(il)) {
             out = build_layer_attn_linear(inp, tmp, il);
         } else {
-            out = build_layer_attn(inp_attn, tmp, inp_pos_m, sections_m, il);
+            out = build_layer_attn_sect(inp_attn, tmp, inp_pos_m, sections_m, il);
         }
         out = ggml_add(ctx0, out, cur);
 

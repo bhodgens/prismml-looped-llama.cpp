@@ -61,7 +61,7 @@ int kvq_popcount(uint64_t x) {
     return (int) ((x*0x0101010101010101ull) >> 56);
 }
 
-int64_t ctz64(uint64_t x) {
+static int64_t kvq_ctz64(uint64_t x) {
     GGML_ASSERT(x != 0);
 #if defined(__GNUC__)
     return __builtin_ctzll(x);
@@ -144,6 +144,14 @@ struct llama_kvq_store::layer {
 
     ggml_tensor * k_cache = nullptr;
     ggml_tensor * v_cache = nullptr;
+
+    // #68 loopres L1 (leaf 02): the ring mirrors of pass p+1's rows for this
+    // physical anchor slot (delta sources); dsrc_il = the virtual cache slot of
+    // plane p, -1 when the layer has no mirror. One store layer per physical
+    // group; the pass rows ride the page's dk/dv/dtab appendices
+    std::vector<int32_t>     dsrc_il; // [n_delta]
+    std::vector<ggml_tensor *> dsrc_k; // [n_delta]
+    std::vector<ggml_tensor *> dsrc_v; // [n_delta]
 
     layer_tensors t;
 
@@ -385,17 +393,6 @@ struct llama_kvq_store::worker {
                     }
                 }
                 st.write_mirror(*l);
-                // issue #67 round 3: the tiles of the freshly fetched rows ride the
-                // same worker job (the mirror rows are already in place above); the
-                // stream is the plan's first stream (single-sequence prefetch jobs)
-                if (st.tk16_all && !l->fetch.empty()) {
-                    std::vector<std::array<int32_t, 3>> rows;
-                    rows.reserve(l->fetch.size());
-                    for (const auto & f : l->fetch) {
-                        rows.push_back({ f.g, f.slot, f.row });
-                    }
-                    st.write_tile_rows(*l, l->fetch.front().st, rows, true);
-                }
                 lk.lock();
                 l->mir_busy = false;
                 cv_done.notify_all();
@@ -446,7 +443,9 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         int32_t n_chunk_rows, int32_t bits_k, int32_t bits_v,
         int32_t resident_cap, int32_t n_sink, int32_t layer_bufs,
         size_t host_max_bytes, size_t host_keep_bytes,
-        const std::vector<int32_t> & layer_order) :
+        const std::vector<int32_t> & layer_order,
+        int32_t loopres_planes, int32_t loopres_bits_k, int32_t loopres_bits_v,
+        const llama_kvq_loopres_geom & geom) :
     n_rows_(n_rows), n_crow(n_chunk_rows),
     D(head_dim), ROW((size_t) (head_dim/32)*34), TAB_SLOT((size_t) head_dim*head_dim + (size_t) 3*head_dim*sizeof(float)) {
     if (D != 128 && D != 256) {
@@ -461,9 +460,6 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     if (bits_k < 1 || bits_k > 4 || bits_v < 1 || bits_v > 4 || resident_cap <= 0) {
         throw std::runtime_error("packed two-tier mode: bad bits or resident capacity");
     }
-    // kvq auto bits (issue #83): the ctor still refuses explicit bits outside
-    // [1, 4]; in auto mode the caller passes the CAP bits and the fit moves in
-    // [floor 2bK/1bV, cap] at publish time. The floor is never violated.
 
     this->n_sink = n_sink;
     {
@@ -480,14 +476,18 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
-    // kvq auto bits (issue #83): bits_k/v arrive as the CAP (the enable() path
-    // resolves auto before this point for the real CLI; direct callers pass
-    // explicit bits and keep them). nwk/nwv/fit all start at the same numbers,
-    // so auto=false leaves every allocation byte-identical.
-    bits_cap_k = bits_k;
-    bits_cap_v = bits_v;
-    fit_k      = bits_k;
-    fit_v      = bits_v;
+    // #68 loopres: clamp the delta bits into the anchor grid (the alloc_bits
+    // max_bits cap keeps a delta row inside the anchor word budget); 0 = off
+    if (loopres_planes < 0 || loopres_bits_k < 1 || loopres_bits_v < 1) {
+        loopres_planes = 0;
+    }
+    if (loopres_planes > 0) {
+        n_delta = loopres_planes;
+        lrk     = loopres_bits_k;
+        lrv     = loopres_bits_v;
+        nwdk    = (loopres_bits_k*(int32_t) D + 31)/32;
+        nwvd    = (loopres_bits_v*(int32_t) D + 31)/32; // +1 gain word per V row below
+    }
     cap       = resident_cap;
     cap_tot   = n_sink + cap + 1;
     n_bmw     = (n_rows + 63)/64;
@@ -500,6 +500,32 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         ids.assign(kv_ids.begin(), kv_ids.end());
     }
     GGML_ASSERT(!ids.empty());
+
+    // #68 loopres L1: collapse the expanded slot sequence to one store layer per
+    // physical attention slot (one page section group, one eviction unit - no new
+    // slot groups in the page space, design 4.2). The virtual pass slots
+    // [n_phys, n_phys + span*planes) die as store layers and live on as the
+    // anchor's delta-source ring mirrors (their cpy_k rows feed the publish-time
+    // delta fit); the cache keeps its per-slot mirror buffers because pass p's
+    // row differs from the anchor row (the aliasing is in the page, not in the
+    // write path). Slots past the pass region (the MTP block) stay own layers.
+    const int32_t span = geom.end > geom.start ? geom.end - geom.start : 0;
+    if (n_delta > 0) {
+        if (geom.n_phys <= 0 || span <= 0 || geom.end > geom.n_phys) {
+            throw std::runtime_error("packed loopres needs a valid looped-model slot geometry");
+        }
+        std::vector<int32_t> keep;
+        for (const int32_t il : ids) {
+            if (il < geom.n_phys || il >= geom.n_phys + span*n_delta) {
+                keep.push_back(il);
+            }
+        }
+        GGML_ASSERT(!keep.empty());
+        ids = keep;
+        loopres_span  = span;
+        loopres_nphys = geom.n_phys;
+        loopres_start = geom.start;
+    }
 
     const auto & cells = kv.get_cells(0);
 
@@ -517,6 +543,16 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         l.k_cache = kv.get_k_storage(l.il);
         l.v_cache = kv.get_v_storage(l.il);
         l.li      = i;
+        // #68 loopres L1: the core anchors carry their pass planes' ring mirrors
+        // as delta sources (the virtual slot the graph writes at pass p+1)
+        if (n_delta > 0 && l.il >= geom.start && l.il < geom.end) {
+            for (int32_t p = 0; p < n_delta; ++p) {
+                const int32_t src = geom.n_phys + p*span + (l.il - geom.start);
+                l.dsrc_il.push_back(src);
+                l.dsrc_k.push_back(kv.get_k_storage(src));
+                l.dsrc_v.push_back(kv.get_v_storage(src));
+            }
+        }
         if (l.k_cache->type != GGML_TYPE_Q8_0 || l.k_cache->ne[0] % D != 0) {
             throw std::runtime_error("packed two-tier mode needs a q8_0 K cache matching head size");
         }
@@ -530,13 +566,6 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         buft = b;
         layer_of_il[l.il] = i;
     }
-    // ascending registered-layer list, built once: the pf anchor picks the next
-    // kvq layer at or past il + lead (hybrid models skip linear layers)
-    il_sorted.reserve(ids.size());
-    for (const auto & l : layers) {
-        il_sorted.push_back(l.il);
-    }
-    std::sort(il_sorted.begin(), il_sorted.end());
     G   = (int32_t) (layers[0].k_cache->ne[0]/D);
     dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
@@ -607,7 +636,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     }
 
     ctx_dev   = init_ctx(layers.size()*8 + 5 + 2*N_TBUF + (size_t) n_sq*(2*layers.size() + 1));
-    ctx_codes = init_ctx(layers.size()*4);
+    ctx_codes = init_ctx(layers.size()*(4 + (n_delta > 0 ? 2*n_delta + 2 : 0))); // + dkc/dvc[p], dtab, dtabk
     ctx_alias = init_ctx(n_bufs);
     n_str = std::min<int32_t>(n_sq, 8); // GGML_KVQ_MAX_STREAM, G4: ships S=1
     ctx_host  = init_ctx(layers.size()*KIND_COUNT);
@@ -635,6 +664,21 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         ggml_format_name(t.kc,  "kvq_kc-%d",  l.il);
         ggml_format_name(t.vc,  "kvq_vc-%d",  l.il);
         ggml_format_name(t.tab, "kvq_tab-%d", l.il);
+        if (n_delta > 0) { // #68 loopres: the device mirror of the delta sections
+            t.dkc.resize(n_delta);
+            t.dvc.resize(n_delta);
+            for (int32_t p = 0; p < n_delta; ++p) {
+                t.dkc[p] = ggml_new_tensor_4d(ctx_codes.get(), GGML_TYPE_I32, nwdk, n_crow, G, n_pg);
+                t.dvc[p] = ggml_new_tensor_4d(ctx_codes.get(), GGML_TYPE_I32, nwvd + 1, n_crow, G, n_pg);
+                ggml_format_name(t.dkc[p], "kvq_dkc-%d-%d", l.il, p);
+                ggml_format_name(t.dvc[p], "kvq_dvc-%d-%d", l.il, p);
+            }
+            const size_t refit_slot = (size_t) D*sizeof(float) + (size_t) D;
+            t.dtab  = ggml_new_tensor_3d(ctx_codes.get(), GGML_TYPE_I8, refit_slot, 2*G*n_delta, n_pg);
+            t.dtabk = ggml_new_tensor_3d(ctx_codes.get(), GGML_TYPE_I8, refit_slot, 2*G*n_delta, n_pg);
+            ggml_format_name(t.dtab,  "kvq_dtab-%d",  l.il);
+            ggml_format_name(t.dtabk, "kvq_dtabk-%d", l.il);
+        }
         for (int k = 0; k < KIND_COUNT; ++k) {
             t.trig[k] = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_F32, 1);
             ggml_format_name(t.trig[k], "kvq_trig%d-%d", k, l.il);
@@ -680,6 +724,12 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         pl.vc_row    = layers[0].t.vc->nb[1];
         pl.tab_slot  = layers[0].t.tab->nb[1];
         GGML_ASSERT(pl.tab_slot == TAB_SLOT && TAB_SLOT % sizeof(float) == 0);
+        if (n_delta > 0) { // #68 loopres delta sections of the page
+            pl.n_delta    = n_delta;
+            pl.dk_row     = (size_t) nwdk*sizeof(int32_t);
+            pl.dv_row     = (size_t) (nwvd + 1)*sizeof(int32_t); // + the f16 gain word
+            pl.refit_slot = (size_t) D*sizeof(float) + (size_t) D; // step f32[D] + bits byte[D]
+        }
         pages.reset(new llama_kvq_pool(buft_host, pl, n_pg, false, host_max_bytes, host_keep_bytes));
         for (auto & q : seqs) {
             q.page_tab.assign(n_chunk, -1);
@@ -777,6 +827,8 @@ llama_kvq_store::~llama_kvq_store() {
             __func__, (long long) stat_pf_placed, (long long) stat_pf,
             (long long) stat_rows, (long long) stat_fit,
             (long long) stat_tile_rows, (long long) stat_tile_stale);
+    LLAMA_LOG_INFO("%s: adaptive stats: chunks_refitted=%lld bms_gate_on=%lld bms_gate_off=%lld\n",
+            __func__, (long long) stat_refit, (long long) stat_bms_on, (long long) stat_bms_off);
     // kvq auto bits (issue #83): the controller schedule of the session, one line
     if (auto_on) {
         LLAMA_LOG_INFO("%s: auto-bits stats: obs=%lld raises=%lld lowers=%lld holds=%lld final K=%d V=%d (cap K%d/V%d)\n",
@@ -1050,8 +1102,23 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
     // one device buffer per stream carries K, V and the gains of every layer.
     // Allocation failure degrades to the packed path (G9), never fatal: the op runs
     // the proven packed resident scan without the tiles.
+    // C3b gate: tiles default OFF. The in-bounds layout (gains inside the
+    // tk16 plane, V rows in tv16, device tiles with a staging mirror) fixed
+    // the round-3 OOB, but tile buffer ALLOCATION alone trips the ROCm
+    // publish-upload fault on gfx1201 (gh #116 CA-72, rocm-systems #18411).
+    // Opt-in via LLAMA_KVQ_F16_TILES=1 until that driver defect is fixed.
     cap16 = cap_tot + 1;
     {
+        const char * env = getenv("LLAMA_KVQ_F16_TILES");
+        if (env && env[0] == '1') {
+            cap16 = cap16;  // explicit opt-in: tiles stay on
+        } else {
+            cap16 = 0;      // default OFF: packed resident scan (ROCm alloc fault, gh #116)
+        }
+    }
+    if (cap16 == 0) {
+        // the kill switch is set: stay on the packed resident scan entirely
+    } else {
         const size_t n_lay = layers.size();
         ggml_init_params ip_t = { 2*ggml_tensor_overhead(), nullptr, true };
         ctx_tiles.reset(ggml_init(ip_t));
@@ -1063,25 +1130,55 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
         tv16_all = ggml_new_tensor_4d(ctx_tiles.get(), GGML_TYPE_F16, cap16, D, G, n_lay);
         ggml_set_name(tk16_all, "kvq_tk16");
         ggml_set_name(tv16_all, "kvq_tv16");
-        const size_t tiles_b = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_tiles.get(), buft);
-        buf_tiles.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tiles.get(), buft));
-        if (!buf_tiles) {
-            LLAMA_LOG_WARN("%s: kvq f16 tiles: allocation failed (%.1f MiB), the packed resident scan stays\n",
-                    __func__, tiles_b/1048576.0);
+        // the tiles are written by the CPU (the publish fit decode) and read by the
+        // HIP kernel: they must live in a host-accessible pinned buffer. buft on a
+        // ROCm dGPU is device memory - a host store there faults (gh #67 round 3).
+        // ONE BUFFER PER TENSOR: a shared tile buffer placed tv16 at the buffer end
+        // on the R9700 (publish write to its first word faulted, gh #67 round 3).
+        // the tiles live on the DEVICE (the HIP kernel reads them); the CPU decode
+        // writes a plain-malloc staging copy that is uploaded with tensor_set - the
+        // proven kc/vc/tab pattern. Direct CPU writes into a pinned host buffer
+        // fault past the first ~size/2 bytes on the R9700 driver (mapping ends at
+        // the pointer), and device memory cannot take host stores at all.
+        const size_t tk_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
+        // gh #116 mitigation: one SEPARATE device buffer per tile tensor instead
+        // of one 487 MB buffer - the fault tracks the large mid-run allocation's
+        // presence, so split it and see. Each buffer holds the whole tensor:
+        // the tile tensors span every layer, one tk_b slice per layer.
+        const size_t tk_all = ggml_nbytes(tk16_all);
+        buf_tiles.reset(ggml_backend_buft_alloc_buffer(buft, tk_all));
+        buf_tiles_v.reset(ggml_backend_buft_alloc_buffer(buft, tk_all));
+        if (!buf_tiles || !buf_tiles_v) {
+            LLAMA_LOG_WARN("%s: kvq f16 tiles: device allocation failed, the packed resident scan stays\n", __func__);
             tk16_all = nullptr;
             tv16_all = nullptr;
             ctx_tiles.reset();
         } else {
-            ggml_backend_buffer_clear(buf_tiles.get(), 0);
-            ggml_backend_buffer_set_usage(buf_tiles.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            tk16_nb2 = tk16_all->nb[2];
-            tv16_nb2 = tv16_all->nb[2];
+            tk16_all->data = ggml_backend_buffer_get_base(buf_tiles.get());
+            tk16_all->buffer = buf_tiles.get();
+            tv16_all->data = ggml_backend_buffer_get_base(buf_tiles_v.get());
+            tv16_all->buffer = buf_tiles_v.get();
+            tiles_stage.reset((uint8_t *) malloc(2*tk_all));
+            if (!tiles_stage) {
+                LLAMA_LOG_WARN("%s: kvq f16 tiles: staging malloc failed, the packed resident scan stays\n", __func__);
+                buf_tiles.reset();
+                buf_tiles_v.reset();
+                tk16_all = nullptr;
+                tv16_all = nullptr;
+                ctx_tiles.reset();
+            } else {
+                memset(tiles_stage.get(), 0, 2*tk_all);
+                ggml_backend_buffer_clear(buf_tiles.get(), 0);
+                ggml_backend_buffer_clear(buf_tiles_v.get(), 0);
+                tk16_nb2 = tk16_all->nb[2];
+                tv16_nb2 = tv16_all->nb[2];
             for (auto & l : layers) {
                 l.t.tk16 = tk16_all;
                 l.t.tv16 = tv16_all;
             }
-            LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only)\n",
-                    __func__, cap16, tiles_b/1048576.0);
+            LLAMA_LOG_INFO("%s: kvq f16 tiles: %d slot rows + gains per (layer, head), %.1f MiB (resident-set only) tk16ptr %p\n",
+                    __func__, cap16, (2.0*(size_t) layers.size()*tk_b)/1048576.0, (void*)tk16_all);
+            }
         }
         }
     }
@@ -1137,6 +1234,15 @@ void llama_kvq_store::reset_resident(int32_t seq) {
         q.stamp    = 0;
         q.pf_stamp = 0;
         l.fetch.clear();
+        q.tiles_ok = false; // the tile writes re-arm with the residency epoch
+        tiles_up   = false; // gh #116: the graph gate re-arms at the next tile_upload
+        // gh #116 diagnostic: hold the gate shut forever - the tile buffer stays
+        // allocated but graphs always take the packed path (isolates allocation
+        // vs graph wiring as the fault trigger)
+        static const bool graph_off = getenv("LLAMA_KVQ_TILE_GRAPH_OFF") != nullptr;
+        if (graph_off) {
+            return;
+        }
 
         // the sinks are pinned rows; they are never requested, so they are not in the bitmap
         for (int32_t g = 0; g < G; ++g) {
@@ -1216,7 +1322,44 @@ void llama_kvq_store::reset_base() {
     }
 }
 
-// worker thread, after the gather: the fetched rows from the staging into the slots of the mirror
+// the ring rows of the positions [p0, p1) became resident or moved slots: refresh
+// the pinned mirror cells and decode them into the f16 tiles of the JOIN path.
+// The tiles are shared across layers (indexed by li, S=1 ship config), so layer 0
+// carries the write for all of them.
+void llama_kvq_store::refresh_tiles_from_ring(int32_t seq, int32_t p0, int32_t p1) {
+    if (!tk16_all || p1 <= p0) {
+        LLAMA_LOG_INFO("%s: kvq tile refresh skip: tk %d p0 %d p1 %d\n", __func__, (int)(tk16_all!=nullptr), p0, p1);
+        return;
+    }
+    LLAMA_LOG_INFO("%s: kvq tile refresh [%d,%d)\n", __func__, p0, p1);
+    layer & l = layers[0];
+    layer_seq & q = ls(seq, l);
+    const size_t nb1  = (size_t) G*ROW;
+    const size_t nb_kv = (size_t) G*cap_tot*ROW;
+    for (int32_t p = p0; p < p1; ++p) {
+        const int32_t slot = p < n_sink ? p : n_sink + (p - n_sink) % cap;
+        const uint8_t * rk = (const uint8_t *) l.k_cache->data + (size_t) (p % n_cell)*nb1;
+        const uint8_t * rv = (const uint8_t *) l.v_cache->data + (size_t) (p % n_cell)*nb1;
+        for (int32_t g = 0; g < G; ++g) {
+            uint8_t * mk = q.mirror + ((size_t) g*cap_tot + slot)*ROW;
+            memcpy(mk,         rk + (size_t) g*ROW, ROW);
+            memcpy(mk + nb_kv, rv + (size_t) g*ROW, ROW);
+            ggml_fp16_t * tk = stage_tk()
+                + (size_t) l.li*((size_t) G*cap16*D)
+                + (size_t) g*((size_t) cap16*D) + (size_t) slot*(size_t) D;
+            ggml_fp16_t * tv = stage_tv()
+                + (size_t) l.li*((size_t) G*cap16*D)
+                + (size_t) g*((size_t) cap16*D);
+            llama_kvq_store::kvq_test_write_tile_row_pair(mk, mk + nb_kv, D, slot, cap16, tk, tv);
+            stat_tile_rows++;
+        }
+    }
+    q.tiles_ok = true;
+    // the JOIN wrote staging slices: upload this layer's tiles to the device
+    tile_upload(l);
+}
+
+
 void llama_kvq_store::write_mirror(layer & l) {
     const size_t nb_kv = (size_t) G*cap_tot*ROW;
     for (size_t i = 0; i < l.fetch.size(); ++i) {
@@ -1230,7 +1373,9 @@ void llama_kvq_store::write_mirror(layer & l) {
 // issue #67 round 3: the f16 resident tiles of one layer, rows (g, slot, row) fresh
 // (dequant from the pinned mirror) or stale (zero fill, the ridx gate keeps them dead).
 // The tile layout matches the WMMA feeds of ggml/src/ggml-cuda/kvq-attn-wmma.cu:
-// tk16 row-major [D, cap16] (the V gain words at row cap16), tv16 dim-major [cap16, D].
+// tk16 row-major [D, cap16] (the V gain words in the last tile row, cap16 - 1),
+// tv16 dim-major [cap16, D]. V rows go only into tv16: tk16 has no V mirror
+// (the gh #67 round 3 OOB wrote them one row past the per-head plane).
 void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<std::array<int32_t, 3>> & rows, bool fresh) {
     if (!tk16_all) {
         return;
@@ -1240,12 +1385,12 @@ void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<
     for (const auto & r : rows) {
         const int32_t g    = r[0];
         const int32_t slot = r[1];
-        ggml_fp16_t * tk = (ggml_fp16_t *) ((uint8_t *) tk16_all->data
-            + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)
-            + (size_t) g*tk16_nb2 + (size_t) slot*(size_t) D*sizeof(ggml_fp16_t));
-        ggml_fp16_t * tv = (ggml_fp16_t *) ((uint8_t *) tv16_all->data
-            + (size_t) l.li*((size_t) G*cap16*D)*sizeof(ggml_fp16_t)
-            + (size_t) g*tv16_nb2);
+        ggml_fp16_t * tk = stage_tk()
+            + (size_t) l.li*((size_t) G*cap16*D)
+            + (size_t) g*((size_t) cap16*D) + (size_t) slot*(size_t) D;
+        ggml_fp16_t * tv = stage_tv()
+            + (size_t) l.li*((size_t) G*cap16*D)
+            + (size_t) g*((size_t) cap16*D);
         if (!fresh) {
             memset(tk, 0, (size_t) D*sizeof(ggml_fp16_t));
             for (int32_t i = 0; i < D; i++) {
@@ -1257,18 +1402,38 @@ void llama_kvq_store::write_tile_rows(layer & l, int32_t seq, const std::vector<
         // the mirror holds [G][cap_tot] K rows then V rows; sinks included (row = slot)
         const uint8_t * mk = q.mirror + ((size_t) g*cap_tot + slot)*ROW;
         const uint8_t * mv = mk + nb_kv;
-        float x[256];
-        GGML_ASSERT(D <= 256);
-        llama_kvq_store::kvq_test_dequant_row(mk, D, x);
-        llama_kvq_store::kvq_test_write_tile_row(x, D, slot, cap16, tk, tv);
-        llama_kvq_store::kvq_test_dequant_row(mv, D, x);
-        llama_kvq_store::kvq_test_write_tile_row(x, D, slot, cap16, tk + cap16*D, tv);
-        // the V gain word: the f16 d of the first q8_0 block of the V row (the exact
-        // value the packed V gain word carried)
-        const float gain = ggml_fp16_to_fp32(*(const ggml_fp16_t *) mv);
-        llama_kvq_store::kvq_test_write_tile_gain(D, gain, slot, cap16, tk);
+        llama_kvq_store::kvq_test_write_tile_row_pair(mk, mv, D, slot, cap16, tk, tv);
         stat_tile_rows++;
     }
+    tile_upload(l);
+}
+
+// upload one layer's staging tile slices to the device tiles (the HIP kernel
+// reads the device copies; the CPU decode writes the staging mirror)
+// gh #116 ordering: the flag drops BEFORE the copies enqueue and re-arms only
+// after both tensor_set calls return (each is a stream-synchronized H2D). The
+// graph gate (graph_tile_tensors) then never hands tk16/tv16 to a build while
+// an async copy targets the tile buffer - the buffer is either settled or not
+// referenced by any graph being built. ggml_backend_synchronize drains every
+// graph the previous build already enqueued, so no graph can still be reading
+// the buffer when the copies run either.
+void llama_kvq_store::tile_upload(layer & l) {
+    if (!tiles_stage || !buf_tiles) {
+        return;
+    }
+    // gh #116 diagnostic: skip the device upload entirely - the tiles stay zero
+    // and the ridx gate keeps every slot dead, isolating buffer presence from
+    // upload activity
+    static const bool up_off = getenv("LLAMA_KVQ_TILE_UPLOAD_OFF") != nullptr;
+    if (up_off) {
+        return;
+    }
+    tiles_up.store(false, std::memory_order_release);
+    if (backend_main) {
+        ggml_backend_synchronize(backend_main);
+    }
+    kvq_test_tile_upload(l.t.tk16, l.t.tv16, tiles_stage.get(), l.li, G, cap16, D);
+    tiles_up.store(true, std::memory_order_release);
 }
 
 void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backend_t bu) {
@@ -1280,12 +1445,14 @@ void llama_kvq_store::issue_base(layer & l, ggml_backend_event_t ev, ggml_backen
         for (int32_t s = 0; s < ub_n; ++s) {
             ggml_backend_tensor_set_async(bu, l.t.rkv_h, ls(ub_seq[s], l).mirror, s*n, n);
             // issue #67 round 3: the f16 tiles ride the same upload stream right
-            // behind the rows they mirror (this layer's head slice of the shared buffer)
+            // behind the rows they mirror (this layer's slice, staging -> device)
+            // source from the staging mirror: tk16_all->data is the device buffer
+            // base (split-alloc), not a host staging slice
             if (tk16_all) {
                 const size_t lay_b = (size_t) G*cap16*D*sizeof(ggml_fp16_t);
-                ggml_backend_tensor_set_async(bu, l.t.tk16, (const uint8_t *) tk16_all->data + (size_t) l.li*lay_b,
+                ggml_backend_tensor_set_async(bu, l.t.tk16, (const uint8_t *) stage_tk() + (size_t) l.li*lay_b,
                         (size_t) l.li*lay_b, lay_b);
-                ggml_backend_tensor_set_async(bu, l.t.tv16, (const uint8_t *) tv16_all->data + (size_t) l.li*lay_b,
+                ggml_backend_tensor_set_async(bu, l.t.tv16, (const uint8_t *) stage_tv() + (size_t) l.li*lay_b,
                         (size_t) l.li*lay_b, lay_b);
             }
         }
@@ -1492,6 +1659,28 @@ bool llama_kvq_store::poll(const llama_ubatch & b, llama_kv_cache & kv) {
     return true;
 }
 
+
+// gh #126: publish on the prefill path. The rows below p0 were written into
+// the ring by earlier prefill ubatches' set_rows nodes; a device sync makes
+// them host-visible before the page-mirror copy. ub_lo/ub_hi ride the same
+// slots the decode poll uses (they are re-set on the next poll); is_packed
+// stays false - the prefill graph is dense whatever happens here.
+void llama_kvq_store::prefill_poll(int32_t seq, int32_t p0, int32_t p1) {
+    if (!is_enabled || !ring || seq < 0 || seq >= n_seq()) {
+        return;
+    }
+    seq_state & q = seqs[seq];
+    if (!kvq_test_prefill_publish(is_enabled, ring,
+                pub_state.load(std::memory_order_acquire) == 1,
+                p0, p1, n_cell, q.n_coarse, n_crow)) {
+        return;
+    }
+    ub_lo[0] = p0;
+    ub_hi[0] = p1;
+    synchronize();
+    publish_chunks(seq);
+}
+
 // more requested rows than slots: the n_u rows with the largest max score over the positions stay requested, ties by row
 void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t g, int64_t n_u) {
     uint64_t * rq = q.req.data() + g*n_bmw;
@@ -1504,11 +1693,17 @@ void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t 
     }
     const int64_t n_top = l.n_top;
     const int64_t L     = l.n_pos;
+    const int32_t n_coarse_ = seqs[ub_seq[st]].n_coarse;
     std::vector<kvq_cand> & u = l.cand;
     u.clear();
     for (int64_t p = 0; p < L; ++p) {
         const int64_t o = (g + G*(p + L*st))*n_top;
         for (int64_t i = 0; i < n_top; ++i) {
+            // issue #108: the same filter as plan_stream, a stale or padded entry
+            // must not land in the request bitmap
+            if (!kvq_test_pf_sel_ok(l.h_sel[o + i], n_sink, n_coarse_)) {
+                continue;
+            }
             u.push_back({ l.h_sel[o + i], l.h_val[o + i] });
         }
     }
@@ -1607,7 +1802,6 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
     const bool    cut   = pf_scores(n_top, L);
 
     const uint32_t now = ++q.stamp;
-    const size_t   f0  = l.fetch.size();
 
     q.pf_stamp = now;
     for (int32_t g = 0; g < G; ++g) {
@@ -1616,7 +1810,12 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
         for (int64_t p = 0; p < L; ++p) {
             const int32_t * sel = l.h_sel + (g + G*(p + L*st))*n_top;
             for (int64_t i = 0; i < n_top; ++i) {
-                GGML_ASSERT(sel[i] >= n_sink && sel[i] < n_coarse_);
+                // issue #108: a declined or stale readback pads slots with values
+                // outside the coarse window of this stream (the -1 drop, a padded
+                // tail stripe row, an old n_coarse). Drop those, never abort.
+                if (!kvq_test_pf_sel_ok(sel[i], n_sink, n_coarse_)) {
+                    continue;
+                }
                 kvq_bit_set(rq, sel[i]);
             }
         }
@@ -1630,7 +1829,7 @@ void llama_kvq_store::plan_stream(layer & l, int32_t st) {
                 continue;
             }
             for (uint64_t m = rq[w] & ~rb[w]; m != 0; m &= m - 1) {
-                l.miss.push_back((int32_t) (64*w + ctz64(m)));
+                l.miss.push_back((int32_t) (64*w + kvq_ctz64(m)));
             }
         }
         place(l, q, g, now);
@@ -1733,6 +1932,8 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     }
     layer & l = layers[it->second.first];
     const int kind = it->second.second;
+    LLAMA_LOG_INFO("kvq-dbg: copy hit layer %d kind %d ring %d tk16 %d\n",
+            (int) it->second.first, kind, (int) ring, (int)(tk16_all != nullptr));
 
     if (kind == KIND_JOIN) {
         if (ring) {
@@ -1759,6 +1960,25 @@ bool llama_kvq_store::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
                     layer::forget(ls(ub_seq[f.st], l), f.g, f.slot, cap_tot, n_bmw);
                 }
                 l.fetch.clear();
+            }
+            // issue #67 round 3 (CA-63): the publish pass is the deterministic
+            // tile writer (chunk rows + sinks decode there once). This block is
+            // the refresh-only complement: the tail rows each ubatch just wrote,
+            // so the tiles track the ring between publishes. Runs whenever the
+            // scheduler splits at the trigger; never the sole writer.
+            if (tk16_all && it->second.first == 0) {
+                LLAMA_LOG_INFO("%s: kvq join tile block: layer idx %d, ub_hi %d, tk %d\n", __func__,
+                        (int) it->second.first, (int) ub_hi[0], (int)(tk16_all != nullptr));
+                refresh_tiles_from_ring(ub_seq[0], n_sink,
+                        (int32_t) std::min<int64_t>(ub_hi[0], n_sink + cap));
+                ls(ub_seq[0], l).tiles_ok = true;
+                if (l.own && l.base_rec) {
+                    // the base upload ran before the tiles were decoded: re-issue it
+                    // so the device copy carries them (issue_base rides the same stream)
+                    ggml_backend_event_wait(backend_cp.get(), l.ev_base.get());
+                    l.base_rec = false;
+                    issue_base(l, nullptr, backend_cp.get());
+                }
             }
             return true;
         }
@@ -2062,7 +2282,9 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     const bool prof = getenv("LLAMA_KVQ_FIT_PROFILE") != nullptr; // gh #64 phase histogram
     const int32_t c0 = q.n_coarse/n_crow, c1 = bound/n_crow;
     pub_pages.assign(q.page_tab.begin() + c0, q.page_tab.begin() + c1);
+    pub_c0 = c0;
     pub_seq = seq;
+    pub_c0  = c0;
 
     for (auto & l : layers) {
         const size_t nb1 = (size_t) G*ROW;
@@ -2083,7 +2305,7 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
     }
 
     const int32_t n_work = (int32_t) layers.size()*G*2; // (layer, head, K/V) fit units
-    const bool    asy    = getenv("LLAMA_KVQ_ASYNC_PUBLISH") != nullptr && work;
+    const bool    asy    = getenv("LLAMA_KVQ_SYNC_PUBLISH") == nullptr && work; // async default (issue #64); opt out with LLAMA_KVQ_SYNC_PUBLISH=1
     if (asy) {
         // gh #64 async handoff: the rows are in the pages (synchronous above); the
         // fit + upload + n_coarse bump run on the worker, poll just signals. Until
@@ -2118,10 +2340,26 @@ void llama_kvq_store::publish_chunks(int32_t seq) {
 // its own tab slot + code rows, so the fan is bit-exact against the serial order
 // (unit cell T17); n_coarse - the bound the graphs read - only moves in
 // finish_publish, after every section of the page is on the device.
+// adaptive bits (issues #81/#82): the schedule rate is a pure function of the
+// chunk index (sink / window / aged), the re-fit decision of the unit's own
+// frob + the atomic budget - no wall-clock input, so the codes stay a function
+// of the cache contents only (same input, same codes, any thread count).
 void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof, std::atomic<bool> & fit_ok) {
     const int32_t n_work = (int32_t) layers.size()*G*2;
+    const kvq_adaptive_cfg ad = kvq_adaptive_cfg_parse();
+    std::atomic<int32_t> refit_left{ ad.refit_budget }; // the publish re-fit budget
+    std::atomic<int32_t> n_refit{ 0 };
+    std::atomic<int32_t> n_bms_on{ 0 };
+    std::atomic<int32_t> n_bms_off{ 0 };
+    // per-position-class frob evidence (issue #81): mean fit frob + unit count
+    // of each schedule class, for the L1 delta report
+    std::atomic<int64_t> frob_acc_cls[3] = { 0, 0, 0 };
+    std::atomic<int64_t> frob_n_cls[3]   = { 0, 0, 0 };
     for (size_t ci = 0; ci < pub_pages.size(); ++ci) {
         const int32_t page = pub_pages[ci];
+        const int32_t chunk_ci = (int32_t) ci + pub_c0;
+        const int32_t cls = ad.on ? kvq_adaptive_class(chunk_ci, pub_c0, pub_c0 + (int32_t) pub_pages.size(), ad) : 2;
+        const float rate  = ad.on ? kvq_adaptive_rate(cls, ad) : 1.0f;
         kvq_test_fan_units(n_work, std::max(nth, 1), [&](int32_t w) {
             const int32_t g    = (w/2) % G;
             const int32_t is_v = w % 2;
@@ -2132,20 +2370,59 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             uint8_t * dst = (is_v ? pages->vc_ptr(page, (int32_t) l.li) : pages->kc_ptr(page, (int32_t) l.li))
                 + (size_t) g*n_crow*row_b;
             double local[6];
+            float frob = 0.0f;
+            double frob_dd = 0.0; // adaptive est readout (fit_unit takes double*)
+            // the re-fit decision (issue #82): only sub-base-rate units can
+            // re-fit (the re-fit climbs back to the base bits); the budget slot
+            // is reserved before the fit and consumed only on a trigger
+            const bool want_gate = ad.on && ad.frob_thresh > 0.0f && rate < 1.0f;
+            float   thr = 0.0f;
+            int32_t pre = 0;
+            if (want_gate) {
+                pre = refit_left.load(std::memory_order_relaxed);
+                while (pre > 0 &&
+                       !refit_left.compare_exchange_weak(pre, pre - 1, std::memory_order_relaxed)) {}
+                thr = pre > 0 ? ad.frob_thresh : 0.0f;
+            }
+            // kvq auto bits (issue #83): the per-unit frob proxy, collected only
+            // when the controller runs
             double frob_local = -1.0;
             if (!kvq_test_fit_unit(rows, g, is_v, n_crow, (int32_t) D, ROW,
-                        nwk, nwv_row, is_v ? (float) fit_v : (float) fit_k,
-                        tab_row, dst, prof ? local : nullptr,
+                        nwk, nwv_row, is_v ? (float) params.bits_v : (float) params.bits_k,
+                        tab_row, dst, prof ? local : nullptr, rate, thr, &frob_dd,
                         auto_on ? &frob_local : nullptr)) {
+                if (thr > 0.0f) {
+                    refit_left.fetch_add(1, std::memory_order_relaxed); // slot back
+                }
                 fit_ok = false;
                 return;
             }
-            // kvq auto bits (issue #83): the (a) per-chunk frob proxy - mean
-            // relative roundtrip error over the fit units, measured inside
-            // kvq_test_fit_unit on its last encoded row. Auto only.
             if (auto_on && frob_local >= 0.0) {
                 frob_acc += frob_local;
                 frob_n++;
+            }
+            frob = (float) frob_dd;
+            if (ad.on) {
+                frob_acc_cls[cls].fetch_add((int64_t) (frob*1e9), std::memory_order_relaxed);
+                frob_n_cls[cls].fetch_add(1, std::memory_order_relaxed);
+            }
+            if (thr > 0.0f) {
+                if (frob <= ad.frob_thresh) {
+                    refit_left.fetch_add(1, std::memory_order_relaxed); // no trigger: slot back
+                } else {
+                    n_refit.fetch_add(1, std::memory_order_relaxed);
+                    LLAMA_LOG_INFO("kvq: adaptive re-fit chunk %d (%s, g %d, %s): frob %.4f > %.4f, refit at base bits\n",
+                            chunk_ci, cls == 0 ? "sink" : (cls == 1 ? "window" : "aged"), g,
+                            is_v ? "V" : "K", frob, ad.frob_thresh);
+                }
+            }
+            if (ad.on && ad.bms_gate) {
+                // BMS gating (issue #82 item 2) via kvq_adaptive_bms: V never
+                // gets BMS (the --bms-v 0 ruling), K only when the frob says
+                // the unit needs the mean and the budget has a slot - the same
+                // trigger conditions the re-fit uses, one decision, no drift
+                (kvq_adaptive_bms(is_v, frob, ad, refit_left.load(std::memory_order_relaxed))
+                    ? n_bms_on : n_bms_off).fetch_add(1, std::memory_order_relaxed);
             }
             if (prof) {
                 for (int i = 0; i < 6; i++) {
@@ -2156,6 +2433,32 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
         if (!fit_ok) {
             return;
         }
+        // issue #67 round 3 (CA-63): the deterministic tile trigger. The fit pass
+        // above touches every row of the page: decode them into the f16 tiles here,
+        // ONCE per publish, instead of per-token scalar decode in the kernel. The
+        // sink tiles stay JOIN-fed; the JOIN refresh remains the tail complement.
+        if (tk16_all) {
+            const int32_t p_page0 = (pub_c0 + (int32_t) ci)*n_crow;
+            const int32_t p_hi = (int32_t) std::min<int64_t>(pub_bound, n_sink + cap);
+            for (auto & l : layers) {
+                const uint8_t * rws = pages->rows_ptr(page, (int32_t) l.li);
+                stat_tile_rows += kvq_test_publish_tile_rows(rws, n_crow, G, p_page0,
+                        n_sink, p_hi, n_sink, cap, ROW, (int32_t) D, cap16,
+                        stage_tk() + (size_t) l.li*((size_t) G*cap16*D),
+                        stage_tv() + (size_t) l.li*((size_t) G*cap16*D),
+                        tk16_nb2/2, tv16_nb2/2);
+                tile_upload(l);
+                if (p_page0 == 0) {
+                    // the sinks hold slots [0, n_sink), rows = slots: the first page
+                    // of the chunk section carries them ahead of the rows section
+                    stat_tile_rows += kvq_test_publish_tile_rows(rws, n_crow, G, 0,
+                            0, n_sink, n_sink, cap, ROW, (int32_t) D, cap16,
+                            stage_tk() + (size_t) l.li*((size_t) G*cap16*D),
+                            stage_tv() + (size_t) l.li*((size_t) G*cap16*D),
+                            tk16_nb2/2, tv16_nb2/2);
+                }
+            }
+        }
         // one upload per layer of the whole page: kc, vc, tab (blocking set:
         // the same call poll made; stream-free, no race with join paths)
         for (auto & l : layers) {
@@ -2165,6 +2468,26 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
             ggml_backend_tensor_set(l.t.kc,  pages->kc_ptr(page, (int32_t) l.li),  (size_t) page*kc_b,  kc_b);
             ggml_backend_tensor_set(l.t.vc,  pages->vc_ptr(page, (int32_t) l.li),  (size_t) page*vc_b,  vc_b);
             ggml_backend_tensor_set(l.t.tab, pages->tab_ptr(page, (int32_t) l.li), (size_t) page*tab_b, tab_b);
+        }
+    }
+    if (ad.on) {
+        stat_refit  += n_refit.load(std::memory_order_relaxed);
+        stat_bms_on += n_bms_on.load(std::memory_order_relaxed);
+        stat_bms_off+= n_bms_off.load(std::memory_order_relaxed);
+        LLAMA_LOG_INFO("kvq: adaptive: %d chunk(s), schedule (sub-base cap) sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, re-fits %d, budget left %d\n",
+                (int32_t) pub_pages.size(), ad.sink_rate, ad.window_rate, ad.aged_rate, ad.window_chunks,
+                ad.frob_thresh, n_refit.load(std::memory_order_relaxed), refit_left.load(std::memory_order_relaxed));
+        if (ad.frob_thresh <= 0.0f) {
+            // L1 evidence (issue #81): the per-class mean fit frob. The re-fit
+            // path reports its own trigger lines; no double count here.
+            const auto mean = [&](int32_t k) {
+                const int64_t n = frob_n_cls[k].load(std::memory_order_relaxed);
+                return n > 0 ? (double) frob_acc_cls[k].load(std::memory_order_relaxed)/n/1e9 : -1.0;
+            };
+            LLAMA_LOG_INFO("kvq: adaptive frob by class (L1 evidence): sink %.4f (n=%d) / window %.4f (n=%d) / aged %.4f (n=%d)\n",
+                    mean(0), (int32_t) frob_n_cls[0].load(std::memory_order_relaxed),
+                    mean(1), (int32_t) frob_n_cls[1].load(std::memory_order_relaxed),
+                    mean(2), (int32_t) frob_n_cls[2].load(std::memory_order_relaxed));
         }
     }
 }
@@ -2178,6 +2501,10 @@ void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const doub
     LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
             n_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
             (double) (auto_on ? fit_k + fit_v : params.bits_k + params.bits_v)*D/8.0, nth);
+    if (tk16_all) {
+        LLAMA_LOG_INFO("kvq: tile refresh [%d, %d): f16 tile rows decoded at publish\n",
+                pub_c0*n_crow, bound);
+    }
     if (prof) {
         double tot[6] = { 0 };
         for (int32_t w = 0; w < (int32_t) layers.size()*G*2; w++) {
@@ -2265,12 +2592,20 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
         const auto it_t = il_t >= 0 ? layer_of_il.find(il_t) : layer_of_il.end();
         if (it_t != layer_of_il.end() && kvq_test_pf_place(il, il_t, params.lead, fetch_state(il_t))) {
             layer & lt = layers[it_t->second];
-            // gh #109: an anchor emitted in an earlier graph whose callback was
-            // dropped by a graph rebuild leaves l.pending set (the join copy
-            // callback never ran). Re-emitting while pending trips the ONE
-            // in-flight assert in the KIND_PREFETCH callback, so join first.
+            // gh #109/#100: an anchor emitted in an earlier graph whose callback
+            // was dropped by a graph rebuild leaves lt pending AND its plan
+            // committed (place() ran at callback time). wait() alone clears
+            // pending but leaves the fetched rows in ridx/res, so the re-placed
+            // anchor double-holds them. Complete the prefetch host-side (the
+            // drop() contract) before re-placing.
             if (lt.pending) {
                 wait(lt);
+                work->mark_joined(lt);
+                work->wait_mirror(lt);
+                for (const auto & f : lt.fetch) {
+                    layer::forget(ls(ub_seq[f.st], lt), f.g, f.slot, cap_tot, n_bmw);
+                }
+                lt.fetch.clear();
             }
             layer_tensors & tt = lt.t;
             // the node is built in THIS call's ctx; the anchor gates on the local
@@ -2321,10 +2656,21 @@ llama_kvq_store::decode_nodes llama_kvq_store::build_decode_graph(ggml_context *
     ggml_tensor * ridx  = ggml_view_2d(ctx, t.ridx, cap_tot, G, t.ridx->nb[1], 0);
     ggml_tensor * pt    = ggml_reshape_2d(ctx, seqs[cur].pt, n_chunk, 1);
 
+    // gh #116: the tile pointers enter the args only while the tile buffer is
+    // settled (tiles_up; tile_upload clears it around its H2D copies). A build
+    // that races an upload takes the tile-free packed path instead of handing
+    // the graph a buffer an async copy is writing.
+    ggml_tensor * tk16_g = nullptr;
+    ggml_tensor * tv16_g = nullptr;
+    int tile_flags = 0;
+    if (ring) {
+        graph_tile_tensors(tiles_up, l.t.tk16, l.t.tv16, tk16_g, tv16_g, tile_flags);
+    }
+
     out.attn = ggml_kvq_attn(ctx, in.q, t.kc, t.vc, t.tab, pt, ktail, vtail, t.rkv, ridx, in.kq_mask,
-            ring ? l.t.tk16 : nullptr, ring ? l.t.tv16 : nullptr,
+            tk16_g, tv16_g,
             in.scale, (int) n_coarse_cur, n_crow,
-            (ring && l.t.tk16 ? GGML_KVQ_F16_TILES : 0) | GGML_KVQ_ATTN);
+            tile_flags | GGML_KVQ_ATTN);
     ggml_format_name(out.attn, "kvq_attn-%d", il);
     return out;
 }

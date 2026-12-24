@@ -1,0 +1,1517 @@
+0	GET_ROWS	model.input_embed	64	32	1	1
+1	GET_ROWS	node_1	64	32	1	1
+2	DUP	node_2	64	32	1	1
+3	SET_ROWS	 (view)	64	32	1	1
+4	RMS_NORM	norm-0	64	32	1	1
+5	MUL	attn_norm-0	64	32	1	1
+6	RESHAPE	cache_r_l0 (reshaped)	384	1	1	1
+7	VIEW	cache_r_l0 (reshaped) (view)	0	1	1	1
+8	SCALE	cache_r_l0 (reshaped) (view) (view)	0	1	1	1
+9	GET_ROWS	conv_states-0	384	1	1	1
+10	RESHAPE	conv_states_reshaped-0	3	128	1	1
+11	MUL_MAT	node_11	128	32	1	1
+12	RESHAPE	linear_attn_qkv_mixed-0	128	32	1	1
+13	TRANSPOSE	qkv_mixed_transposed-0	32	128	1	1
+14	CONCAT	conv_input-0	35	128	1	1
+15	VIEW	conv_state_last-0	3	128	1	1
+16	VIEW	conv_state_update-0	384	1	1	1
+17	CPY	conv_state_update-0 (copy of conv_state_last-0)	384	1	1	1
+18	RESHAPE	cache_s_l0 (reshaped)	1024	1	1	1
+19	VIEW	cache_s_l0 (reshaped) (view)	0	1	1	1
+20	SCALE	cache_s_l0 (reshaped) (view) (view)	0	1	1	1
+21	GET_ROWS	node_21	1024	1	1	1
+22	SSM_CONV	conv_output_raw-0	128	32	1	1
+23	UNARY	conv_output_silu-0	128	32	1	1
+24	VIEW	conv_output_silu-0 (view)	16	4	32	1
+25	L2_NORM	qk_conv_l2-0	16	4	32	1
+26	VIEW	q_conv_predelta-0	16	2	32	1
+27	VIEW	k_conv_predelta-0	16	2	32	1
+28	VIEW	v_conv_predelta-0	16	4	32	1
+29	MUL_MAT	node_29	4	32	1	1
+30	RESHAPE	alpha-0	4	32	1	1
+31	RESHAPE	alpha-0 (reshaped)	1	4	32	1
+32	MUL_MAT	node_32	4	32	1	1
+33	RESHAPE	beta-0	1	4	32	1
+34	RESHAPE	state_predelta-0	16	16	4	1
+35	GATED_DELTA_NET	node_35	64	48	1	1
+36	VIEW	new_state-0	16	16	4	1
+37	VIEW	cache_s_l0 (view)	1024	1	1	1
+38	CPY	cache_s_l0 (view) (copy of new_state-0)	1024	1	1	1
+39	MUL_MAT	z-0	64	32	1	1
+40	RESHAPE	z-0 (reshaped)	16	4	32	1
+41	VIEW	attn_output-0	16	4	32	1
+42	RMS_NORM	norm-0	16	4	32	1
+43	MUL	node_43	16	4	32	1
+44	GLU	node_44	16	4	32	1
+45	RESHAPE	final_output-0	64	32	1	1
+46	MUL_MAT	linear_attn_out-0	64	32	1	1
+47	ADD	attn_residual-0	64	32	1	1
+48	RMS_NORM	norm-0	64	32	1	1
+49	MUL	attn_post_norm-0	64	32	1	1
+50	MUL_MAT	ffn_gate-0	128	32	1	1
+51	MUL_MAT	ffn_up-0	128	32	1	1
+52	GLU	ffn_swiglu-0	128	32	1	1
+53	MUL_MAT	ffn_out-0	64	32	1	1
+54	ADD	l_out-0	64	32	1	1
+55	RMS_NORM	norm-1	64	32	1	1
+56	MUL	attn_norm-1	64	32	1	1
+57	RESHAPE	cache_r_l1 (reshaped)	384	1	1	1
+58	VIEW	cache_r_l1 (reshaped) (view)	0	1	1	1
+59	SCALE	cache_r_l1 (reshaped) (view) (view)	0	1	1	1
+60	GET_ROWS	conv_states-1	384	1	1	1
+61	RESHAPE	conv_states_reshaped-1	3	128	1	1
+62	MUL_MAT	node_62	128	32	1	1
+63	RESHAPE	linear_attn_qkv_mixed-1	128	32	1	1
+64	TRANSPOSE	qkv_mixed_transposed-1	32	128	1	1
+65	CONCAT	conv_input-1	35	128	1	1
+66	VIEW	conv_state_last-1	3	128	1	1
+67	VIEW	conv_state_update-1	384	1	1	1
+68	CPY	conv_state_update-1 (copy of conv_state_last-1)	384	1	1	1
+69	RESHAPE	cache_s_l1 (reshaped)	1024	1	1	1
+70	VIEW	cache_s_l1 (reshaped) (view)	0	1	1	1
+71	SCALE	cache_s_l1 (reshaped) (view) (view)	0	1	1	1
+72	GET_ROWS	node_72	1024	1	1	1
+73	SSM_CONV	conv_output_raw-1	128	32	1	1
+74	UNARY	conv_output_silu-1	128	32	1	1
+75	VIEW	conv_output_silu-1 (view)	16	4	32	1
+76	L2_NORM	qk_conv_l2-1	16	4	32	1
+77	VIEW	q_conv_predelta-1	16	2	32	1
+78	VIEW	k_conv_predelta-1	16	2	32	1
+79	VIEW	v_conv_predelta-1	16	4	32	1
+80	MUL_MAT	node_80	4	32	1	1
+81	RESHAPE	alpha-1	4	32	1	1
+82	RESHAPE	alpha-1 (reshaped)	1	4	32	1
+83	MUL_MAT	node_83	4	32	1	1
+84	RESHAPE	beta-1	1	4	32	1
+85	RESHAPE	state_predelta-1	16	16	4	1
+86	GATED_DELTA_NET	node_86	64	48	1	1
+87	VIEW	new_state-1	16	16	4	1
+88	VIEW	cache_s_l1 (view)	1024	1	1	1
+89	CPY	cache_s_l1 (view) (copy of new_state-1)	1024	1	1	1
+90	MUL_MAT	z-1	64	32	1	1
+91	RESHAPE	z-1 (reshaped)	16	4	32	1
+92	VIEW	attn_output-1	16	4	32	1
+93	RMS_NORM	norm-1	16	4	32	1
+94	MUL	node_94	16	4	32	1
+95	GLU	node_95	16	4	32	1
+96	RESHAPE	final_output-1	64	32	1	1
+97	MUL_MAT	linear_attn_out-1	64	32	1	1
+98	ADD	attn_residual-1	64	32	1	1
+99	RMS_NORM	norm-1	64	32	1	1
+100	MUL	attn_post_norm-1	64	32	1	1
+101	MUL_MAT	ffn_gate-1	128	32	1	1
+102	MUL_MAT	ffn_up-1	128	32	1	1
+103	GLU	ffn_swiglu-1	128	32	1	1
+104	MUL_MAT	ffn_out-1	64	32	1	1
+105	ADD	l_out-1	64	32	1	1
+106	RMS_NORM	norm-2	64	32	1	1
+107	MUL	attn_norm-2	64	32	1	1
+108	RESHAPE	cache_r_l2 (reshaped)	384	1	1	1
+109	VIEW	cache_r_l2 (reshaped) (view)	0	1	1	1
+110	SCALE	cache_r_l2 (reshaped) (view) (view)	0	1	1	1
+111	GET_ROWS	conv_states-2	384	1	1	1
+112	RESHAPE	conv_states_reshaped-2	3	128	1	1
+113	MUL_MAT	node_113	128	32	1	1
+114	RESHAPE	linear_attn_qkv_mixed-2	128	32	1	1
+115	TRANSPOSE	qkv_mixed_transposed-2	32	128	1	1
+116	CONCAT	conv_input-2	35	128	1	1
+117	VIEW	conv_state_last-2	3	128	1	1
+118	VIEW	conv_state_update-2	384	1	1	1
+119	CPY	conv_state_update-2 (copy of conv_state_last-2)	384	1	1	1
+120	RESHAPE	cache_s_l2 (reshaped)	1024	1	1	1
+121	VIEW	cache_s_l2 (reshaped) (view)	0	1	1	1
+122	SCALE	cache_s_l2 (reshaped) (view) (view)	0	1	1	1
+123	GET_ROWS	node_123	1024	1	1	1
+124	SSM_CONV	conv_output_raw-2	128	32	1	1
+125	UNARY	conv_output_silu-2	128	32	1	1
+126	VIEW	conv_output_silu-2 (view)	16	4	32	1
+127	L2_NORM	qk_conv_l2-2	16	4	32	1
+128	VIEW	q_conv_predelta-2	16	2	32	1
+129	VIEW	k_conv_predelta-2	16	2	32	1
+130	VIEW	v_conv_predelta-2	16	4	32	1
+131	MUL_MAT	node_131	4	32	1	1
+132	RESHAPE	alpha-2	4	32	1	1
+133	RESHAPE	alpha-2 (reshaped)	1	4	32	1
+134	MUL_MAT	node_134	4	32	1	1
+135	RESHAPE	beta-2	1	4	32	1
+136	RESHAPE	state_predelta-2	16	16	4	1
+137	GATED_DELTA_NET	node_137	64	48	1	1
+138	VIEW	new_state-2	16	16	4	1
+139	VIEW	cache_s_l2 (view)	1024	1	1	1
+140	CPY	cache_s_l2 (view) (copy of new_state-2)	1024	1	1	1
+141	MUL_MAT	z-2	64	32	1	1
+142	RESHAPE	z-2 (reshaped)	16	4	32	1
+143	VIEW	attn_output-2	16	4	32	1
+144	RMS_NORM	norm-2	16	4	32	1
+145	MUL	node_145	16	4	32	1
+146	GLU	node_146	16	4	32	1
+147	RESHAPE	final_output-2	64	32	1	1
+148	MUL_MAT	linear_attn_out-2	64	32	1	1
+149	ADD	attn_residual-2	64	32	1	1
+150	RMS_NORM	norm-2	64	32	1	1
+151	MUL	attn_post_norm-2	64	32	1	1
+152	MUL_MAT	ffn_gate-2	128	32	1	1
+153	MUL_MAT	ffn_up-2	128	32	1	1
+154	GLU	ffn_swiglu-2	128	32	1	1
+155	MUL_MAT	ffn_out-2	64	32	1	1
+156	ADD	l_out-2	64	32	1	1
+157	RMS_NORM	norm-3	64	32	1	1
+158	MUL	attn_norm-3	64	32	1	1
+159	MUL_MAT	wqkv-3	160	32	1	1
+160	VIEW	wqkv-3 (view)	128	32	1	1
+161	CONT	Qcur_full-3	128	32	1	1
+162	VIEW	Qcur_reshaped-3	8	8	32	1
+163	RMS_NORM	norm-3	8	8	32	1
+164	MUL	Qcur_normed-3	8	8	32	1
+165	ROPE	Qcur-3	8	8	32	1
+166	VIEW	wqkv-3 (view)	16	32	1	1
+167	CONT	Vcur-3	16	32	1	1
+168	RESHAPE	Vcur-3	8	2	32	1
+169	VIEW	wqkv-3 (view)	16	32	1	1
+170	CONT	Kcur-3	16	32	1	1
+171	RESHAPE	Kcur-3 (reshaped)	8	2	32	1
+172	RMS_NORM	norm-3	8	2	32	1
+173	MUL	Kcur_normed-3	8	2	32	1
+174	ROPE	k_cache_in-3	8	2	32	1
+175	VIEW	k_cache_in-3 (view)	16	32	1	1
+176	SET_ROWS	cache_k_l3 (view)	16	256	1	1
+177	VIEW	Vcur-3 (view)	16	32	1	1
+178	SET_ROWS	cache_v_l3 (view)	16	256	1	1
+179	VIEW	Qcur-3 (view)	8	8	32	1
+180	PERMUTE	Qcur-3 (view) (permuted)	8	32	8	1
+181	VIEW	cache_k_l3 (view)	8	2	256	1
+182	PERMUTE	cache_k_l3 (view) (permuted)	8	256	2	1
+183	VIEW	cache_v_l3 (view)	8	2	256	1
+184	PERMUTE	cache_v_l3 (view) (permuted)	8	256	2	1
+185	FLASH_ATTN_EXT	node_185	8	8	32	1
+186	RESHAPE	attn_pregate-3	64	32	1	1
+187	VIEW	Qcur_full-3 (view)	8	8	32	1
+188	CONT	gate_reshaped-3	64	32	1	1
+189	UNARY	gate_sigmoid-3	64	32	1	1
+190	MUL	attn_gated-3	64	32	1	1
+191	MUL_MAT	attn_output-3	64	32	1	1
+192	ADD	attn_residual-3	64	32	1	1
+193	RMS_NORM	norm-3	64	32	1	1
+194	MUL	attn_post_norm-3	64	32	1	1
+195	MUL_MAT	ffn_gate-3	128	32	1	1
+196	MUL_MAT	ffn_up-3	128	32	1	1
+197	GLU	ffn_swiglu-3	128	32	1	1
+198	MUL_MAT	ffn_out-3	64	32	1	1
+199	ADD	l_out-3	64	32	1	1
+200	RMS_NORM	norm-4	64	32	1	1
+201	MUL	attn_norm-4	64	32	1	1
+202	RESHAPE	cache_r_l4 (reshaped)	384	1	1	1
+203	VIEW	cache_r_l4 (reshaped) (view)	0	1	1	1
+204	SCALE	cache_r_l4 (reshaped) (view) (view)	0	1	1	1
+205	GET_ROWS	conv_states-4	384	1	1	1
+206	RESHAPE	conv_states_reshaped-4	3	128	1	1
+207	MUL_MAT	node_207	128	32	1	1
+208	RESHAPE	linear_attn_qkv_mixed-4	128	32	1	1
+209	TRANSPOSE	qkv_mixed_transposed-4	32	128	1	1
+210	CONCAT	conv_input-4	35	128	1	1
+211	VIEW	conv_state_last-4	3	128	1	1
+212	VIEW	conv_state_update-4	384	1	1	1
+213	CPY	conv_state_update-4 (copy of conv_state_last-4)	384	1	1	1
+214	RESHAPE	cache_s_l4 (reshaped)	1024	1	1	1
+215	VIEW	cache_s_l4 (reshaped) (view)	0	1	1	1
+216	SCALE	cache_s_l4 (reshaped) (view) (view)	0	1	1	1
+217	GET_ROWS	node_217	1024	1	1	1
+218	SSM_CONV	conv_output_raw-4	128	32	1	1
+219	UNARY	conv_output_silu-4	128	32	1	1
+220	VIEW	conv_output_silu-4 (view)	16	4	32	1
+221	L2_NORM	qk_conv_l2-4	16	4	32	1
+222	VIEW	q_conv_predelta-4	16	2	32	1
+223	VIEW	k_conv_predelta-4	16	2	32	1
+224	VIEW	v_conv_predelta-4	16	4	32	1
+225	MUL_MAT	node_225	4	32	1	1
+226	RESHAPE	alpha-4	4	32	1	1
+227	RESHAPE	alpha-4 (reshaped)	1	4	32	1
+228	MUL_MAT	node_228	4	32	1	1
+229	RESHAPE	beta-4	1	4	32	1
+230	RESHAPE	state_predelta-4	16	16	4	1
+231	GATED_DELTA_NET	node_231	64	48	1	1
+232	VIEW	new_state-4	16	16	4	1
+233	VIEW	cache_s_l4 (view)	1024	1	1	1
+234	CPY	cache_s_l4 (view) (copy of new_state-4)	1024	1	1	1
+235	MUL_MAT	z-4	64	32	1	1
+236	RESHAPE	z-4 (reshaped)	16	4	32	1
+237	VIEW	attn_output-4	16	4	32	1
+238	RMS_NORM	norm-4	16	4	32	1
+239	MUL	node_239	16	4	32	1
+240	GLU	node_240	16	4	32	1
+241	RESHAPE	final_output-4	64	32	1	1
+242	MUL_MAT	linear_attn_out-4	64	32	1	1
+243	ADD	attn_residual-4	64	32	1	1
+244	RMS_NORM	norm-4	64	32	1	1
+245	MUL	attn_post_norm-4	64	32	1	1
+246	MUL_MAT	ffn_gate-4	128	32	1	1
+247	MUL_MAT	ffn_up-4	128	32	1	1
+248	GLU	ffn_swiglu-4	128	32	1	1
+249	MUL_MAT	ffn_out-4	64	32	1	1
+250	ADD	l_out-4	64	32	1	1
+251	RMS_NORM	norm-5	64	32	1	1
+252	MUL	attn_norm-5	64	32	1	1
+253	RESHAPE	cache_r_l5 (reshaped)	384	1	1	1
+254	VIEW	cache_r_l5 (reshaped) (view)	0	1	1	1
+255	SCALE	cache_r_l5 (reshaped) (view) (view)	0	1	1	1
+256	GET_ROWS	conv_states-5	384	1	1	1
+257	RESHAPE	conv_states_reshaped-5	3	128	1	1
+258	MUL_MAT	node_258	128	32	1	1
+259	RESHAPE	linear_attn_qkv_mixed-5	128	32	1	1
+260	TRANSPOSE	qkv_mixed_transposed-5	32	128	1	1
+261	CONCAT	conv_input-5	35	128	1	1
+262	VIEW	conv_state_last-5	3	128	1	1
+263	VIEW	conv_state_update-5	384	1	1	1
+264	CPY	conv_state_update-5 (copy of conv_state_last-5)	384	1	1	1
+265	RESHAPE	cache_s_l5 (reshaped)	1024	1	1	1
+266	VIEW	cache_s_l5 (reshaped) (view)	0	1	1	1
+267	SCALE	cache_s_l5 (reshaped) (view) (view)	0	1	1	1
+268	GET_ROWS	node_268	1024	1	1	1
+269	SSM_CONV	conv_output_raw-5	128	32	1	1
+270	UNARY	conv_output_silu-5	128	32	1	1
+271	VIEW	conv_output_silu-5 (view)	16	4	32	1
+272	L2_NORM	qk_conv_l2-5	16	4	32	1
+273	VIEW	q_conv_predelta-5	16	2	32	1
+274	VIEW	k_conv_predelta-5	16	2	32	1
+275	VIEW	v_conv_predelta-5	16	4	32	1
+276	MUL_MAT	node_276	4	32	1	1
+277	RESHAPE	alpha-5	4	32	1	1
+278	RESHAPE	alpha-5 (reshaped)	1	4	32	1
+279	MUL_MAT	node_279	4	32	1	1
+280	RESHAPE	beta-5	1	4	32	1
+281	RESHAPE	state_predelta-5	16	16	4	1
+282	GATED_DELTA_NET	node_282	64	48	1	1
+283	VIEW	new_state-5	16	16	4	1
+284	VIEW	cache_s_l5 (view)	1024	1	1	1
+285	CPY	cache_s_l5 (view) (copy of new_state-5)	1024	1	1	1
+286	MUL_MAT	z-5	64	32	1	1
+287	RESHAPE	z-5 (reshaped)	16	4	32	1
+288	VIEW	attn_output-5	16	4	32	1
+289	RMS_NORM	norm-5	16	4	32	1
+290	MUL	node_290	16	4	32	1
+291	GLU	node_291	16	4	32	1
+292	RESHAPE	final_output-5	64	32	1	1
+293	MUL_MAT	linear_attn_out-5	64	32	1	1
+294	ADD	attn_residual-5	64	32	1	1
+295	RMS_NORM	norm-5	64	32	1	1
+296	MUL	attn_post_norm-5	64	32	1	1
+297	MUL_MAT	ffn_gate-5	128	32	1	1
+298	MUL_MAT	ffn_up-5	128	32	1	1
+299	GLU	ffn_swiglu-5	128	32	1	1
+300	MUL_MAT	ffn_out-5	64	32	1	1
+301	ADD	l_out-5	64	32	1	1
+302	RMS_NORM	norm	64	32	1	1
+303	MUL	node_303	64	32	1	1
+304	RMS_NORM	node_304	64	32	1	1
+305	SQR	node_305	64	32	1	1
+306	SUM_ROWS	node_306	1	32	1	1
+307	SCALE	node_307	1	32	1	1
+308	FILL	node_308	1	1	1	1
+309	ADD	node_309	1	32	1	1
+310	SQRT	node_310	1	32	1	1
+311	MUL	node_311	64	32	1	1
+312	SUB	node_312	64	32	1	1
+313	VIEW	loop_ws.g_state_pass (view)	64	1	1	1
+314	ADD	node_314	64	1	1	1
+315	VIEW	loop_ws.g_state_rem (view)	64	1	1	1
+316	ADD	node_316	64	1	1	1
+317	UNARY	node_317	64	1	1	1
+318	MUL	node_318	64	32	1	1
+319	ADD	node_319	64	32	1	1
+320	RMS_NORM	norm	64	32	1	1
+321	MUL	node_321	64	32	1	1
+322	CONCAT	node_322	128	32	1	1
+323	MUL_MAT	node_323	16	32	1	1
+324	MUL_MAT	node_324	64	32	1	1
+325	VIEW	loop_ws.g_mix_pass (view)	64	1	1	1
+326	ADD	node_326	64	1	1	1
+327	VIEW	loop_ws.g_mix_rem (view)	64	1	1	1
+328	ADD	node_328	64	1	1	1
+329	MUL	node_329	64	32	1	1
+330	ADD	loop_ws_gate	64	32	1	1
+331	VIEW	loop_core.0.mixer.dkappa_pass (view)	64	1	1	1
+332	ADD	node_332	64	1	1	1
+333	VIEW	loop_core.0.mixer.dkappa_rem (view)	64	1	1	1
+334	ADD	node_334	64	1	1	1
+335	MUL	node_335	64	32	1	1
+336	ADD	node_336	64	32	1	1
+337	RMS_NORM	norm	64	32	1	1
+338	MUL	node_338	64	32	1	1
+339	MUL_MAT	node_339	16	32	1	1
+340	MUL_MAT	node_340	64	32	1	1
+341	VIEW	loop_core.0.mixer.gamma_pass (view)	64	1	1	1
+342	ADD	node_342	64	1	1	1
+343	VIEW	loop_core.0.mixer.gamma_rem (view)	64	1	1	1
+344	ADD	node_344	64	1	1	1
+345	MUL	node_345	64	32	1	1
+346	ADD	loop_mixer	64	32	1	1
+347	RMS_NORM	norm-8	64	32	1	1
+348	MUL	attn_norm-8	64	32	1	1
+349	RESHAPE	cache_r_l8 (reshaped)	384	1	1	1
+350	VIEW	cache_r_l8 (reshaped) (view)	0	1	1	1
+351	SCALE	cache_r_l8 (reshaped) (view) (view)	0	1	1	1
+352	GET_ROWS	conv_states-8	384	1	1	1
+353	RESHAPE	conv_states_reshaped-8	3	128	1	1
+354	MUL_MAT	node_354	128	32	1	1
+355	MUL_MAT	node_355	16	32	1	1
+356	VIEW	loop_core.0.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+357	VIEW	loop_core.0.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+358	FILL	node_358	1	1	1	1
+359	ADD	node_359	16	1	1	1
+360	ADD	node_360	16	1	1	1
+361	MUL	node_361	16	32	1	1
+362	MUL_MAT	node_362	128	32	1	1
+363	SCALE	loop_lora_delta-8	128	32	1	1
+364	ADD	node_364	128	32	1	1
+365	RESHAPE	linear_attn_qkv_mixed-8	128	32	1	1
+366	TRANSPOSE	qkv_mixed_transposed-8	32	128	1	1
+367	CONCAT	conv_input-8	35	128	1	1
+368	VIEW	conv_state_last-8	3	128	1	1
+369	VIEW	conv_state_update-8	384	1	1	1
+370	CPY	conv_state_update-8 (copy of conv_state_last-8)	384	1	1	1
+371	RESHAPE	cache_s_l8 (reshaped)	1024	1	1	1
+372	VIEW	cache_s_l8 (reshaped) (view)	0	1	1	1
+373	SCALE	cache_s_l8 (reshaped) (view) (view)	0	1	1	1
+374	GET_ROWS	node_374	1024	1	1	1
+375	SSM_CONV	conv_output_raw-8	128	32	1	1
+376	UNARY	conv_output_silu-8	128	32	1	1
+377	VIEW	conv_output_silu-8 (view)	16	4	32	1
+378	L2_NORM	qk_conv_l2-8	16	4	32	1
+379	VIEW	q_conv_predelta-8	16	2	32	1
+380	VIEW	k_conv_predelta-8	16	2	32	1
+381	VIEW	v_conv_predelta-8	16	4	32	1
+382	MUL_MAT	node_382	4	32	1	1
+383	MUL_MAT	node_383	16	32	1	1
+384	VIEW	loop_core.0.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+385	VIEW	loop_core.0.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+386	FILL	node_386	1	1	1	1
+387	ADD	node_387	16	1	1	1
+388	ADD	node_388	16	1	1	1
+389	MUL	node_389	16	32	1	1
+390	MUL_MAT	node_390	4	32	1	1
+391	SCALE	loop_lora_delta-8	4	32	1	1
+392	ADD	node_392	4	32	1	1
+393	RESHAPE	alpha-8	4	32	1	1
+394	RESHAPE	alpha-8 (reshaped)	1	4	32	1
+395	MUL_MAT	node_395	4	32	1	1
+396	MUL_MAT	node_396	16	32	1	1
+397	VIEW	loop_core.0.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+398	VIEW	loop_core.0.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+399	FILL	node_399	1	1	1	1
+400	ADD	node_400	16	1	1	1
+401	ADD	node_401	16	1	1	1
+402	MUL	node_402	16	32	1	1
+403	MUL_MAT	node_403	4	32	1	1
+404	SCALE	loop_lora_delta-8	4	32	1	1
+405	ADD	node_405	4	32	1	1
+406	RESHAPE	beta-8	1	4	32	1
+407	RESHAPE	state_predelta-8	16	16	4	1
+408	GATED_DELTA_NET	node_408	64	48	1	1
+409	VIEW	new_state-8	16	16	4	1
+410	VIEW	cache_s_l8 (view)	1024	1	1	1
+411	CPY	cache_s_l8 (view) (copy of new_state-8)	1024	1	1	1
+412	MUL_MAT	z-8	64	32	1	1
+413	RESHAPE	z-8 (reshaped)	16	4	32	1
+414	VIEW	attn_output-8	16	4	32	1
+415	RMS_NORM	norm-8	16	4	32	1
+416	MUL	node_416	16	4	32	1
+417	GLU	node_417	16	4	32	1
+418	RESHAPE	final_output-8	64	32	1	1
+419	MUL_MAT	node_419	64	32	1	1
+420	MUL_MAT	node_420	16	32	1	1
+421	VIEW	loop_core.0.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+422	VIEW	loop_core.0.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+423	FILL	node_423	1	1	1	1
+424	ADD	node_424	16	1	1	1
+425	ADD	node_425	16	1	1	1
+426	MUL	node_426	16	32	1	1
+427	MUL_MAT	node_427	64	32	1	1
+428	SCALE	loop_lora_delta-8	64	32	1	1
+429	ADD	linear_attn_out-8	64	32	1	1
+430	ADD	attn_residual-8	64	32	1	1
+431	RMS_NORM	norm-8	64	32	1	1
+432	MUL	attn_post_norm-8	64	32	1	1
+433	MUL_MAT	ffn_gate-8	128	32	1	1
+434	MUL_MAT	node_434	128	32	1	1
+435	MUL_MAT	node_435	16	32	1	1
+436	VIEW	loop_core.0.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+437	VIEW	loop_core.0.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+438	FILL	node_438	1	1	1	1
+439	ADD	node_439	16	1	1	1
+440	ADD	node_440	16	1	1	1
+441	MUL	node_441	16	32	1	1
+442	MUL_MAT	node_442	128	32	1	1
+443	SCALE	loop_lora_delta-8	128	32	1	1
+444	ADD	ffn_up-8	128	32	1	1
+445	GLU	ffn_swiglu-8	128	32	1	1
+446	MUL_MAT	node_446	64	32	1	1
+447	MUL_MAT	node_447	16	32	1	1
+448	VIEW	loop_core.0.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+449	VIEW	loop_core.0.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+450	FILL	node_450	1	1	1	1
+451	ADD	node_451	16	1	1	1
+452	ADD	node_452	16	1	1	1
+453	MUL	node_453	16	32	1	1
+454	MUL_MAT	node_454	64	32	1	1
+455	SCALE	loop_lora_delta-8	64	32	1	1
+456	ADD	ffn_out-8	64	32	1	1
+457	ADD	l_out-8	64	32	1	1
+458	VIEW	loop_core.1.mixer.dkappa_pass (view)	64	1	1	1
+459	ADD	node_459	64	1	1	1
+460	VIEW	loop_core.1.mixer.dkappa_rem (view)	64	1	1	1
+461	ADD	node_461	64	1	1	1
+462	MUL	node_462	64	32	1	1
+463	ADD	node_463	64	32	1	1
+464	RMS_NORM	norm	64	32	1	1
+465	MUL	node_465	64	32	1	1
+466	MUL_MAT	node_466	16	32	1	1
+467	MUL_MAT	node_467	64	32	1	1
+468	VIEW	loop_core.1.mixer.gamma_pass (view)	64	1	1	1
+469	ADD	node_469	64	1	1	1
+470	VIEW	loop_core.1.mixer.gamma_rem (view)	64	1	1	1
+471	ADD	node_471	64	1	1	1
+472	MUL	node_472	64	32	1	1
+473	ADD	loop_mixer	64	32	1	1
+474	RMS_NORM	norm-9	64	32	1	1
+475	MUL	attn_norm-9	64	32	1	1
+476	MUL_MAT	wqkv-9	160	32	1	1
+477	VIEW	wqkv-9 (view)	128	32	1	1
+478	CONT	wqkv-9 (view) (cont)	128	32	1	1
+479	MUL_MAT	node_479	16	32	1	1
+480	VIEW	loop_core.1.layer.self_attn.q_proj.pass_delta (view)	16	1	1	1
+481	VIEW	loop_core.1.layer.self_attn.q_proj.rem_delta (view)	16	1	1	1
+482	FILL	node_482	1	1	1	1
+483	ADD	node_483	16	1	1	1
+484	ADD	node_484	16	1	1	1
+485	MUL	node_485	16	32	1	1
+486	MUL_MAT	node_486	128	32	1	1
+487	SCALE	loop_lora_delta-9	128	32	1	1
+488	ADD	Qcur_full-9	128	32	1	1
+489	VIEW	Qcur_reshaped-9	8	8	32	1
+490	RMS_NORM	norm-9	8	8	32	1
+491	MUL	Qcur_normed-9	8	8	32	1
+492	ROPE	Qcur-9	8	8	32	1
+493	VIEW	wqkv-9 (view)	16	32	1	1
+494	CONT	wqkv-9 (view) (cont)	16	32	1	1
+495	MUL_MAT	node_495	16	32	1	1
+496	VIEW	loop_core.1.layer.self_attn.v_proj.pass_delta (view)	16	1	1	1
+497	VIEW	loop_core.1.layer.self_attn.v_proj.rem_delta (view)	16	1	1	1
+498	FILL	node_498	1	1	1	1
+499	ADD	node_499	16	1	1	1
+500	ADD	node_500	16	1	1	1
+501	MUL	node_501	16	32	1	1
+502	MUL_MAT	node_502	16	32	1	1
+503	SCALE	loop_lora_delta-9	16	32	1	1
+504	ADD	Vcur-9	16	32	1	1
+505	RESHAPE	Vcur-9	8	2	32	1
+506	VIEW	wqkv-9 (view)	16	32	1	1
+507	CONT	wqkv-9 (view) (cont)	16	32	1	1
+508	MUL_MAT	node_508	16	32	1	1
+509	VIEW	loop_core.1.layer.self_attn.k_proj.pass_delta (view)	16	1	1	1
+510	VIEW	loop_core.1.layer.self_attn.k_proj.rem_delta (view)	16	1	1	1
+511	FILL	node_511	1	1	1	1
+512	ADD	node_512	16	1	1	1
+513	ADD	node_513	16	1	1	1
+514	MUL	node_514	16	32	1	1
+515	MUL_MAT	node_515	16	32	1	1
+516	SCALE	loop_lora_delta-9	16	32	1	1
+517	ADD	Kcur-9	16	32	1	1
+518	RESHAPE	Kcur-9 (reshaped)	8	2	32	1
+519	RMS_NORM	norm-9	8	2	32	1
+520	MUL	Kcur_normed-9	8	2	32	1
+521	ROPE	k_cache_in-9	8	2	32	1
+522	VIEW	k_cache_in-9 (view)	16	32	1	1
+523	SET_ROWS	cache_k_l9 (view)	16	256	1	1
+524	VIEW	Vcur-9 (view)	16	32	1	1
+525	SET_ROWS	cache_v_l9 (view)	16	256	1	1
+526	VIEW	Qcur-9 (view)	8	8	32	1
+527	PERMUTE	Qcur-9 (view) (permuted)	8	32	8	1
+528	VIEW	cache_k_l9 (view)	8	2	256	1
+529	PERMUTE	cache_k_l9 (view) (permuted)	8	256	2	1
+530	VIEW	cache_v_l9 (view)	8	2	256	1
+531	PERMUTE	cache_v_l9 (view) (permuted)	8	256	2	1
+532	FLASH_ATTN_EXT	node_532	8	8	32	1
+533	RESHAPE	attn_pregate-9	64	32	1	1
+534	VIEW	Qcur_full-9 (view)	8	8	32	1
+535	CONT	gate_reshaped-9	64	32	1	1
+536	UNARY	gate_sigmoid-9	64	32	1	1
+537	MUL	attn_gated-9	64	32	1	1
+538	MUL_MAT	node_538	64	32	1	1
+539	MUL_MAT	node_539	16	32	1	1
+540	VIEW	loop_core.1.layer.self_attn.o_proj.pass_delta (view)	16	1	1	1
+541	VIEW	loop_core.1.layer.self_attn.o_proj.rem_delta (view)	16	1	1	1
+542	FILL	node_542	1	1	1	1
+543	ADD	node_543	16	1	1	1
+544	ADD	node_544	16	1	1	1
+545	MUL	node_545	16	32	1	1
+546	MUL_MAT	node_546	64	32	1	1
+547	SCALE	loop_lora_delta-9	64	32	1	1
+548	ADD	attn_output-9	64	32	1	1
+549	ADD	attn_residual-9	64	32	1	1
+550	RMS_NORM	norm-9	64	32	1	1
+551	MUL	attn_post_norm-9	64	32	1	1
+552	MUL_MAT	ffn_gate-9	128	32	1	1
+553	MUL_MAT	node_553	128	32	1	1
+554	MUL_MAT	node_554	16	32	1	1
+555	VIEW	loop_core.1.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+556	VIEW	loop_core.1.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+557	FILL	node_557	1	1	1	1
+558	ADD	node_558	16	1	1	1
+559	ADD	node_559	16	1	1	1
+560	MUL	node_560	16	32	1	1
+561	MUL_MAT	node_561	128	32	1	1
+562	SCALE	loop_lora_delta-9	128	32	1	1
+563	ADD	ffn_up-9	128	32	1	1
+564	GLU	ffn_swiglu-9	128	32	1	1
+565	MUL_MAT	node_565	64	32	1	1
+566	MUL_MAT	node_566	16	32	1	1
+567	VIEW	loop_core.1.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+568	VIEW	loop_core.1.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+569	FILL	node_569	1	1	1	1
+570	ADD	node_570	16	1	1	1
+571	ADD	node_571	16	1	1	1
+572	MUL	node_572	16	32	1	1
+573	MUL_MAT	node_573	64	32	1	1
+574	SCALE	loop_lora_delta-9	64	32	1	1
+575	ADD	ffn_out-9	64	32	1	1
+576	ADD	l_out-9	64	32	1	1
+577	VIEW	loop_core.2.mixer.dkappa_pass (view)	64	1	1	1
+578	ADD	node_578	64	1	1	1
+579	VIEW	loop_core.2.mixer.dkappa_rem (view)	64	1	1	1
+580	ADD	node_580	64	1	1	1
+581	MUL	node_581	64	32	1	1
+582	ADD	node_582	64	32	1	1
+583	RMS_NORM	norm	64	32	1	1
+584	MUL	node_584	64	32	1	1
+585	MUL_MAT	node_585	16	32	1	1
+586	MUL_MAT	node_586	64	32	1	1
+587	VIEW	loop_core.2.mixer.gamma_pass (view)	64	1	1	1
+588	ADD	node_588	64	1	1	1
+589	VIEW	loop_core.2.mixer.gamma_rem (view)	64	1	1	1
+590	ADD	node_590	64	1	1	1
+591	MUL	node_591	64	32	1	1
+592	ADD	loop_mixer	64	32	1	1
+593	RMS_NORM	norm-10	64	32	1	1
+594	MUL	attn_norm-10	64	32	1	1
+595	RESHAPE	cache_r_l10 (reshaped)	384	1	1	1
+596	VIEW	cache_r_l10 (reshaped) (view)	0	1	1	1
+597	SCALE	cache_r_l10 (reshaped) (view) (view)	0	1	1	1
+598	GET_ROWS	conv_states-10	384	1	1	1
+599	RESHAPE	conv_states_reshaped-10	3	128	1	1
+600	MUL_MAT	node_600	128	32	1	1
+601	MUL_MAT	node_601	16	32	1	1
+602	VIEW	loop_core.2.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+603	VIEW	loop_core.2.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+604	FILL	node_604	1	1	1	1
+605	ADD	node_605	16	1	1	1
+606	ADD	node_606	16	1	1	1
+607	MUL	node_607	16	32	1	1
+608	MUL_MAT	node_608	128	32	1	1
+609	SCALE	loop_lora_delta-10	128	32	1	1
+610	ADD	node_610	128	32	1	1
+611	RESHAPE	linear_attn_qkv_mixed-10	128	32	1	1
+612	TRANSPOSE	qkv_mixed_transposed-10	32	128	1	1
+613	CONCAT	conv_input-10	35	128	1	1
+614	VIEW	conv_state_last-10	3	128	1	1
+615	VIEW	conv_state_update-10	384	1	1	1
+616	CPY	conv_state_update-10 (copy of conv_state_last-10)	384	1	1	1
+617	RESHAPE	cache_s_l10 (reshaped)	1024	1	1	1
+618	VIEW	cache_s_l10 (reshaped) (view)	0	1	1	1
+619	SCALE	cache_s_l10 (reshaped) (view) (view)	0	1	1	1
+620	GET_ROWS	node_620	1024	1	1	1
+621	SSM_CONV	conv_output_raw-10	128	32	1	1
+622	UNARY	conv_output_silu-10	128	32	1	1
+623	VIEW	conv_output_silu-10 (view)	16	4	32	1
+624	L2_NORM	qk_conv_l2-10	16	4	32	1
+625	VIEW	q_conv_predelta-10	16	2	32	1
+626	VIEW	k_conv_predelta-10	16	2	32	1
+627	VIEW	v_conv_predelta-10	16	4	32	1
+628	MUL_MAT	node_628	4	32	1	1
+629	MUL_MAT	node_629	16	32	1	1
+630	VIEW	loop_core.2.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+631	VIEW	loop_core.2.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+632	FILL	node_632	1	1	1	1
+633	ADD	node_633	16	1	1	1
+634	ADD	node_634	16	1	1	1
+635	MUL	node_635	16	32	1	1
+636	MUL_MAT	node_636	4	32	1	1
+637	SCALE	loop_lora_delta-10	4	32	1	1
+638	ADD	node_638	4	32	1	1
+639	RESHAPE	alpha-10	4	32	1	1
+640	RESHAPE	alpha-10 (reshaped)	1	4	32	1
+641	MUL_MAT	node_641	4	32	1	1
+642	MUL_MAT	node_642	16	32	1	1
+643	VIEW	loop_core.2.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+644	VIEW	loop_core.2.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+645	FILL	node_645	1	1	1	1
+646	ADD	node_646	16	1	1	1
+647	ADD	node_647	16	1	1	1
+648	MUL	node_648	16	32	1	1
+649	MUL_MAT	node_649	4	32	1	1
+650	SCALE	loop_lora_delta-10	4	32	1	1
+651	ADD	node_651	4	32	1	1
+652	RESHAPE	beta-10	1	4	32	1
+653	RESHAPE	state_predelta-10	16	16	4	1
+654	GATED_DELTA_NET	node_654	64	48	1	1
+655	VIEW	new_state-10	16	16	4	1
+656	VIEW	cache_s_l10 (view)	1024	1	1	1
+657	CPY	cache_s_l10 (view) (copy of new_state-10)	1024	1	1	1
+658	MUL_MAT	z-10	64	32	1	1
+659	RESHAPE	z-10 (reshaped)	16	4	32	1
+660	VIEW	attn_output-10	16	4	32	1
+661	RMS_NORM	norm-10	16	4	32	1
+662	MUL	node_662	16	4	32	1
+663	GLU	node_663	16	4	32	1
+664	RESHAPE	final_output-10	64	32	1	1
+665	MUL_MAT	node_665	64	32	1	1
+666	MUL_MAT	node_666	16	32	1	1
+667	VIEW	loop_core.2.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+668	VIEW	loop_core.2.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+669	FILL	node_669	1	1	1	1
+670	ADD	node_670	16	1	1	1
+671	ADD	node_671	16	1	1	1
+672	MUL	node_672	16	32	1	1
+673	MUL_MAT	node_673	64	32	1	1
+674	SCALE	loop_lora_delta-10	64	32	1	1
+675	ADD	linear_attn_out-10	64	32	1	1
+676	ADD	attn_residual-10	64	32	1	1
+677	RMS_NORM	norm-10	64	32	1	1
+678	MUL	attn_post_norm-10	64	32	1	1
+679	MUL_MAT	ffn_gate-10	128	32	1	1
+680	MUL_MAT	node_680	128	32	1	1
+681	MUL_MAT	node_681	16	32	1	1
+682	VIEW	loop_core.2.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+683	VIEW	loop_core.2.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+684	FILL	node_684	1	1	1	1
+685	ADD	node_685	16	1	1	1
+686	ADD	node_686	16	1	1	1
+687	MUL	node_687	16	32	1	1
+688	MUL_MAT	node_688	128	32	1	1
+689	SCALE	loop_lora_delta-10	128	32	1	1
+690	ADD	ffn_up-10	128	32	1	1
+691	GLU	ffn_swiglu-10	128	32	1	1
+692	MUL_MAT	node_692	64	32	1	1
+693	MUL_MAT	node_693	16	32	1	1
+694	VIEW	loop_core.2.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+695	VIEW	loop_core.2.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+696	FILL	node_696	1	1	1	1
+697	ADD	node_697	16	1	1	1
+698	ADD	node_698	16	1	1	1
+699	MUL	node_699	16	32	1	1
+700	MUL_MAT	node_700	64	32	1	1
+701	SCALE	loop_lora_delta-10	64	32	1	1
+702	ADD	ffn_out-10	64	32	1	1
+703	ADD	l_out-10	64	32	1	1
+704	VIEW	loop_core.3.mixer.dkappa_pass (view)	64	1	1	1
+705	ADD	node_705	64	1	1	1
+706	VIEW	loop_core.3.mixer.dkappa_rem (view)	64	1	1	1
+707	ADD	node_707	64	1	1	1
+708	MUL	node_708	64	32	1	1
+709	ADD	node_709	64	32	1	1
+710	RMS_NORM	norm	64	32	1	1
+711	MUL	node_711	64	32	1	1
+712	MUL_MAT	node_712	16	32	1	1
+713	MUL_MAT	node_713	64	32	1	1
+714	VIEW	loop_core.3.mixer.gamma_pass (view)	64	1	1	1
+715	ADD	node_715	64	1	1	1
+716	VIEW	loop_core.3.mixer.gamma_rem (view)	64	1	1	1
+717	ADD	node_717	64	1	1	1
+718	MUL	node_718	64	32	1	1
+719	ADD	loop_mixer	64	32	1	1
+720	RMS_NORM	norm-11	64	32	1	1
+721	MUL	attn_norm-11	64	32	1	1
+722	RESHAPE	cache_r_l11 (reshaped)	384	1	1	1
+723	VIEW	cache_r_l11 (reshaped) (view)	0	1	1	1
+724	SCALE	cache_r_l11 (reshaped) (view) (view)	0	1	1	1
+725	GET_ROWS	conv_states-11	384	1	1	1
+726	RESHAPE	conv_states_reshaped-11	3	128	1	1
+727	MUL_MAT	node_727	128	32	1	1
+728	MUL_MAT	node_728	16	32	1	1
+729	VIEW	loop_core.3.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+730	VIEW	loop_core.3.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+731	FILL	node_731	1	1	1	1
+732	ADD	node_732	16	1	1	1
+733	ADD	node_733	16	1	1	1
+734	MUL	node_734	16	32	1	1
+735	MUL_MAT	node_735	128	32	1	1
+736	SCALE	loop_lora_delta-11	128	32	1	1
+737	ADD	node_737	128	32	1	1
+738	RESHAPE	linear_attn_qkv_mixed-11	128	32	1	1
+739	TRANSPOSE	qkv_mixed_transposed-11	32	128	1	1
+740	CONCAT	conv_input-11	35	128	1	1
+741	VIEW	conv_state_last-11	3	128	1	1
+742	VIEW	conv_state_update-11	384	1	1	1
+743	CPY	conv_state_update-11 (copy of conv_state_last-11)	384	1	1	1
+744	RESHAPE	cache_s_l11 (reshaped)	1024	1	1	1
+745	VIEW	cache_s_l11 (reshaped) (view)	0	1	1	1
+746	SCALE	cache_s_l11 (reshaped) (view) (view)	0	1	1	1
+747	GET_ROWS	node_747	1024	1	1	1
+748	SSM_CONV	conv_output_raw-11	128	32	1	1
+749	UNARY	conv_output_silu-11	128	32	1	1
+750	VIEW	conv_output_silu-11 (view)	16	4	32	1
+751	L2_NORM	qk_conv_l2-11	16	4	32	1
+752	VIEW	q_conv_predelta-11	16	2	32	1
+753	VIEW	k_conv_predelta-11	16	2	32	1
+754	VIEW	v_conv_predelta-11	16	4	32	1
+755	MUL_MAT	node_755	4	32	1	1
+756	MUL_MAT	node_756	16	32	1	1
+757	VIEW	loop_core.3.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+758	VIEW	loop_core.3.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+759	FILL	node_759	1	1	1	1
+760	ADD	node_760	16	1	1	1
+761	ADD	node_761	16	1	1	1
+762	MUL	node_762	16	32	1	1
+763	MUL_MAT	node_763	4	32	1	1
+764	SCALE	loop_lora_delta-11	4	32	1	1
+765	ADD	node_765	4	32	1	1
+766	RESHAPE	alpha-11	4	32	1	1
+767	RESHAPE	alpha-11 (reshaped)	1	4	32	1
+768	MUL_MAT	node_768	4	32	1	1
+769	MUL_MAT	node_769	16	32	1	1
+770	VIEW	loop_core.3.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+771	VIEW	loop_core.3.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+772	FILL	node_772	1	1	1	1
+773	ADD	node_773	16	1	1	1
+774	ADD	node_774	16	1	1	1
+775	MUL	node_775	16	32	1	1
+776	MUL_MAT	node_776	4	32	1	1
+777	SCALE	loop_lora_delta-11	4	32	1	1
+778	ADD	node_778	4	32	1	1
+779	RESHAPE	beta-11	1	4	32	1
+780	RESHAPE	state_predelta-11	16	16	4	1
+781	GATED_DELTA_NET	node_781	64	48	1	1
+782	VIEW	new_state-11	16	16	4	1
+783	VIEW	cache_s_l11 (view)	1024	1	1	1
+784	CPY	cache_s_l11 (view) (copy of new_state-11)	1024	1	1	1
+785	MUL_MAT	z-11	64	32	1	1
+786	RESHAPE	z-11 (reshaped)	16	4	32	1
+787	VIEW	attn_output-11	16	4	32	1
+788	RMS_NORM	norm-11	16	4	32	1
+789	MUL	node_789	16	4	32	1
+790	GLU	node_790	16	4	32	1
+791	RESHAPE	final_output-11	64	32	1	1
+792	MUL_MAT	node_792	64	32	1	1
+793	MUL_MAT	node_793	16	32	1	1
+794	VIEW	loop_core.3.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+795	VIEW	loop_core.3.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+796	FILL	node_796	1	1	1	1
+797	ADD	node_797	16	1	1	1
+798	ADD	node_798	16	1	1	1
+799	MUL	node_799	16	32	1	1
+800	MUL_MAT	node_800	64	32	1	1
+801	SCALE	loop_lora_delta-11	64	32	1	1
+802	ADD	linear_attn_out-11	64	32	1	1
+803	ADD	attn_residual-11	64	32	1	1
+804	RMS_NORM	norm-11	64	32	1	1
+805	MUL	attn_post_norm-11	64	32	1	1
+806	MUL_MAT	ffn_gate-11	128	32	1	1
+807	MUL_MAT	node_807	128	32	1	1
+808	MUL_MAT	node_808	16	32	1	1
+809	VIEW	loop_core.3.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+810	VIEW	loop_core.3.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+811	FILL	node_811	1	1	1	1
+812	ADD	node_812	16	1	1	1
+813	ADD	node_813	16	1	1	1
+814	MUL	node_814	16	32	1	1
+815	MUL_MAT	node_815	128	32	1	1
+816	SCALE	loop_lora_delta-11	128	32	1	1
+817	ADD	ffn_up-11	128	32	1	1
+818	GLU	ffn_swiglu-11	128	32	1	1
+819	MUL_MAT	node_819	64	32	1	1
+820	MUL_MAT	node_820	16	32	1	1
+821	VIEW	loop_core.3.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+822	VIEW	loop_core.3.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+823	FILL	node_823	1	1	1	1
+824	ADD	node_824	16	1	1	1
+825	ADD	node_825	16	1	1	1
+826	MUL	node_826	16	32	1	1
+827	MUL_MAT	node_827	64	32	1	1
+828	SCALE	loop_lora_delta-11	64	32	1	1
+829	ADD	ffn_out-11	64	32	1	1
+830	ADD	l_out-11	64	32	1	1
+831	RMS_NORM	norm	64	32	1	1
+832	MUL	node_832	64	32	1	1
+833	RMS_NORM	node_833	64	32	1	1
+834	SQR	node_834	64	32	1	1
+835	SUM_ROWS	node_835	1	32	1	1
+836	SCALE	node_836	1	32	1	1
+837	FILL	node_837	1	1	1	1
+838	ADD	node_838	1	32	1	1
+839	SQRT	node_839	1	32	1	1
+840	MUL	node_840	64	32	1	1
+841	SUB	node_841	64	32	1	1
+842	VIEW	loop_ws.g_state_pass (view)	64	1	1	1
+843	ADD	node_843	64	1	1	1
+844	VIEW	loop_ws.g_state_rem (view)	64	1	1	1
+845	ADD	node_845	64	1	1	1
+846	UNARY	node_846	64	1	1	1
+847	MUL	node_847	64	32	1	1
+848	ADD	node_848	64	32	1	1
+849	RMS_NORM	norm	64	32	1	1
+850	MUL	node_850	64	32	1	1
+851	CONCAT	node_851	128	32	1	1
+852	MUL_MAT	node_852	16	32	1	1
+853	MUL_MAT	node_853	64	32	1	1
+854	VIEW	loop_ws.g_mix_pass (view)	64	1	1	1
+855	ADD	node_855	64	1	1	1
+856	VIEW	loop_ws.g_mix_rem (view)	64	1	1	1
+857	ADD	node_857	64	1	1	1
+858	MUL	node_858	64	32	1	1
+859	ADD	loop_ws_gate	64	32	1	1
+860	VIEW	loop_core.0.mixer.dkappa_pass (view)	64	1	1	1
+861	ADD	node_861	64	1	1	1
+862	VIEW	loop_core.0.mixer.dkappa_rem (view)	64	1	1	1
+863	ADD	node_863	64	1	1	1
+864	MUL	node_864	64	32	1	1
+865	ADD	node_865	64	32	1	1
+866	RMS_NORM	norm	64	32	1	1
+867	MUL	node_867	64	32	1	1
+868	MUL_MAT	node_868	16	32	1	1
+869	MUL_MAT	node_869	64	32	1	1
+870	VIEW	loop_core.0.mixer.gamma_pass (view)	64	1	1	1
+871	ADD	node_871	64	1	1	1
+872	VIEW	loop_core.0.mixer.gamma_rem (view)	64	1	1	1
+873	ADD	node_873	64	1	1	1
+874	MUL	node_874	64	32	1	1
+875	ADD	loop_mixer	64	32	1	1
+876	RMS_NORM	norm-12	64	32	1	1
+877	MUL	attn_norm-12	64	32	1	1
+878	RESHAPE	cache_r_l12 (reshaped)	384	1	1	1
+879	VIEW	cache_r_l12 (reshaped) (view)	0	1	1	1
+880	SCALE	cache_r_l12 (reshaped) (view) (view)	0	1	1	1
+881	GET_ROWS	conv_states-12	384	1	1	1
+882	RESHAPE	conv_states_reshaped-12	3	128	1	1
+883	MUL_MAT	node_883	128	32	1	1
+884	MUL_MAT	node_884	16	32	1	1
+885	VIEW	loop_core.0.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+886	VIEW	loop_core.0.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+887	FILL	node_887	1	1	1	1
+888	ADD	node_888	16	1	1	1
+889	ADD	node_889	16	1	1	1
+890	MUL	node_890	16	32	1	1
+891	MUL_MAT	node_891	128	32	1	1
+892	SCALE	loop_lora_delta-12	128	32	1	1
+893	ADD	node_893	128	32	1	1
+894	RESHAPE	linear_attn_qkv_mixed-12	128	32	1	1
+895	TRANSPOSE	qkv_mixed_transposed-12	32	128	1	1
+896	CONCAT	conv_input-12	35	128	1	1
+897	VIEW	conv_state_last-12	3	128	1	1
+898	VIEW	conv_state_update-12	384	1	1	1
+899	CPY	conv_state_update-12 (copy of conv_state_last-12)	384	1	1	1
+900	RESHAPE	cache_s_l12 (reshaped)	1024	1	1	1
+901	VIEW	cache_s_l12 (reshaped) (view)	0	1	1	1
+902	SCALE	cache_s_l12 (reshaped) (view) (view)	0	1	1	1
+903	GET_ROWS	node_903	1024	1	1	1
+904	SSM_CONV	conv_output_raw-12	128	32	1	1
+905	UNARY	conv_output_silu-12	128	32	1	1
+906	VIEW	conv_output_silu-12 (view)	16	4	32	1
+907	L2_NORM	qk_conv_l2-12	16	4	32	1
+908	VIEW	q_conv_predelta-12	16	2	32	1
+909	VIEW	k_conv_predelta-12	16	2	32	1
+910	VIEW	v_conv_predelta-12	16	4	32	1
+911	MUL_MAT	node_911	4	32	1	1
+912	MUL_MAT	node_912	16	32	1	1
+913	VIEW	loop_core.0.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+914	VIEW	loop_core.0.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+915	FILL	node_915	1	1	1	1
+916	ADD	node_916	16	1	1	1
+917	ADD	node_917	16	1	1	1
+918	MUL	node_918	16	32	1	1
+919	MUL_MAT	node_919	4	32	1	1
+920	SCALE	loop_lora_delta-12	4	32	1	1
+921	ADD	node_921	4	32	1	1
+922	RESHAPE	alpha-12	4	32	1	1
+923	RESHAPE	alpha-12 (reshaped)	1	4	32	1
+924	MUL_MAT	node_924	4	32	1	1
+925	MUL_MAT	node_925	16	32	1	1
+926	VIEW	loop_core.0.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+927	VIEW	loop_core.0.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+928	FILL	node_928	1	1	1	1
+929	ADD	node_929	16	1	1	1
+930	ADD	node_930	16	1	1	1
+931	MUL	node_931	16	32	1	1
+932	MUL_MAT	node_932	4	32	1	1
+933	SCALE	loop_lora_delta-12	4	32	1	1
+934	ADD	node_934	4	32	1	1
+935	RESHAPE	beta-12	1	4	32	1
+936	RESHAPE	state_predelta-12	16	16	4	1
+937	GATED_DELTA_NET	node_937	64	48	1	1
+938	VIEW	new_state-12	16	16	4	1
+939	VIEW	cache_s_l12 (view)	1024	1	1	1
+940	CPY	cache_s_l12 (view) (copy of new_state-12)	1024	1	1	1
+941	MUL_MAT	z-12	64	32	1	1
+942	RESHAPE	z-12 (reshaped)	16	4	32	1
+943	VIEW	attn_output-12	16	4	32	1
+944	RMS_NORM	norm-12	16	4	32	1
+945	MUL	node_945	16	4	32	1
+946	GLU	node_946	16	4	32	1
+947	RESHAPE	final_output-12	64	32	1	1
+948	MUL_MAT	node_948	64	32	1	1
+949	MUL_MAT	node_949	16	32	1	1
+950	VIEW	loop_core.0.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+951	VIEW	loop_core.0.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+952	FILL	node_952	1	1	1	1
+953	ADD	node_953	16	1	1	1
+954	ADD	node_954	16	1	1	1
+955	MUL	node_955	16	32	1	1
+956	MUL_MAT	node_956	64	32	1	1
+957	SCALE	loop_lora_delta-12	64	32	1	1
+958	ADD	linear_attn_out-12	64	32	1	1
+959	ADD	attn_residual-12	64	32	1	1
+960	RMS_NORM	norm-12	64	32	1	1
+961	MUL	attn_post_norm-12	64	32	1	1
+962	MUL_MAT	ffn_gate-12	128	32	1	1
+963	MUL_MAT	node_963	128	32	1	1
+964	MUL_MAT	node_964	16	32	1	1
+965	VIEW	loop_core.0.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+966	VIEW	loop_core.0.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+967	FILL	node_967	1	1	1	1
+968	ADD	node_968	16	1	1	1
+969	ADD	node_969	16	1	1	1
+970	MUL	node_970	16	32	1	1
+971	MUL_MAT	node_971	128	32	1	1
+972	SCALE	loop_lora_delta-12	128	32	1	1
+973	ADD	ffn_up-12	128	32	1	1
+974	GLU	ffn_swiglu-12	128	32	1	1
+975	MUL_MAT	node_975	64	32	1	1
+976	MUL_MAT	node_976	16	32	1	1
+977	VIEW	loop_core.0.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+978	VIEW	loop_core.0.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+979	FILL	node_979	1	1	1	1
+980	ADD	node_980	16	1	1	1
+981	ADD	node_981	16	1	1	1
+982	MUL	node_982	16	32	1	1
+983	MUL_MAT	node_983	64	32	1	1
+984	SCALE	loop_lora_delta-12	64	32	1	1
+985	ADD	ffn_out-12	64	32	1	1
+986	ADD	l_out-12	64	32	1	1
+987	VIEW	loop_core.1.mixer.dkappa_pass (view)	64	1	1	1
+988	ADD	node_988	64	1	1	1
+989	VIEW	loop_core.1.mixer.dkappa_rem (view)	64	1	1	1
+990	ADD	node_990	64	1	1	1
+991	MUL	node_991	64	32	1	1
+992	ADD	node_992	64	32	1	1
+993	RMS_NORM	norm	64	32	1	1
+994	MUL	node_994	64	32	1	1
+995	MUL_MAT	node_995	16	32	1	1
+996	MUL_MAT	node_996	64	32	1	1
+997	VIEW	loop_core.1.mixer.gamma_pass (view)	64	1	1	1
+998	ADD	node_998	64	1	1	1
+999	VIEW	loop_core.1.mixer.gamma_rem (view)	64	1	1	1
+1000	ADD	node_1000	64	1	1	1
+1001	MUL	node_1001	64	32	1	1
+1002	ADD	loop_mixer	64	32	1	1
+1003	RMS_NORM	norm-13	64	32	1	1
+1004	MUL	attn_norm-13	64	32	1	1
+1005	MUL_MAT	wqkv-13	160	32	1	1
+1006	VIEW	wqkv-13 (view)	128	32	1	1
+1007	CONT	wqkv-13 (view) (cont)	128	32	1	1
+1008	MUL_MAT	node_1008	16	32	1	1
+1009	VIEW	loop_core.1.layer.self_attn.q_proj.pass_delta (view)	16	1	1	1
+1010	VIEW	loop_core.1.layer.self_attn.q_proj.rem_delta (view)	16	1	1	1
+1011	FILL	node_1011	1	1	1	1
+1012	ADD	node_1012	16	1	1	1
+1013	ADD	node_1013	16	1	1	1
+1014	MUL	node_1014	16	32	1	1
+1015	MUL_MAT	node_1015	128	32	1	1
+1016	SCALE	loop_lora_delta-13	128	32	1	1
+1017	ADD	Qcur_full-13	128	32	1	1
+1018	VIEW	Qcur_reshaped-13	8	8	32	1
+1019	RMS_NORM	norm-13	8	8	32	1
+1020	MUL	Qcur_normed-13	8	8	32	1
+1021	ROPE	Qcur-13	8	8	32	1
+1022	VIEW	wqkv-13 (view)	16	32	1	1
+1023	CONT	wqkv-13 (view) (cont)	16	32	1	1
+1024	MUL_MAT	node_1024	16	32	1	1
+1025	VIEW	loop_core.1.layer.self_attn.v_proj.pass_delta (view)	16	1	1	1
+1026	VIEW	loop_core.1.layer.self_attn.v_proj.rem_delta (view)	16	1	1	1
+1027	FILL	node_1027	1	1	1	1
+1028	ADD	node_1028	16	1	1	1
+1029	ADD	node_1029	16	1	1	1
+1030	MUL	node_1030	16	32	1	1
+1031	MUL_MAT	node_1031	16	32	1	1
+1032	SCALE	loop_lora_delta-13	16	32	1	1
+1033	ADD	Vcur-13	16	32	1	1
+1034	RESHAPE	Vcur-13	8	2	32	1
+1035	VIEW	wqkv-13 (view)	16	32	1	1
+1036	CONT	wqkv-13 (view) (cont)	16	32	1	1
+1037	MUL_MAT	node_1037	16	32	1	1
+1038	VIEW	loop_core.1.layer.self_attn.k_proj.pass_delta (view)	16	1	1	1
+1039	VIEW	loop_core.1.layer.self_attn.k_proj.rem_delta (view)	16	1	1	1
+1040	FILL	node_1040	1	1	1	1
+1041	ADD	node_1041	16	1	1	1
+1042	ADD	node_1042	16	1	1	1
+1043	MUL	node_1043	16	32	1	1
+1044	MUL_MAT	node_1044	16	32	1	1
+1045	SCALE	loop_lora_delta-13	16	32	1	1
+1046	ADD	Kcur-13	16	32	1	1
+1047	RESHAPE	Kcur-13 (reshaped)	8	2	32	1
+1048	RMS_NORM	norm-13	8	2	32	1
+1049	MUL	Kcur_normed-13	8	2	32	1
+1050	ROPE	k_cache_in-13	8	2	32	1
+1051	VIEW	k_cache_in-13 (view)	16	32	1	1
+1052	SET_ROWS	cache_k_l13 (view)	16	256	1	1
+1053	VIEW	Vcur-13 (view)	16	32	1	1
+1054	SET_ROWS	cache_v_l13 (view)	16	256	1	1
+1055	VIEW	Qcur-13 (view)	8	8	32	1
+1056	PERMUTE	Qcur-13 (view) (permuted)	8	32	8	1
+1057	VIEW	cache_k_l13 (view)	8	2	256	1
+1058	PERMUTE	cache_k_l13 (view) (permuted)	8	256	2	1
+1059	VIEW	cache_v_l13 (view)	8	2	256	1
+1060	PERMUTE	cache_v_l13 (view) (permuted)	8	256	2	1
+1061	FLASH_ATTN_EXT	node_1061	8	8	32	1
+1062	RESHAPE	attn_pregate-13	64	32	1	1
+1063	VIEW	Qcur_full-13 (view)	8	8	32	1
+1064	CONT	gate_reshaped-13	64	32	1	1
+1065	UNARY	gate_sigmoid-13	64	32	1	1
+1066	MUL	attn_gated-13	64	32	1	1
+1067	MUL_MAT	node_1067	64	32	1	1
+1068	MUL_MAT	node_1068	16	32	1	1
+1069	VIEW	loop_core.1.layer.self_attn.o_proj.pass_delta (view)	16	1	1	1
+1070	VIEW	loop_core.1.layer.self_attn.o_proj.rem_delta (view)	16	1	1	1
+1071	FILL	node_1071	1	1	1	1
+1072	ADD	node_1072	16	1	1	1
+1073	ADD	node_1073	16	1	1	1
+1074	MUL	node_1074	16	32	1	1
+1075	MUL_MAT	node_1075	64	32	1	1
+1076	SCALE	loop_lora_delta-13	64	32	1	1
+1077	ADD	attn_output-13	64	32	1	1
+1078	ADD	attn_residual-13	64	32	1	1
+1079	RMS_NORM	norm-13	64	32	1	1
+1080	MUL	attn_post_norm-13	64	32	1	1
+1081	MUL_MAT	ffn_gate-13	128	32	1	1
+1082	MUL_MAT	node_1082	128	32	1	1
+1083	MUL_MAT	node_1083	16	32	1	1
+1084	VIEW	loop_core.1.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+1085	VIEW	loop_core.1.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+1086	FILL	node_1086	1	1	1	1
+1087	ADD	node_1087	16	1	1	1
+1088	ADD	node_1088	16	1	1	1
+1089	MUL	node_1089	16	32	1	1
+1090	MUL_MAT	node_1090	128	32	1	1
+1091	SCALE	loop_lora_delta-13	128	32	1	1
+1092	ADD	ffn_up-13	128	32	1	1
+1093	GLU	ffn_swiglu-13	128	32	1	1
+1094	MUL_MAT	node_1094	64	32	1	1
+1095	MUL_MAT	node_1095	16	32	1	1
+1096	VIEW	loop_core.1.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+1097	VIEW	loop_core.1.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+1098	FILL	node_1098	1	1	1	1
+1099	ADD	node_1099	16	1	1	1
+1100	ADD	node_1100	16	1	1	1
+1101	MUL	node_1101	16	32	1	1
+1102	MUL_MAT	node_1102	64	32	1	1
+1103	SCALE	loop_lora_delta-13	64	32	1	1
+1104	ADD	ffn_out-13	64	32	1	1
+1105	ADD	l_out-13	64	32	1	1
+1106	VIEW	loop_core.2.mixer.dkappa_pass (view)	64	1	1	1
+1107	ADD	node_1107	64	1	1	1
+1108	VIEW	loop_core.2.mixer.dkappa_rem (view)	64	1	1	1
+1109	ADD	node_1109	64	1	1	1
+1110	MUL	node_1110	64	32	1	1
+1111	ADD	node_1111	64	32	1	1
+1112	RMS_NORM	norm	64	32	1	1
+1113	MUL	node_1113	64	32	1	1
+1114	MUL_MAT	node_1114	16	32	1	1
+1115	MUL_MAT	node_1115	64	32	1	1
+1116	VIEW	loop_core.2.mixer.gamma_pass (view)	64	1	1	1
+1117	ADD	node_1117	64	1	1	1
+1118	VIEW	loop_core.2.mixer.gamma_rem (view)	64	1	1	1
+1119	ADD	node_1119	64	1	1	1
+1120	MUL	node_1120	64	32	1	1
+1121	ADD	loop_mixer	64	32	1	1
+1122	RMS_NORM	norm-14	64	32	1	1
+1123	MUL	attn_norm-14	64	32	1	1
+1124	RESHAPE	cache_r_l14 (reshaped)	384	1	1	1
+1125	VIEW	cache_r_l14 (reshaped) (view)	0	1	1	1
+1126	SCALE	cache_r_l14 (reshaped) (view) (view)	0	1	1	1
+1127	GET_ROWS	conv_states-14	384	1	1	1
+1128	RESHAPE	conv_states_reshaped-14	3	128	1	1
+1129	MUL_MAT	node_1129	128	32	1	1
+1130	MUL_MAT	node_1130	16	32	1	1
+1131	VIEW	loop_core.2.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+1132	VIEW	loop_core.2.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+1133	FILL	node_1133	1	1	1	1
+1134	ADD	node_1134	16	1	1	1
+1135	ADD	node_1135	16	1	1	1
+1136	MUL	node_1136	16	32	1	1
+1137	MUL_MAT	node_1137	128	32	1	1
+1138	SCALE	loop_lora_delta-14	128	32	1	1
+1139	ADD	node_1139	128	32	1	1
+1140	RESHAPE	linear_attn_qkv_mixed-14	128	32	1	1
+1141	TRANSPOSE	qkv_mixed_transposed-14	32	128	1	1
+1142	CONCAT	conv_input-14	35	128	1	1
+1143	VIEW	conv_state_last-14	3	128	1	1
+1144	VIEW	conv_state_update-14	384	1	1	1
+1145	CPY	conv_state_update-14 (copy of conv_state_last-14)	384	1	1	1
+1146	RESHAPE	cache_s_l14 (reshaped)	1024	1	1	1
+1147	VIEW	cache_s_l14 (reshaped) (view)	0	1	1	1
+1148	SCALE	cache_s_l14 (reshaped) (view) (view)	0	1	1	1
+1149	GET_ROWS	node_1149	1024	1	1	1
+1150	SSM_CONV	conv_output_raw-14	128	32	1	1
+1151	UNARY	conv_output_silu-14	128	32	1	1
+1152	VIEW	conv_output_silu-14 (view)	16	4	32	1
+1153	L2_NORM	qk_conv_l2-14	16	4	32	1
+1154	VIEW	q_conv_predelta-14	16	2	32	1
+1155	VIEW	k_conv_predelta-14	16	2	32	1
+1156	VIEW	v_conv_predelta-14	16	4	32	1
+1157	MUL_MAT	node_1157	4	32	1	1
+1158	MUL_MAT	node_1158	16	32	1	1
+1159	VIEW	loop_core.2.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+1160	VIEW	loop_core.2.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+1161	FILL	node_1161	1	1	1	1
+1162	ADD	node_1162	16	1	1	1
+1163	ADD	node_1163	16	1	1	1
+1164	MUL	node_1164	16	32	1	1
+1165	MUL_MAT	node_1165	4	32	1	1
+1166	SCALE	loop_lora_delta-14	4	32	1	1
+1167	ADD	node_1167	4	32	1	1
+1168	RESHAPE	alpha-14	4	32	1	1
+1169	RESHAPE	alpha-14 (reshaped)	1	4	32	1
+1170	MUL_MAT	node_1170	4	32	1	1
+1171	MUL_MAT	node_1171	16	32	1	1
+1172	VIEW	loop_core.2.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+1173	VIEW	loop_core.2.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+1174	FILL	node_1174	1	1	1	1
+1175	ADD	node_1175	16	1	1	1
+1176	ADD	node_1176	16	1	1	1
+1177	MUL	node_1177	16	32	1	1
+1178	MUL_MAT	node_1178	4	32	1	1
+1179	SCALE	loop_lora_delta-14	4	32	1	1
+1180	ADD	node_1180	4	32	1	1
+1181	RESHAPE	beta-14	1	4	32	1
+1182	RESHAPE	state_predelta-14	16	16	4	1
+1183	GATED_DELTA_NET	node_1183	64	48	1	1
+1184	VIEW	new_state-14	16	16	4	1
+1185	VIEW	cache_s_l14 (view)	1024	1	1	1
+1186	CPY	cache_s_l14 (view) (copy of new_state-14)	1024	1	1	1
+1187	MUL_MAT	z-14	64	32	1	1
+1188	RESHAPE	z-14 (reshaped)	16	4	32	1
+1189	VIEW	attn_output-14	16	4	32	1
+1190	RMS_NORM	norm-14	16	4	32	1
+1191	MUL	node_1191	16	4	32	1
+1192	GLU	node_1192	16	4	32	1
+1193	RESHAPE	final_output-14	64	32	1	1
+1194	MUL_MAT	node_1194	64	32	1	1
+1195	MUL_MAT	node_1195	16	32	1	1
+1196	VIEW	loop_core.2.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+1197	VIEW	loop_core.2.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+1198	FILL	node_1198	1	1	1	1
+1199	ADD	node_1199	16	1	1	1
+1200	ADD	node_1200	16	1	1	1
+1201	MUL	node_1201	16	32	1	1
+1202	MUL_MAT	node_1202	64	32	1	1
+1203	SCALE	loop_lora_delta-14	64	32	1	1
+1204	ADD	linear_attn_out-14	64	32	1	1
+1205	ADD	attn_residual-14	64	32	1	1
+1206	RMS_NORM	norm-14	64	32	1	1
+1207	MUL	attn_post_norm-14	64	32	1	1
+1208	MUL_MAT	ffn_gate-14	128	32	1	1
+1209	MUL_MAT	node_1209	128	32	1	1
+1210	MUL_MAT	node_1210	16	32	1	1
+1211	VIEW	loop_core.2.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+1212	VIEW	loop_core.2.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+1213	FILL	node_1213	1	1	1	1
+1214	ADD	node_1214	16	1	1	1
+1215	ADD	node_1215	16	1	1	1
+1216	MUL	node_1216	16	32	1	1
+1217	MUL_MAT	node_1217	128	32	1	1
+1218	SCALE	loop_lora_delta-14	128	32	1	1
+1219	ADD	ffn_up-14	128	32	1	1
+1220	GLU	ffn_swiglu-14	128	32	1	1
+1221	MUL_MAT	node_1221	64	32	1	1
+1222	MUL_MAT	node_1222	16	32	1	1
+1223	VIEW	loop_core.2.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+1224	VIEW	loop_core.2.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+1225	FILL	node_1225	1	1	1	1
+1226	ADD	node_1226	16	1	1	1
+1227	ADD	node_1227	16	1	1	1
+1228	MUL	node_1228	16	32	1	1
+1229	MUL_MAT	node_1229	64	32	1	1
+1230	SCALE	loop_lora_delta-14	64	32	1	1
+1231	ADD	ffn_out-14	64	32	1	1
+1232	ADD	l_out-14	64	32	1	1
+1233	VIEW	loop_core.3.mixer.dkappa_pass (view)	64	1	1	1
+1234	ADD	node_1234	64	1	1	1
+1235	VIEW	loop_core.3.mixer.dkappa_rem (view)	64	1	1	1
+1236	ADD	node_1236	64	1	1	1
+1237	MUL	node_1237	64	32	1	1
+1238	ADD	node_1238	64	32	1	1
+1239	RMS_NORM	norm	64	32	1	1
+1240	MUL	node_1240	64	32	1	1
+1241	MUL_MAT	node_1241	16	32	1	1
+1242	MUL_MAT	node_1242	64	32	1	1
+1243	VIEW	loop_core.3.mixer.gamma_pass (view)	64	1	1	1
+1244	ADD	node_1244	64	1	1	1
+1245	VIEW	loop_core.3.mixer.gamma_rem (view)	64	1	1	1
+1246	ADD	node_1246	64	1	1	1
+1247	MUL	node_1247	64	32	1	1
+1248	ADD	loop_mixer	64	32	1	1
+1249	RMS_NORM	norm-15	64	32	1	1
+1250	MUL	attn_norm-15	64	32	1	1
+1251	RESHAPE	cache_r_l15 (reshaped)	384	1	1	1
+1252	VIEW	cache_r_l15 (reshaped) (view)	0	1	1	1
+1253	SCALE	cache_r_l15 (reshaped) (view) (view)	0	1	1	1
+1254	GET_ROWS	conv_states-15	384	1	1	1
+1255	RESHAPE	conv_states_reshaped-15	3	128	1	1
+1256	MUL_MAT	node_1256	128	32	1	1
+1257	MUL_MAT	node_1257	16	32	1	1
+1258	VIEW	loop_core.3.layer.linear_attn.in_proj_qkv.pass_delta (view)	16	1	1	1
+1259	VIEW	loop_core.3.layer.linear_attn.in_proj_qkv.rem_delta (view)	16	1	1	1
+1260	FILL	node_1260	1	1	1	1
+1261	ADD	node_1261	16	1	1	1
+1262	ADD	node_1262	16	1	1	1
+1263	MUL	node_1263	16	32	1	1
+1264	MUL_MAT	node_1264	128	32	1	1
+1265	SCALE	loop_lora_delta-15	128	32	1	1
+1266	ADD	node_1266	128	32	1	1
+1267	RESHAPE	linear_attn_qkv_mixed-15	128	32	1	1
+1268	TRANSPOSE	qkv_mixed_transposed-15	32	128	1	1
+1269	CONCAT	conv_input-15	35	128	1	1
+1270	VIEW	conv_state_last-15	3	128	1	1
+1271	VIEW	conv_state_update-15	384	1	1	1
+1272	CPY	conv_state_update-15 (copy of conv_state_last-15)	384	1	1	1
+1273	RESHAPE	cache_s_l15 (reshaped)	1024	1	1	1
+1274	VIEW	cache_s_l15 (reshaped) (view)	0	1	1	1
+1275	SCALE	cache_s_l15 (reshaped) (view) (view)	0	1	1	1
+1276	GET_ROWS	node_1276	1024	1	1	1
+1277	SSM_CONV	conv_output_raw-15	128	32	1	1
+1278	UNARY	conv_output_silu-15	128	32	1	1
+1279	VIEW	conv_output_silu-15 (view)	16	4	32	1
+1280	L2_NORM	qk_conv_l2-15	16	4	32	1
+1281	VIEW	q_conv_predelta-15	16	2	32	1
+1282	VIEW	k_conv_predelta-15	16	2	32	1
+1283	VIEW	v_conv_predelta-15	16	4	32	1
+1284	MUL_MAT	node_1284	4	32	1	1
+1285	MUL_MAT	node_1285	16	32	1	1
+1286	VIEW	loop_core.3.layer.linear_attn.in_proj_a.pass_delta (view)	16	1	1	1
+1287	VIEW	loop_core.3.layer.linear_attn.in_proj_a.rem_delta (view)	16	1	1	1
+1288	FILL	node_1288	1	1	1	1
+1289	ADD	node_1289	16	1	1	1
+1290	ADD	node_1290	16	1	1	1
+1291	MUL	node_1291	16	32	1	1
+1292	MUL_MAT	node_1292	4	32	1	1
+1293	SCALE	loop_lora_delta-15	4	32	1	1
+1294	ADD	node_1294	4	32	1	1
+1295	RESHAPE	alpha-15	4	32	1	1
+1296	RESHAPE	alpha-15 (reshaped)	1	4	32	1
+1297	MUL_MAT	node_1297	4	32	1	1
+1298	MUL_MAT	node_1298	16	32	1	1
+1299	VIEW	loop_core.3.layer.linear_attn.in_proj_b.pass_delta (view)	16	1	1	1
+1300	VIEW	loop_core.3.layer.linear_attn.in_proj_b.rem_delta (view)	16	1	1	1
+1301	FILL	node_1301	1	1	1	1
+1302	ADD	node_1302	16	1	1	1
+1303	ADD	node_1303	16	1	1	1
+1304	MUL	node_1304	16	32	1	1
+1305	MUL_MAT	node_1305	4	32	1	1
+1306	SCALE	loop_lora_delta-15	4	32	1	1
+1307	ADD	node_1307	4	32	1	1
+1308	RESHAPE	beta-15	1	4	32	1
+1309	RESHAPE	state_predelta-15	16	16	4	1
+1310	GATED_DELTA_NET	node_1310	64	48	1	1
+1311	VIEW	new_state-15	16	16	4	1
+1312	VIEW	cache_s_l15 (view)	1024	1	1	1
+1313	CPY	cache_s_l15 (view) (copy of new_state-15)	1024	1	1	1
+1314	MUL_MAT	z-15	64	32	1	1
+1315	RESHAPE	z-15 (reshaped)	16	4	32	1
+1316	VIEW	attn_output-15	16	4	32	1
+1317	RMS_NORM	norm-15	16	4	32	1
+1318	MUL	node_1318	16	4	32	1
+1319	GLU	node_1319	16	4	32	1
+1320	RESHAPE	final_output-15	64	32	1	1
+1321	MUL_MAT	node_1321	64	32	1	1
+1322	MUL_MAT	node_1322	16	32	1	1
+1323	VIEW	loop_core.3.layer.linear_attn.out_proj.pass_delta (view)	16	1	1	1
+1324	VIEW	loop_core.3.layer.linear_attn.out_proj.rem_delta (view)	16	1	1	1
+1325	FILL	node_1325	1	1	1	1
+1326	ADD	node_1326	16	1	1	1
+1327	ADD	node_1327	16	1	1	1
+1328	MUL	node_1328	16	32	1	1
+1329	MUL_MAT	node_1329	64	32	1	1
+1330	SCALE	loop_lora_delta-15	64	32	1	1
+1331	ADD	linear_attn_out-15	64	32	1	1
+1332	ADD	attn_residual-15	64	32	1	1
+1333	RMS_NORM	norm-15	64	32	1	1
+1334	MUL	attn_post_norm-15	64	32	1	1
+1335	MUL_MAT	ffn_gate-15	128	32	1	1
+1336	MUL_MAT	node_1336	128	32	1	1
+1337	MUL_MAT	node_1337	16	32	1	1
+1338	VIEW	loop_core.3.layer.mlp.up_proj.pass_delta (view)	16	1	1	1
+1339	VIEW	loop_core.3.layer.mlp.up_proj.rem_delta (view)	16	1	1	1
+1340	FILL	node_1340	1	1	1	1
+1341	ADD	node_1341	16	1	1	1
+1342	ADD	node_1342	16	1	1	1
+1343	MUL	node_1343	16	32	1	1
+1344	MUL_MAT	node_1344	128	32	1	1
+1345	SCALE	loop_lora_delta-15	128	32	1	1
+1346	ADD	ffn_up-15	128	32	1	1
+1347	GLU	ffn_swiglu-15	128	32	1	1
+1348	MUL_MAT	node_1348	64	32	1	1
+1349	MUL_MAT	node_1349	16	32	1	1
+1350	VIEW	loop_core.3.layer.mlp.down_proj.pass_delta (view)	16	1	1	1
+1351	VIEW	loop_core.3.layer.mlp.down_proj.rem_delta (view)	16	1	1	1
+1352	FILL	node_1352	1	1	1	1
+1353	ADD	node_1353	16	1	1	1
+1354	ADD	node_1354	16	1	1	1
+1355	MUL	node_1355	16	32	1	1
+1356	MUL_MAT	node_1356	64	32	1	1
+1357	SCALE	loop_lora_delta-15	64	32	1	1
+1358	ADD	ffn_out-15	64	32	1	1
+1359	ADD	l_out-15	64	32	1	1
+1360	SUB	node_1360	64	32	1	1
+1361	SCALE	node_1361	64	32	1	1
+1362	ADD	node_1362	64	32	1	1
+1363	RMS_NORM	node_1363	64	32	1	1
+1364	SQR	node_1364	64	32	1	1
+1365	SUM_ROWS	node_1365	1	32	1	1
+1366	SCALE	node_1366	1	32	1	1
+1367	FILL	node_1367	1	1	1	1
+1368	ADD	node_1368	1	32	1	1
+1369	SQRT	node_1369	1	32	1	1
+1370	MUL	loop_cd_hidden	64	32	1	1
+1371	RMS_NORM	norm-6	64	32	1	1
+1372	MUL	attn_norm-6	64	32	1	1
+1373	RESHAPE	cache_r_l6 (reshaped)	384	1	1	1
+1374	VIEW	cache_r_l6 (reshaped) (view)	0	1	1	1
+1375	SCALE	cache_r_l6 (reshaped) (view) (view)	0	1	1	1
+1376	GET_ROWS	conv_states-6	384	1	1	1
+1377	RESHAPE	conv_states_reshaped-6	3	128	1	1
+1378	MUL_MAT	node_1378	128	32	1	1
+1379	MUL_MAT	node_1379	16	32	1	1
+1380	MUL_MAT	node_1380	128	32	1	1
+1381	SCALE	loop_lora_delta-6	128	32	1	1
+1382	ADD	node_1382	128	32	1	1
+1383	RESHAPE	linear_attn_qkv_mixed-6	128	32	1	1
+1384	TRANSPOSE	qkv_mixed_transposed-6	32	128	1	1
+1385	CONCAT	conv_input-6	35	128	1	1
+1386	VIEW	conv_state_last-6	3	128	1	1
+1387	VIEW	conv_state_update-6	384	1	1	1
+1388	CPY	conv_state_update-6 (copy of conv_state_last-6)	384	1	1	1
+1389	RESHAPE	cache_s_l6 (reshaped)	1024	1	1	1
+1390	VIEW	cache_s_l6 (reshaped) (view)	0	1	1	1
+1391	SCALE	cache_s_l6 (reshaped) (view) (view)	0	1	1	1
+1392	GET_ROWS	node_1392	1024	1	1	1
+1393	SSM_CONV	conv_output_raw-6	128	32	1	1
+1394	UNARY	conv_output_silu-6	128	32	1	1
+1395	VIEW	conv_output_silu-6 (view)	16	4	32	1
+1396	L2_NORM	qk_conv_l2-6	16	4	32	1
+1397	VIEW	q_conv_predelta-6	16	2	32	1
+1398	VIEW	k_conv_predelta-6	16	2	32	1
+1399	VIEW	v_conv_predelta-6	16	4	32	1
+1400	MUL_MAT	node_1400	4	32	1	1
+1401	MUL_MAT	node_1401	16	32	1	1
+1402	MUL_MAT	node_1402	4	32	1	1
+1403	SCALE	loop_lora_delta-6	4	32	1	1
+1404	ADD	node_1404	4	32	1	1
+1405	RESHAPE	alpha-6	4	32	1	1
+1406	RESHAPE	alpha-6 (reshaped)	1	4	32	1
+1407	MUL_MAT	node_1407	4	32	1	1
+1408	MUL_MAT	node_1408	16	32	1	1
+1409	MUL_MAT	node_1409	4	32	1	1
+1410	SCALE	loop_lora_delta-6	4	32	1	1
+1411	ADD	node_1411	4	32	1	1
+1412	RESHAPE	beta-6	1	4	32	1
+1413	RESHAPE	state_predelta-6	16	16	4	1
+1414	GATED_DELTA_NET	node_1414	64	48	1	1
+1415	VIEW	new_state-6	16	16	4	1
+1416	VIEW	cache_s_l6 (view)	1024	1	1	1
+1417	CPY	cache_s_l6 (view) (copy of new_state-6)	1024	1	1	1
+1418	MUL_MAT	z-6	64	32	1	1
+1419	RESHAPE	z-6 (reshaped)	16	4	32	1
+1420	VIEW	attn_output-6	16	4	32	1
+1421	RMS_NORM	norm-6	16	4	32	1
+1422	MUL	node_1422	16	4	32	1
+1423	GLU	node_1423	16	4	32	1
+1424	RESHAPE	final_output-6	64	32	1	1
+1425	MUL_MAT	node_1425	64	32	1	1
+1426	MUL_MAT	node_1426	16	32	1	1
+1427	MUL_MAT	node_1427	64	32	1	1
+1428	SCALE	loop_lora_delta-6	64	32	1	1
+1429	ADD	linear_attn_out-6	64	32	1	1
+1430	ADD	attn_residual-6	64	32	1	1
+1431	RMS_NORM	norm-6	64	32	1	1
+1432	MUL	attn_post_norm-6	64	32	1	1
+1433	MUL_MAT	ffn_gate-6	128	32	1	1
+1434	MUL_MAT	node_1434	128	32	1	1
+1435	MUL_MAT	node_1435	16	32	1	1
+1436	MUL_MAT	node_1436	128	32	1	1
+1437	SCALE	loop_lora_delta-6	128	32	1	1
+1438	ADD	ffn_up-6	128	32	1	1
+1439	GLU	ffn_swiglu-6	128	32	1	1
+1440	MUL_MAT	node_1440	64	32	1	1
+1441	MUL_MAT	node_1441	16	32	1	1
+1442	MUL_MAT	node_1442	64	32	1	1
+1443	SCALE	loop_lora_delta-6	64	32	1	1
+1444	ADD	ffn_out-6	64	32	1	1
+1445	ADD	l_out-6	64	32	1	1
+1446	RMS_NORM	norm-7	64	32	1	1
+1447	MUL	attn_norm-7	64	32	1	1
+1448	MUL_MAT	wqkv-7	160	32	1	1
+1449	VIEW	wqkv-7 (view)	128	32	1	1
+1450	CONT	wqkv-7 (view) (cont)	128	32	1	1
+1451	MUL_MAT	node_1451	16	32	1	1
+1452	MUL_MAT	node_1452	128	32	1	1
+1453	SCALE	loop_lora_delta-7	128	32	1	1
+1454	ADD	Qcur_full-7	128	32	1	1
+1455	VIEW	Qcur_reshaped-7	8	8	32	1
+1456	RMS_NORM	norm-7	8	8	32	1
+1457	MUL	Qcur_normed-7	8	8	32	1
+1458	ROPE	Qcur-7	8	8	32	1
+1459	VIEW	wqkv-7 (view)	16	32	1	1
+1460	CONT	wqkv-7 (view) (cont)	16	32	1	1
+1461	MUL_MAT	node_1461	16	32	1	1
+1462	MUL_MAT	node_1462	16	32	1	1
+1463	SCALE	loop_lora_delta-7	16	32	1	1
+1464	ADD	Vcur-7	16	32	1	1
+1465	RESHAPE	Vcur-7	8	2	32	1
+1466	VIEW	wqkv-7 (view)	16	32	1	1
+1467	CONT	wqkv-7 (view) (cont)	16	32	1	1
+1468	MUL_MAT	node_1468	16	32	1	1
+1469	MUL_MAT	node_1469	16	32	1	1
+1470	SCALE	loop_lora_delta-7	16	32	1	1
+1471	ADD	Kcur-7	16	32	1	1
+1472	RESHAPE	Kcur-7 (reshaped)	8	2	32	1
+1473	RMS_NORM	norm-7	8	2	32	1
+1474	MUL	Kcur_normed-7	8	2	32	1
+1475	ROPE	k_cache_in-7	8	2	32	1
+1476	VIEW	k_cache_in-7 (view)	16	32	1	1
+1477	SET_ROWS	cache_k_l7 (view)	16	256	1	1
+1478	VIEW	Vcur-7 (view)	16	32	1	1
+1479	SET_ROWS	cache_v_l7 (view)	16	256	1	1
+1480	VIEW	Qcur-7 (view)	8	8	32	1
+1481	PERMUTE	Qcur-7 (view) (permuted)	8	32	8	1
+1482	VIEW	cache_k_l7 (view)	8	2	256	1
+1483	PERMUTE	cache_k_l7 (view) (permuted)	8	256	2	1
+1484	VIEW	cache_v_l7 (view)	8	2	256	1
+1485	PERMUTE	cache_v_l7 (view) (permuted)	8	256	2	1
+1486	FLASH_ATTN_EXT	node_1486	8	8	32	1
+1487	RESHAPE	attn_pregate-7	64	32	1	1
+1488	VIEW	Qcur_full-7 (view)	8	8	32	1
+1489	CONT	gate_reshaped-7	64	32	1	1
+1490	UNARY	gate_sigmoid-7	64	32	1	1
+1491	MUL	attn_gated-7	64	32	1	1
+1492	MUL_MAT	node_1492	64	32	1	1
+1493	MUL_MAT	node_1493	16	32	1	1
+1494	MUL_MAT	node_1494	64	32	1	1
+1495	SCALE	loop_lora_delta-7	64	32	1	1
+1496	ADD	attn_output-7	64	32	1	1
+1497	ADD	attn_residual-7	64	32	1	1
+1498	RMS_NORM	norm-7	64	32	1	1
+1499	MUL	attn_post_norm-7	64	32	1	1
+1500	MUL_MAT	ffn_gate-7	128	32	1	1
+1501	MUL_MAT	node_1501	128	32	1	1
+1502	MUL_MAT	node_1502	16	32	1	1
+1503	MUL_MAT	node_1503	128	32	1	1
+1504	SCALE	loop_lora_delta-7	128	32	1	1
+1505	ADD	ffn_up-7	128	32	1	1
+1506	GLU	ffn_swiglu-7	128	32	1	1
+1507	MUL_MAT	node_1507	64	32	1	1
+1508	MUL_MAT	node_1508	16	32	1	1
+1509	MUL_MAT	node_1509	64	32	1	1
+1510	SCALE	loop_lora_delta-7	64	32	1	1
+1511	ADD	ffn_out-7	64	32	1	1
+1512	ADD	l_out-7	64	32	1	1
+1513	RMS_NORM	norm	64	32	1	1
+1514	MUL	h_nextn	64	32	1	1
+1515	GET_ROWS	result_norm	64	1	1	1
+1516	MUL_MAT	result_output	128	1	1	1

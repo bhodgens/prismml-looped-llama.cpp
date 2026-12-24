@@ -51,6 +51,18 @@ fail() { echo "FAILED:$*" > "$OUT/STATUS"; note "FATAL: $*"; kill_own 2>/dev/nul
 [[ -x "$SERVER_BIN" ]] || fail "no server binary $SERVER_BIN"
 [[ -f "$MODEL" ]] || fail "no model $MODEL"
 
+# CUDA device resolution. The 2026-12 socrates reboot moved ordinals: GPU 0 is
+# now an RTX 3090 and the V100 sits at GPU 1, so a blind CUDA_VISIBLE_DEVICES=0
+# silently lands on the wrong card. SOCRATES_GPU=<ordinal|UUID> wins; else one
+# cached nvidia-smi probe must find a Tesla V100, else hard fail.
+if [[ -z "${SOCRATES_GPU:-}" ]]; then
+    _SMI=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null) ||
+        fail "SOCRATES_GPU unset and nvidia-smi unavailable; cannot locate the V100"
+    SOCRATES_GPU=$(printf '%s\n' "$_SMI" | awk -F', ' 'tolower($2) ~ /v100/ {print $1; exit}')
+    [[ -n "$SOCRATES_GPU" ]] || fail "no Tesla V100 found by nvidia-smi (found: $_SMI); set SOCRATES_GPU=<ordinal|UUID>"
+fi
+export SOCRATES_GPU
+
 # ---------- provenance ----------
 {
     echo "host=$(hostname) date=$(date -u +%FT%TZ)"
@@ -96,7 +108,7 @@ boot_server() {
     wait_gpu_clear
     : > "$LOGFILE"
     note "boot arm=$arm parallel=$par ctx=$ctx"
-    env CUDA_VISIBLE_DEVICES=0 LLAMA_LOOPED_PASSES=2 nohup "$SERVER_BIN" \
+    env CUDA_VISIBLE_DEVICES="$SOCRATES_GPU" LLAMA_LOOPED_PASSES=2 nohup "$SERVER_BIN" \
         --model "$MODEL" -ngl 999 -fa off -c "$ctx" --parallel "$par" \
         --spec-type draft-mtp --jinja --slots -lv 4 -b 2048 -ub 2048 \
         --host 127.0.0.1 --port "$PORT" --slot-save-path "$SAVE_DIR" \
@@ -133,7 +145,7 @@ run_arm() {
         return 0
     fi
     ( while [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; do
-        nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader -i 0
+        nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader -i "$SOCRATES_GPU" \
         sleep 15
       done ) >> "$OUT/nvsmi.$arm.csv" 2>/dev/null &
     local sampler=$!

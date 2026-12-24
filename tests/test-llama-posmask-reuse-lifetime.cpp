@@ -36,7 +36,11 @@
 #include "../src/llama-model.h"
 
 #include <cstddef>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
 
 static int g_fail = 0;
 static int g_pass = 0;
@@ -308,7 +312,13 @@ static void test_mtp_chain_resolve_real_cache(void) {
     hp.n_embd_head_k_full      = 8;
     hp.n_embd_head_v_full      = 8;
 
-    llama_kv_cache cache(model, hp,
+    // the cache ctor reads model.layers[il].k_cache_s/v_cache_s, so the layer
+    // array must cover n_layer_all like it does on a loaded model
+    model.layers.resize(hp.n_layer_all);
+
+    llama_kv_cache cache(model,
+            /* no_alloc */ false,
+            hp,
             /* type_k   */ GGML_TYPE_F32,
             /* type_v   */ GGML_TYPE_F32,
             /* v_trans  */ false,
@@ -316,7 +326,6 @@ static void test_mtp_chain_resolve_real_cache(void) {
             /* unified  */ true,
             /* kv_size  */ 512,
             /* n_seq_max*/ 1,
-            /* n_pad    */ 1,
             /* n_swa    */ 0,
             /* swa_type */ LLAMA_SWA_TYPE_NONE,
             /* other    */ nullptr,
@@ -354,6 +363,240 @@ static void test_mtp_chain_resolve_real_cache(void) {
                "resolve(real top, FOREIGN cache identity) -> null");
 }
 
+//
+// ---- gh #92: the bench-shape cells (multi-stream cache + kpos set_input) ----
+//
+// Crash being regressed: llama-bench -fa on on a HIP build aborted at
+// GGML_ASSERT(n_stream == 1) in llama_kv_cache::set_input_kpos. n_stream there is
+// the CACHE MEMBER (llama_kv_cache: n_stream = unified ? 1 : n_seq_max), not a
+// batch field. Route (ws54 bisect): the old posmask can_reuse blind-cast
+// params.mctx and rebound this->mctx with shape checks only, so a posmask input
+// built for a single-stream cache could be applied through a foreign cache
+// context with a multi-stream layout (bench: many ctx instances, MTP draft ctx).
+// Fix chain on tip: role+identity resolution (2afb5102a, cb4cf5ead) + the gh #92
+// stream guard in can_reuse + the NDEBUG-safe GGML_ABORT in set_input_kpos.
+
+// bench pp/tg ubatch shape: positions 0..n-1, all on seq 0, 1D
+struct gh92_ubatch_fixture {
+    std::vector<int32_t>        pos;
+    std::vector<int32_t>        n_seq_id;
+    std::vector<llama_seq_id>   seq_store;
+    std::vector<llama_seq_id *> seq_id;
+    std::vector<llama_seq_id>   seq_id_unq;
+    std::vector<int32_t>        seq_idx;
+    std::vector<int8_t>         output;
+
+    llama_ubatch make(uint32_t n_tokens) {
+        pos.resize(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) pos[i] = (int32_t) i;
+        n_seq_id.assign(n_tokens, 1);
+        seq_store.assign(n_tokens, 0);
+        seq_id.resize(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) seq_id[i] = &seq_store[i];
+        seq_id_unq.assign(1, 0);
+        seq_idx.assign(n_tokens, 0);
+        output.assign(n_tokens, 1);
+
+        llama_ubatch u{};
+        u.b_equal_seqs = 1;
+        u.n_tokens     = n_tokens;
+        u.n_seq_tokens = n_tokens;
+        u.n_seqs       = 1;
+        u.n_seqs_unq   = 1;
+        u.pos          = pos.data();
+        u.n_pos        = 1;
+        u.seq_id       = seq_id.data();
+        u.n_seq_id     = n_seq_id.data();
+        u.seq_id_unq   = seq_id_unq.data();
+        u.seq_idx      = seq_idx.data();
+        u.output       = output.data();
+        u.token        = nullptr;
+        u.embd         = nullptr;
+        return u;
+    }
+};
+
+// host-backed I32 [n] input tensor (posmask kpos/qpos inputs are host-pinned)
+static ggml_tensor * gh92_host_i32(ggml_context * ctx, int64_t n, ggml_backend_buffer_t * keep) {
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t));
+    ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf));
+    *keep = buf;
+    return t;
+}
+
+// dense mask input for the cache fill: set_input_attn_mask reads n_kv and n_stream
+// from the tensor dims, so the mask needs no rows (dense path, no kv_rows slices)
+static llm_attn_mask gh92_attn_mask(ggml_tensor * raw) {
+    llm_attn_mask am;
+    am.raw  = raw;
+    am.n_kv = (uint32_t) raw->ne[0];
+    return am;
+}
+
+static void gh92_init_hparams(llama_model & model) {
+    llama_hparams & hp = model.hparams;
+    hp.n_layer_all             = 1;
+    hp.n_layer_nextn           = 0;
+    hp.n_layer_kv_from_start   = -1;
+    hp.n_head_arr[0]           = 1;
+    hp.n_head_kv_arr[0]        = 1;
+    hp.n_embd_head_k_full      = 8;
+    hp.n_embd_head_v_full      = 8;
+
+    // the cache ctor reads model.layers[il].k_cache_s/v_cache_s, so the layer
+    // array must cover n_layer_all like it does on a loaded model
+    model.layers.resize(hp.n_layer_all);
+}
+
+static llama_kv_cache * gh92_build_cache(mtp_chain_fake_model & model, uint32_t n_seq_max) {
+    gh92_init_hparams(model);
+    return new llama_kv_cache(model, /* no_alloc */ false, model.hparams,
+            GGML_TYPE_F32, GGML_TYPE_F32, false, false,
+            /* unified */ false, /* kv_size */ 512, n_seq_max,
+            /* n_swa */ 0, LLAMA_SWA_TYPE_NONE,
+            nullptr, nullptr, nullptr, nullptr);
+}
+
+// case 7a: single-stream cache (bench shape): set_input through the posmask input
+// class fills kpos/qpos correctly and the kpos rule reproduces the dense mask
+// exactly (correctness unchanged - masked-vs-dense parity on the host fill).
+static void test_kpos_set_input_matches_dense(void) {
+    gh92_ubatch_fixture fx;
+    llama_ubatch ub = fx.make(8);
+
+    mtp_chain_fake_model model;
+    std::unique_ptr<llama_kv_cache> cache(gh92_build_cache(model, 1));
+
+    expect(cache->get_n_stream() == 1u, true, "single-slot cache is one-stream");
+    const char * r1 = cache->posmask_decline_reason();
+    expect(std::strcmp(r1 ? r1 : "", "stream") != 0, true,
+           "single-stream cache not declined for stream");
+
+    auto sinfo = cache->find_slot(ub, false);
+    expect(!sinfo.idxs.empty() && sinfo.idxs[0].size() == 8, true, "find_slot placed 8 cells");
+    cache->apply_ubatch(sinfo, ub);
+
+    // posmask input class, host-backed kpos/qpos (n_kv = full-cache view)
+    auto top = cache->init_full();
+    const auto * kvc = dynamic_cast<const llama_kv_cache_context *>(top.get());
+    expect(kvc != nullptr, true, "single-stream init_full resolves");
+
+    ggml_init_params gp = { (size_t) 1 << 20, NULL, /* no_alloc */ true };
+    ggml_context * gctx = ggml_init(gp);
+
+    ggml_backend_buffer_t buf_k = NULL;
+    ggml_backend_buffer_t buf_q = NULL;
+    ggml_tensor * t_kpos = gh92_host_i32(gctx, 512, &buf_k);
+    ggml_tensor * t_qpos = gh92_host_i32(gctx, 8, &buf_q);
+
+    const llama_cparams cp{};
+    llm_graph_input_posmask inp(cp, kvc, cache.get(), INT32_MAX, llm_graph_posmask_role::KV);
+    inp.self_kpos = t_kpos;
+    inp.self_qpos = t_qpos;
+
+    // the reuse gate accepts the same single-stream cache (fixture sanity)
+    llm_graph_params p{};
+    p.ubatch = ub;
+    p.mctx   = top.get();
+    expect(inp.can_reuse(p), true, "single-stream same-cache input reuses");
+
+    inp.set_input(&ub);
+
+    const int32_t * kpos = (const int32_t *) t_kpos->data;
+    bool fill_ok = true;
+    for (int64_t j = 0; j < 8; ++j)  if (kpos[j] != (int32_t) j) fill_ok = false;
+    for (int64_t j = 8; j < 512; ++j) if (kpos[j] != INT32_MAX) fill_ok = false;
+    expect(fill_ok, true, "set_input_kpos filled 0..7 + INT32_MAX");
+    expect(std::memcmp(t_qpos->data, ub.pos, 8*sizeof(int32_t)) == 0, true, "qpos = ubatch pos");
+
+    // dense-vs-kpos parity: kpos rule visible == dense mask keep
+    ggml_tensor * t_mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, 512, 8, 1, 1);
+    ggml_backend_buffer_t buf_m = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t_mask));
+    ggml_backend_tensor_alloc(buf_m, t_mask, ggml_backend_buffer_get_base(buf_m));
+    llm_attn_mask dense_mask = gh92_attn_mask(t_mask);
+    cache->set_input_attn_mask(dense_mask, &ub, /* causal_attn */ true);
+    const float * mask = (const float *) t_mask->data;
+    bool parity = true;
+    for (int64_t i = 0; i < 8; ++i) {
+        for (int64_t j = 0; j < 512; ++j) {
+            const bool visible = kpos[j] != INT32_MAX &&
+                                 (int64_t) ub.pos[i] - (int64_t) kpos[j] >= 0;
+            const bool keep    = std::isfinite(mask[i*512 + j]);
+            if (visible != keep) parity = false;
+        }
+    }
+    expect(parity, true, "kpos rule reproduces the dense causal mask (masked==dense)");
+
+    ggml_free(gctx);
+    ggml_backend_buffer_free(buf_k);
+    ggml_backend_buffer_free(buf_q);
+    ggml_backend_buffer_free(buf_m);
+}
+
+// case 7b: multi-stream cache (kv_unified=false, n_seq_max=2 - the shape of a
+// multi-slot/draft ctx): the build gate declines (dense fallback), and a posmask
+// input bound to that cache refuses reuse through the gh #92 stream guard even
+// when every shape check passes. removing the guard flips this cell to RED.
+static void test_multi_stream_kpos_refused(void) {
+    gh92_ubatch_fixture fx;
+    llama_ubatch ub = fx.make(8);
+
+    mtp_chain_fake_model model;
+    std::unique_ptr<llama_kv_cache> cache(gh92_build_cache(model, 2));
+
+    expect(cache->get_n_stream() == 2u, true, "two-slot cache is two-stream");
+    expect(std::strcmp(cache->posmask_decline_reason(), "stream") == 0, true,
+           "multi-stream cache declines posmask with reason 'stream'");
+    expect(cache->get_supports_flash_attn_posmask(), false,
+           "build gate declines -> dense fallback path taken");
+
+    auto sinfo = cache->find_slot(ub, false);
+    expect(!sinfo.idxs.empty() && sinfo.idxs[0].size() == 8, true, "multi-stream slot placed 8 cells");
+    cache->apply_ubatch(sinfo, ub);
+
+    auto top = cache->init_full();
+    const auto * kvc = dynamic_cast<const llama_kv_cache_context *>(top.get());
+    expect(kvc != nullptr, true, "multi-stream init_full resolves");
+
+    ggml_init_params gp = { (size_t) 1 << 20, NULL, /* no_alloc */ true };
+    ggml_context * gctx = ggml_init(gp);
+
+    ggml_backend_buffer_t buf_k = NULL;
+    ggml_backend_buffer_t buf_q = NULL;
+    ggml_tensor * t_kpos = gh92_host_i32(gctx, 512, &buf_k);
+    ggml_tensor * t_qpos = gh92_host_i32(gctx, 8, &buf_q);
+
+    const llama_cparams cp{};
+    llm_graph_input_posmask inp(cp, kvc, cache.get(), INT32_MAX, llm_graph_posmask_role::KV);
+    inp.self_kpos = t_kpos;
+    inp.self_qpos = t_qpos;
+
+    llm_graph_params p{};
+    p.ubatch = ub;
+    p.mctx   = top.get();
+
+    // identity resolves (same cache, KV role) and the shapes match get_n_kv()/
+    // n_tokens - only the gh #92 stream guard can decline here. reuse declined =
+    // rebuild = build gate declines = dense fallback; set_input_kpos is never
+    // reached on the multi-stream cache, so the bench -fa shape cannot abort.
+    expect(inp.can_reuse(p), false, "multi-stream same-cache input: stream guard refuses reuse");
+
+    // the dense path still carries the ubatch: multi-stream kq mask works
+    ggml_tensor * t_mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, 512, 8, 1, 2);
+    ggml_backend_buffer_t buf_m = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t_mask));
+    ggml_backend_tensor_alloc(buf_m, t_mask, ggml_backend_buffer_get_base(buf_m));
+    cache->set_input_attn_mask(gh92_attn_mask(t_mask), &ub, true);
+    const float * m = (const float *) t_mask->data;
+    expect(std::isfinite(m[7*512 + 0]) && std::isinf(m[7*512 + 511]) && m[7*512 + 511] < 0, true,
+           "multi-stream dense mask filled keep+drop (fallback correct, no crash)");
+
+    ggml_free(gctx);
+    ggml_backend_buffer_free(buf_k);
+    ggml_backend_buffer_free(buf_q);
+    ggml_backend_buffer_free(buf_m);
+}
+
 int main(void) {
     printf("posmask reuse-lifetime regression tests (ws53)\n");
 
@@ -366,6 +609,9 @@ int main(void) {
     test_mtp_chain_top_role();
     test_mtp_chain_resolve_declines();
     test_mtp_chain_resolve_real_cache();
+
+    test_kpos_set_input_matches_dense();
+    test_multi_stream_kpos_refused();
 
     llama_backend_free();
 
