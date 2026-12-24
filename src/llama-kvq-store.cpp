@@ -1681,6 +1681,43 @@ void llama_kvq_store::prefill_poll(int32_t seq, int32_t p0, int32_t p1) {
     publish_chunks(seq);
 }
 
+// gh #126: async variant of prefill_poll. Same gate, then publish_chunks: the
+// gh #64 async handoff enqueues the fit + uploads on the worker, so the prefill
+// caller never runs them. Until the worker's publish joins, the new rows ride
+// the precise tail window. One publish is in flight at a time: while it fits,
+// the new rows stay precise (the next poll joins it first). LLAMA_KVQ_PREFILL_SYNC
+// in the env restores the old blocking path bit-for-bit.
+void llama_kvq_store::prefill_poll_async(int32_t seq, int32_t p0, int32_t p1) {
+    if (!is_enabled || !ring || seq < 0 || seq >= n_seq()) {
+        return;
+    }
+    static const bool sync_prefill = getenv("LLAMA_KVQ_PREFILL_SYNC") != nullptr;
+    if (sync_prefill) {
+        prefill_poll(seq, p0, p1);
+        return;
+    }
+    // single-flight: re-entry while the worker fits leaves everything precise
+    // (bails before ub_lo/ub_hi change and before any page staging)
+    if (pub_state.load(std::memory_order_acquire) != 0) {
+        if (pub_state.load(std::memory_order_relaxed) == 1) {
+            return;
+        }
+        join_publish(); // a finished publish: apply / clear it before extending
+    }
+    seq_state & q = seqs[seq];
+    if (!kvq_test_prefill_publish(is_enabled, ring,
+                pub_state.load(std::memory_order_acquire) == 1,
+                p0, p1, n_cell, q.n_coarse, n_crow)) {
+        return;
+    }
+    ub_lo[0] = p0;
+    ub_hi[0] = p1;
+    // the ring rows below the boundary were written by the previous prefill
+    // graph on the device: the drain keeps the page-mirror copy host-visible
+    synchronize();
+    publish_chunks(seq);
+}
+
 // more requested rows than slots: the n_u rows with the largest max score over the positions stay requested, ties by row
 void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t g, int64_t n_u) {
     uint64_t * rq = q.req.data() + g*n_bmw;

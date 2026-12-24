@@ -972,6 +972,13 @@ public:
     // every prefill ubatch: publishes the whole chunks below its positions.
     // Never arms the packed path - the prefill graph stays dense.
     void prefill_poll(int32_t seq, int32_t p0, int32_t p1);
+    // gh #126: async prefill publish. Runs the same gate, then enqueues the
+    // chunk range on the gh#64 worker (the publish_chunks async handoff) and
+    // returns before the fit joins - the caller may run the next ubatch first.
+    // Never blocks; while a publish is already fitting, the new rows stay in
+    // the precise tail window (joined at the next poll). LLAMA_KVQ_PREFILL_SYNC
+    // in the env routes to prefill_poll (the old blocking path).
+    void prefill_poll_async(int32_t seq, int32_t p0, int32_t p1);
 
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host
     void set_n_coarse(int32_t seq, int32_t n);
