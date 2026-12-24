@@ -660,6 +660,30 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-llama-fa-fallback-warn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
+# kvq-no-loop leaf 00T test gate (plans/kvq-no-loop/): the F1-F3 engagement
+# matrix + T3 loop guard. The e2e cells need the tiny looped fixture (same
+# generator as test-looped-lora); the fixture target is defined below, so the
+# registration rides after it and the test runs with a generated GGUF argument.
+if (Python3_Interpreter_FOUND)
+    set(KVQGATE "${CMAKE_CURRENT_BINARY_DIR}/kvq-gate-looped.gguf")
+    add_custom_command(
+        OUTPUT "${KVQGATE}"
+        COMMAND Python3::Interpreter "${TINYGEN}" --flavor looped --out "${CMAKE_CURRENT_BINARY_DIR}/kvq-gate.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    add_custom_target(kvq-gate-fixtures DEPENDS "${KVQGATE}")
+    llama_build_and_test(test-kvq-gate.cpp LABEL kvq ARGS "${KVQGATE}")
+    add_dependencies(test-kvq-gate kvq-gate-fixtures)
+endif()
+
+# kvq-no-loop leaf 00T test gate (plans/kvq-no-loop/): the C2/C3 prefill-async
+# rows (F5-F6). RED at link until leaf 03a lands prefill_poll_async (undefined
+# symbol); the pure kvq_test_* cells run CPU-only, the store cells skip with an
+# explicit marker on a host without a kvq-capable device.
+llama_build_and_test(test-kvq-prefill-async.cpp
+    LABEL kvq LINK llama)
+target_include_directories(test-kvq-prefill-async PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 # kvq leaf 00T test gate (plans/kvq/). Leaf 01 landed the real headers, so
 # KVQ_API_AVAILABLE flips and the stub TU compiles away; the codec symbols
 # come from the production TU (src/llama-kvq-codec.cpp, CA-4 orchestrator
