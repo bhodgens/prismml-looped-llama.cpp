@@ -639,9 +639,11 @@ llama_model_qwen35_looped::graph::graph(const llama_model & model, const llm_gra
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections_m);
     inp_pos_m = build_inp_pos();
 
-    // runtime T knob (T8): env override, clamped per C03-2; hard cap 3 on ternary
+    // runtime T knob (T8): env override, clamped per C03-2; hard cap 3 on ternary.
+    // plans/kvq-no-loop C1: default depth (env unset) runs T=1, not cfg.count,
+    // so kvq is eligible without the loop knob; explicit T>=2 env unchanged.
     const bool ternary = model.tok_embd && model.tok_embd->type == GGML_TYPE_PTQ1_0;
-    uint32_t t = looped_clamp_passes(m.cfg.count, m.cfg.count, ternary);
+    uint32_t t = looped_clamp_passes(1, m.cfg.count, ternary);
     if (const char * env = getenv("LLAMA_LOOPED_PASSES")) {
         const uint32_t req = (uint32_t) atoi(env);
         const uint32_t clamped = looped_clamp_passes(req, m.cfg.count, ternary);
