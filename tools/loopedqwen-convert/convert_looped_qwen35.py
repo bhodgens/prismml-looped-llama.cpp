@@ -69,6 +69,18 @@ PREFIX_MAP = (
 
 FAMILY_NAMES = ("loop_ws", "loop_core", "loop_coda")
 
+# Loop lora families written by load_proj_lora in src/models/qwen35-looped.cpp:
+# lora_a/lora_b under loop_core.* and loop_coda.* (with or without the legacy
+# "layer." segment), plus the core-only pass_delta/rem_delta siblings. If the
+# loader census gains families, this set must follow.
+LOOP_LORA_SUFFIXES = ("lora_a", "lora_b", "pass_delta", "rem_delta")
+
+
+def is_loop_lora_tensor(name):
+    if name.startswith("loop_core.") or name.startswith("loop_coda."):
+        return name.rpartition(".")[2] in LOOP_LORA_SUFFIXES
+    return False
+
 # LoopCD defaults stamped into a fresh GGUF. The adapter checkpoint carries no
 # think_omega keys, so these values are what ships.
 # Sweep on the ternary export (V100, 5 Codeforces, greedy, 4096 cap, shipped
@@ -143,7 +155,11 @@ def main():
     ap.add_argument("--out", required=True, help="output GGUF")
     ap.add_argument("--dtype", choices=("f32", "f16"), default="f32",
                     help="overlay tensor storage dtype (default f32, per gate/C2 storage contract)")
+    ap.add_argument("--no-loop-lora", action="store_true",
+                    help="drop loop_core/loop_coda lora_a/lora_b/pass_delta/rem_delta tensors at write time")
     args = ap.parse_args()
+    strip_lora = args.no_loop_lora
+    n_lora_stripped = 0
 
     base_path = Path(args.base)
     if not base_path.exists():
@@ -193,6 +209,9 @@ def main():
         gguf_name = c2_gguf_name(ckpt_name)
         if gguf_name is None:
             sys.exit(f"error: unmapped ckpt tensor name: {ckpt_name}")
+        if strip_lora and is_loop_lora_tensor(gguf_name):
+            n_lora_stripped += 1
+            continue
         arr = np.asarray(ckpt[ckpt_name], dtype=np.float32)
         check_finite(arr, gguf_name)
         # ckpt pass-conditional arrays store max_passes-1 = 7 slots; the runtime
@@ -307,6 +326,7 @@ def main():
     print(f"  loop_core tensors: {counts['loop_core']}")
     print(f"  loop_coda tensors: {counts['loop_coda']}")
     print(f"  nextn tensors: {len(mtp)} ({'present' if mtp else 'absent'})")
+    print(f"stripped loop lora: {n_lora_stripped} tensors")
     print(f"  base tensors copied verbatim: {len(reader.tensors)}")
     print(f"  total size: {Path(args.out).stat().st_size} bytes")
 
