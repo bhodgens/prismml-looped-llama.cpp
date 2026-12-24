@@ -181,8 +181,8 @@ Output: APPROVED or a list of specific gaps.
 | 01-converter-no-loop-lora | COMPLETE | 0 | commit 3698657124; pytest 20/0; census-matched classifier; KV keys preserved |
 | 02-kvq-stock-gate | COMPLETE | 1 | commit ecda9fc722; adjudicated fix = default T=1 in looped ctor (plan's passes==0 term was dead code); probe: default passes=1, env=2 refusal intact; lora 36/0, mtp 33/0, golden 97/0 |
 | 03/01-async-prefill-publish | COMPLETE | 0 | commit 5961174d79; gate 9/0 + 14/0; single-flight bail before shared-state staging; LLAMA_KVQ_PREFILL_SYNC fallback; call site wired |
-| 03/02-ubatch-pacing | IN_PROGRESS | 0 | dispatched (wave 3) |
-| 03/03-integration-bench | PENDING | 0 | |
+| 03/02-ubatch-pacing | COMPLETE | 0 | commit 957ed290e4; window knob read-once, 0=sync / 1=join-oldest / >=2 single-flight; enable log line; gate 16/0 + 14/0 |
+| 03/03-integration-bench | IN_PROGRESS | 0 | dispatched (wave 4, socrates build86) |
 | 04-arc-residency-spike | COMPLETE | 0 | commit 3d73b47b0b; design doc 431 lines, citations resolve, SC1 >= 39.6 hard gate, 8 owner decisions |
 
 ## Execution Budgets
