@@ -549,6 +549,14 @@ struct sim_cfg {
     int  auto_base_v = 0;
     int  auto_cap_k  = 0; // 0 = controller default (4)
     int  auto_cap_v  = 0;
+    // adaptive schedule (issues #81/#82) wired into the sim fit: the L1 position
+    // schedule + L2 frob re-fit as the store's publish_fit_range applies them,
+    // driven by the same env knobs the runtime reads. Incompatible with
+    // auto-bits (the controller owns the bits pair there) and with resid/later
+    // (the schedule moves one base pair).
+    int   adaptive_level = 0; // --adaptive-bits N: 0 off, 1 = L1, 2 = L1+L2
+    float bits_kf = -1.0f;    // --bits-kf fractional flat base (equal-bits anchor)
+    float bits_vf = -1.0f;    // -1 = use the integer --bits-k/--bits-v
 };
 
 // roundtrip + storage accounting sums for the effective-bits table (#26 item 2)
@@ -610,7 +618,84 @@ static float  g_auto_margin_sum = 0.0f; // mean observed per-chunk pass-1 margin
 static float  g_auto_bits_row_sum = 0.0f; // avg payload bits/row over auto chunks
 static int    g_auto_bits_row_n   = 0;
 static std::vector<double> g_per_chunk_payload; // bits/row per chunk (auto)
+
+// ---- adaptive schedule, sim side (issues #81/#82) ----
+// Same knob set + class map + sub-base semantics as the store's
+// publish_fit_range (src/llama-kvq-store.h kvq_adaptive_*): the schedule rate
+// is a pure function of the chunk index, the re-fit decision of the unit's own
+// frob + the budget - no wall-clock input, deterministic per session.
+
+struct sim_adaptive_cfg {
+    bool    on            = false;
+    int32_t level         = 0;
+    float   sink_rate     = 1.0f;
+    float   window_rate   = 1.0f;
+    float   aged_rate     = 0.5f;
+    int32_t window_chunks = 2;
+    float   frob_thresh   = 0.0f; // level 2
+    int32_t refit_budget  = 0;    // level 2
+};
+
+static float sim_env_float(const char * name, float dflt) {
+    const char * env = getenv(name);
+    return env && *env ? (float) atof(env) : dflt;
+}
+
+static int32_t sim_env_int(const char * name, int32_t dflt) {
+    const char * env = getenv(name);
+    return env && *env ? (int32_t) atoi(env) : dflt;
+}
+
+// knob parse: precedence identical to the store's kvq_adaptive_cfg_parse -
+// LLAMA_KVQ_ADAPTIVE is the kill switch (0 forces off, any other value = level 2)
+static sim_adaptive_cfg sim_adaptive_parse(int32_t level_arg) {
+    sim_adaptive_cfg c;
+    if (getenv("LLAMA_KVQ_ADAPTIVE") != nullptr) {
+        c.on    = getenv("LLAMA_KVQ_ADAPTIVE")[0] != '0';
+        c.level = c.on ? 2 : 0;
+    } else if (level_arg > 0) {
+        c.on    = true;
+        c.level = std::min(2, (int) level_arg);
+    }
+    if (!c.on) {
+        return c;
+    }
+    // sub-base-only (owner ruling): every rate clamps into (0, 1]
+    c.sink_rate     = std::min(1.0f, std::max(sim_env_float("LLAMA_KVQ_BITS_SINK",   1.0f), std::numeric_limits<float>::min()));
+    c.window_rate   = std::min(1.0f, std::max(sim_env_float("LLAMA_KVQ_BITS_WINDOW", 1.0f), std::numeric_limits<float>::min()));
+    c.aged_rate     = std::min(1.0f, std::max(sim_env_float("LLAMA_KVQ_BITS_AGED",   0.5f), std::numeric_limits<float>::min()));
+    c.window_chunks = sim_env_int("LLAMA_KVQ_BITS_WINDOW_N", 2);
+    if (c.level >= 2) {
+        c.frob_thresh  = sim_env_float("LLAMA_KVQ_FROB_THRESH", 0.0f);
+        c.refit_budget = sim_env_int("LLAMA_KVQ_FROB_BUDGET", 0);
+    }
+    return c;
+}
+
+// position class of chunk ci over a session of n_chunks: same map as the
+// store's kvq_adaptive_class over a publish [c0, c1) - chunk 0 is the sink
+// chunk (holds the pinned rows), the newest window_chunks are the window,
+// the rest are aged. One session = one publish here.
+static int32_t sim_adaptive_class(int32_t ci, int32_t n_chunks, const sim_adaptive_cfg & cfg) {
+    if (ci == 0) {
+        return 0;
+    }
+    return ci >= n_chunks - std::max(1, (int) cfg.window_chunks) ? 1 : 2;
+}
+
+static float sim_adaptive_rate(int32_t cls, const sim_adaptive_cfg & cfg) {
+    const float r = cls == 0 ? cfg.sink_rate : (cls == 1 ? cfg.window_rate : cfg.aged_rate);
+    return std::min(1.0f, std::max(r, 0.0f));
+}
+
 static std::vector<float>  g_chunk_margin;      // per-chunk mean pass-1 margin (auto, NaN = not live)
+// adaptive schedule session state (fixed driver only; set up in fit_offline
+// before the chunk walk, read inside fit_group)
+static sim_adaptive_cfg g_ad_sim;   // parsed knobs
+static int32_t  g_ad_nchunks   = 0; // session chunk count (class map input)
+static float    g_ad_bk_base   = 0; // base bits (the re-fit ceiling)
+static float    g_ad_bv_base   = 0;
+static int32_t  g_ad_refit     = 0; // re-fits spent
 struct chunk_acc {
     double ke = 0, km = 0, ve = 0, vm = 0;   // per-chunk roundtrip err/mag sums
     double brsum = 0; long long brvals = 0;  // applied payload bits over coded values
@@ -997,7 +1082,14 @@ static void fit_offline(int chunk_rows) {
     // issue #83 L3: one (slot, chunk) fit unit, parameterized on the applied bits
     // so both the fixed driver (slot-major, byte-identical to pre-auto behavior)
     // and the auto driver (chunk-major, publish semantics) run the SAME body.
-    auto fit_group = [&](int s, int c, int bk, int bv, chunk_acc & acc) {
+    // adaptive schedule (issues #81/#82): with the level knobs on, each chunk
+    // fits at rate*base; a sub-base-rate unit whose ESTIMATED frob
+    // (llama_kvq_frob_est of the first fit - the value the runtime has before
+    // re-fitting) exceeds LLAMA_KVQ_FROB_THRESH re-fits ONCE at the base bits,
+    // budget-capped across the session (the store's publish_fit_range walks the
+    // same decision; here the pristine input rows and the fit table are in
+    // scope, so the re-fit is in-place and the accounting reflects it).
+    auto fit_group = [&](int s, int c, float bk, float bv, chunk_acc & acc) {
         const bool later = g_cfg.resid_k || g_cfg.resid_v ||
                            g_cfg.bits_k_later || g_cfg.bits_v_later;
         const bool is_later = later && s >= g_cfg.resid_from && s <= g_cfg.resid_to;
@@ -1117,10 +1209,44 @@ static void fit_offline(int chunk_rows) {
                 llama_kvq_table tk, tv;
                 std::vector<int8_t> kc((size_t) n_code*D), vc((size_t) n_code*D);
                 std::vector<float>  gv((size_t) n_code, 1.0f);
+                const float bk_app = (float) (resid_k_bits ? resid_k_bits : bk);
+                const float bv_app = (float) (resid_v_bits ? resid_v_bits : bv);
                 bool okk = kvq_ref_fit_encode(tk, kx.data(), n_code, D,
-                        mk.data(), (float) (resid_k_bits ? resid_k_bits : bk), false, kc.data(), nullptr, g_cfg.threads);
+                        mk.data(), bk_app, false, kc.data(), nullptr, g_cfg.threads);
                 bool okv = kvq_ref_fit_encode(tv, vx.data(), n_code, D,
-                        ident.data(), (float) (resid_v_bits ? resid_v_bits : bv), true, vc.data(), gv.data(), g_cfg.threads);
+                        ident.data(), bv_app, true, vc.data(), gv.data(), g_cfg.threads);
+                // L2 (issue #82), sim side of the store's publish_fit_range: a
+                // sub-base-rate unit whose ESTIMATED frob exceeds the threshold
+                // re-fits ONCE at the base bits (the ceiling), budget-capped
+                // across the session. Per-side granularity like the store's
+                // (layer, head, K/V) units; the re-fit replaces the scheduled
+                // codes, so the accounting below reflects the applied spend.
+                if (okk && g_ad_sim.on && g_ad_sim.frob_thresh > 0.0f
+                        && bk_app < g_ad_bk_base && g_ad_refit < g_ad_sim.refit_budget) {
+                    const float e = llama_kvq_frob_est(tk);
+                    if (e > g_ad_sim.frob_thresh) {
+                        g_ad_refit++;
+                        printf("sim adaptive re-fit chunk %d (%s, slot %d, K): est frob %.4f > %.4f, refit at base bits\n",
+                               c, sim_adaptive_class(c, g_ad_nchunks, g_ad_sim) == 0 ? "sink"
+                                  : (sim_adaptive_class(c, g_ad_nchunks, g_ad_sim) == 1 ? "window" : "aged"),
+                               s, e, g_ad_sim.frob_thresh);
+                        okk = kvq_ref_fit_encode(tk, kx.data(), n_code, D,
+                                mk.data(), g_ad_bk_base, false, kc.data(), nullptr, g_cfg.threads);
+                    }
+                }
+                if (okv && g_ad_sim.on && g_ad_sim.frob_thresh > 0.0f
+                        && bv_app < g_ad_bv_base && g_ad_refit < g_ad_sim.refit_budget) {
+                    const float e = llama_kvq_frob_est(tv);
+                    if (e > g_ad_sim.frob_thresh) {
+                        g_ad_refit++;
+                        printf("sim adaptive re-fit chunk %d (%s, slot %d, V): est frob %.4f > %.4f, refit at base bits\n",
+                               c, sim_adaptive_class(c, g_ad_nchunks, g_ad_sim) == 0 ? "sink"
+                                  : (sim_adaptive_class(c, g_ad_nchunks, g_ad_sim) == 1 ? "window" : "aged"),
+                               s, e, g_ad_sim.frob_thresh);
+                        okv = kvq_ref_fit_encode(tv, vx.data(), n_code, D,
+                                ident.data(), g_ad_bv_base, true, vc.data(), gv.data(), g_cfg.threads);
+                    }
+                }
                 if (okk && okv) {
                     g_stats.chunks_fitted++;
                     g_bits.coded_chunks++;
@@ -1258,10 +1384,36 @@ static void fit_offline(int chunk_rows) {
     const int n_chunks = (int)(g_cap.k[0].size() / D) / chunk_rows;
     std::vector<double> chunk_frobs;
     if (!g_cfg.auto_on) {
+        // adaptive schedule (issues #81/#82), sim side: parse the env knobs the
+        // same way publish_fit_range does, class every chunk, walk chunk-major
+        const sim_adaptive_cfg ad = sim_adaptive_parse(g_cfg.adaptive_level);
+        if (ad.on) {
+            printf("sim adaptive: level %d schedule (sub-base cap) sink %.2f / window %.2f / aged %.2f (n=%d), frob thresh %.4f, budget %d\n",
+                   ad.level, ad.sink_rate, ad.window_rate, ad.aged_rate, ad.window_chunks,
+                   ad.frob_thresh, ad.refit_budget);
+        }
+        const float bk_base = g_cfg.bits_kf >= 0.0f ? g_cfg.bits_kf : (float) g_cfg.bits_k;
+        const float bv_base = g_cfg.bits_vf >= 0.0f ? g_cfg.bits_vf : (float) g_cfg.bits_v;
+        if ((g_cfg.bits_kf >= 0.0f) != (g_cfg.bits_vf >= 0.0f)) {
+            fprintf(stderr, "sim: --bits-kf and --bits-vf go together\n");
+            exit(2);
+        }
+        g_ad_sim      = ad;
+        g_ad_nchunks  = n_chunks;
+        g_ad_bk_base  = bk_base;
+        g_ad_bv_base  = bv_base;
+        g_ad_refit    = 0;
         for (int c = 0; c < n_chunks; c++) {
+            const int32_t cls  = ad.on ? sim_adaptive_class(c, n_chunks, ad) : 2;
+            const float   rate = ad.on ? sim_adaptive_rate(cls, ad) : 1.0f;
             chunk_acc acc;
             for (int s = 0; s < g_cap.n_slots; s++) {
-                fit_group(s, c, g_cfg.bits_k, g_cfg.bits_v, acc);
+                fit_group(s, c, bk_base*rate, bv_base*rate, acc);
+            }
+            if (ad.on) {
+                printf("sim adaptive: chunk %d class %s rate %.2f applied %.4f/%.4f bits\n",
+                       c, cls == 0 ? "sink" : (cls == 1 ? "window" : "aged"), rate,
+                       bk_base*rate, bv_base*rate);
             }
             if (acc.brvals > 0) {
                 g_per_chunk_payload.push_back(acc.brsum/acc.brvals);
@@ -1269,6 +1421,9 @@ static void fit_offline(int chunk_rows) {
                 g_auto_bits_row_n++;
             }
             chunk_frobs.push_back(std::sqrt((acc.ke + acc.ve)/std::max(1e-30, acc.km + acc.vm)));
+        }
+        if (ad.on) {
+            printf("sim adaptive: session stats: re-fits %d (budget %d)\n", g_ad_refit, ad.refit_budget);
         }
         // per-chunk frob profile: the re-arm calibration input (issue #83)
         double fmean = 0, fvar = 0;
@@ -1596,11 +1751,12 @@ static int run_sim(dump_params dp) {
             return 2;
         }
         g_bits.total_values = 2LL*g_cap.n_slots*g_cap.n_heads*g_cap.n_pos*g_cap.D;
-        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d AUTO %d\n",
+        printf("config: chunk %d bits K %d V %d sinks %d exact %d window %d bms %d/%db bms-v %d rht %d v-wb %d resid K %d V %d later-bits K %d V %d slots %d-%d base %d AUTO %d ADAPTIVE %d kf %.3f vf %.3f\n",
                 g_cfg.chunk, g_cfg.bits_k, g_cfg.bits_v, g_cfg.sinks, g_cfg.sink_exact,
                 g_cfg.window, g_cfg.bms, g_cfg.bms ? g_cfg.bms_bits : 0, g_cfg.bms_v, g_cfg.rht, g_cfg.v_wb,
                 g_cfg.resid_k, g_cfg.resid_v, g_cfg.bits_k_later, g_cfg.bits_v_later,
-                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, (int) g_cfg.auto_on);
+                g_cfg.resid_from, g_cfg.resid_to, g_cfg.resid_base, (int) g_cfg.auto_on,
+                g_cfg.adaptive_level, g_cfg.bits_kf, g_cfg.bits_vf);
         if (dp.pass1.empty()) {
             fprintf(stderr, "sim --loadcap: --pass1 <dump> required for the differing-dump proof\n");
             return 2;
@@ -1878,6 +2034,12 @@ int main(int argc, char ** argv) {
             g_cfg.bits_v_later = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--auto-bits")) {
             g_cfg.auto_on = true;
+        } else if (!strcmp(argv[i], "--adaptive-bits") && i + 1 < argc) {
+            g_cfg.adaptive_level = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-kf") && i + 1 < argc) {
+            g_cfg.bits_kf = (float) atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--bits-vf") && i + 1 < argc) {
+            g_cfg.bits_vf = (float) atof(argv[++i]);
         } else if (!strcmp(argv[i], "--auto-base-k") && i + 1 < argc) {
             g_cfg.auto_base_k = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--auto-base-v") && i + 1 < argc) {
@@ -1914,14 +2076,22 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "resid coding is incompatible with --rht/--bms (phase-2 cell set)\n");
         return 2;
     }
+    if (g_cfg.adaptive_level > 0 || g_cfg.bits_kf >= 0.0f) {
+        if (g_cfg.auto_on) {
+            fprintf(stderr, "adaptive-bits/flat-fractional is incompatible with --auto-bits (the controller owns the bits pair)\n");
+            return 2;
+        }
+        if (g_cfg.resid_k || g_cfg.resid_v || g_cfg.bits_k_later || g_cfg.bits_v_later) {
+            fprintf(stderr, "adaptive-bits/flat-fractional is incompatible with resid/later coding (one base pair)\n");
+            return 2;
+        }
+    }
     if (g_cfg.auto_on) {
         if (g_cfg.resid_k || g_cfg.resid_v || g_cfg.bits_k_later || g_cfg.bits_v_later) {
             // the controller moves one bits pair; the resid/later split assumes fixed
             fprintf(stderr, "auto-bits is incompatible with resid/later coding\n");
             return 2;
         }
-        // thresholds from the same env vars the runtime reads (placeholder until
-        // the band re-arm evidence, per the #83 owner gate)
         llama_kvq_params kp;
         kp.auto_bits = true;
         kp.bits_k = g_cfg.bits_k; // explicit --bits-k/-v are the CAP in auto mode
@@ -1952,8 +2122,12 @@ int main(int argc, char ** argv) {
         return 2;
     }
     if (!dp.model || !dp.out || (!dp.prompt_file && !dp.random_tokens)) {
-        fprintf(stderr, "usage: --dump/--sim --model <gguf> (--prompt-file <txt> | --random-tokens N) --out <ndjson>\n");
-        return 2;
+        // --sim --loadcap: the capture replays in sim mode without a token
+        // source (the pass-1 dump is required separately, for the proof)
+        if (!(dp.sim && !dp.loadcap.empty())) {
+            fprintf(stderr, "usage: --dump/--sim --model <gguf> (--prompt-file <txt> | --random-tokens N) --out <ndjson>\n");
+            return 2;
+        }
     }
     if (dp.sim) {
         return run_sim(dp);
