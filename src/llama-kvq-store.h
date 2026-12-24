@@ -655,6 +655,14 @@ public:
         return std::min(n, n_work);
     }
 
+    // KVQ_PREFILL_WINDOW: the prefill publish pacing window (default 2, 0 = the
+    // fully synchronous path). Read once by the caller, not per poll.
+    static inline int32_t kvq_test_prefill_window() {
+        const char * env = getenv("KVQ_PREFILL_WINDOW");
+        int32_t n = env ? (int32_t) atoi(env) : 2;
+        return n < 0 ? 2 : n;
+    }
+
     // ---- adaptive bits, fit-loop-only (issues #81 L1 + #82 L2; default OFF,
     // byte-identical codes when the knobs are unset) ----
 
@@ -977,7 +985,9 @@ public:
     // returns before the fit joins - the caller may run the next ubatch first.
     // Never blocks; while a publish is already fitting, the new rows stay in
     // the precise tail window (joined at the next poll). LLAMA_KVQ_PREFILL_SYNC
-    // in the env routes to prefill_poll (the old blocking path).
+    // in the env routes to prefill_poll (the old blocking path). KVQ_PREFILL_WINDOW
+    // paces the async path: 0 = the sync path, 1 = join the in-flight publish
+    // before each enqueue, >= 2 = the single-flight bail (one publish slot).
     void prefill_poll_async(int32_t seq, int32_t p0, int32_t p1);
 
     // fit mode: the coarse region of the sequence becomes [0, n), n <= n_host

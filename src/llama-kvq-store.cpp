@@ -1216,6 +1216,7 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             p.tier == LLAMA_KVQ_TIER_HOST ? "host" : "vram",
             (long long) pages->n_pages(),
             (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
+    LLAMA_LOG_INFO("kvq: prefill window = %d\n", kvq_test_prefill_window());
     return true;
 }
 
@@ -1686,23 +1687,33 @@ void llama_kvq_store::prefill_poll(int32_t seq, int32_t p0, int32_t p1) {
 // caller never runs them. Until the worker's publish joins, the new rows ride
 // the precise tail window. One publish is in flight at a time: while it fits,
 // the new rows stay precise (the next poll joins it first). LLAMA_KVQ_PREFILL_SYNC
-// in the env restores the old blocking path bit-for-bit.
+// in the env restores the old blocking path bit-for-bit. KVQ_PREFILL_WINDOW
+// paces the window: 0 = the sync path, 1 = join the in-flight publish before
+// each enqueue (bounded wait), >= 2 = the single-flight bail.
 void llama_kvq_store::prefill_poll_async(int32_t seq, int32_t p0, int32_t p1) {
     if (!is_enabled || !ring || seq < 0 || seq >= n_seq()) {
         return;
     }
     static const bool sync_prefill = getenv("LLAMA_KVQ_PREFILL_SYNC") != nullptr;
-    if (sync_prefill) {
+    static const int32_t window    = kvq_test_prefill_window();
+    if (sync_prefill || window == 0) {
         prefill_poll(seq, p0, p1);
         return;
     }
-    // single-flight: re-entry while the worker fits leaves everything precise
-    // (bails before ub_lo/ub_hi change and before any page staging)
-    if (pub_state.load(std::memory_order_acquire) != 0) {
-        if (pub_state.load(std::memory_order_relaxed) == 1) {
-            return;
+    // single-flight: the window is full while a publish fits. window == 1 joins
+    // the oldest first (bounded wait), window >= 2 leaves the rows precise for
+    // the next poll. A finished publish applies / clears before extending.
+    const int32_t st = pub_state.load(std::memory_order_acquire);
+    if (st != 0) {
+        if (st == 1) {
+            if (window <= 1) {
+                join_publish();
+            } else {
+                return;
+            }
+        } else {
+            join_publish();
         }
-        join_publish(); // a finished publish: apply / clear it before extending
     }
     seq_state & q = seqs[seq];
     if (!kvq_test_prefill_publish(is_enabled, ring,

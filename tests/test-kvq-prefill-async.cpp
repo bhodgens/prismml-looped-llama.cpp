@@ -57,6 +57,36 @@ static void test_publish_boundary_arith() {
     CHECK(llama_kvq_store::kvq_test_publish_boundary(0, 32) == 0, "boundary at 0");
     CHECK(llama_kvq_store::kvq_test_publish_boundary(33, 32) == 32, "boundary floors to the chunk");
     CHECK(llama_kvq_store::kvq_test_publish_boundary(64, 32) == 64, "boundary on a chunk edge");
+
+    // leaf-03b additions: the KVQ_PREFILL_WINDOW knob arithmetic (pure cells,
+    // no device). The live bound rows (F6 store cells) need a kvq device; the
+    // socrates bench leaf (03/03) verifies the window live.
+    printf("pure cells: kvq_test_prefill_window (leaf 03b)\n");
+    {
+        // default (unset): 2
+        CHECK(llama_kvq_store::kvq_test_prefill_window() == 2,
+                "window default is 2 when KVQ_PREFILL_WINDOW is unset");
+        // 0 = the fully synchronous path
+        CHECK(setenv("KVQ_PREFILL_WINDOW", "0", 1) == 0
+                && llama_kvq_store::kvq_test_prefill_window() == 0,
+                "window 0 = sync semantics");
+        CHECK(setenv("KVQ_PREFILL_WINDOW", "1", 1) == 0
+                && llama_kvq_store::kvq_test_prefill_window() == 1,
+                "window 1 = join-oldest-then-enqueue");
+        CHECK(setenv("KVQ_PREFILL_WINDOW", "4", 1) == 0
+                && llama_kvq_store::kvq_test_prefill_window() == 4,
+                "window 4 reads through verbatim");
+        // negative clamps to the default, junk parses as 0 (= sync, safe)
+        CHECK(setenv("KVQ_PREFILL_WINDOW", "-3", 1) == 0
+                && llama_kvq_store::kvq_test_prefill_window() == 2,
+                "negative window clamps to the default 2");
+        CHECK(setenv("KVQ_PREFILL_WINDOW", "junk", 1) == 0
+                && llama_kvq_store::kvq_test_prefill_window() == 0,
+                "junk window parses as 0 (sync, fail-safe)");
+        unsetenv("KVQ_PREFILL_WINDOW");
+        CHECK(llama_kvq_store::kvq_test_prefill_window() == 2,
+                "unset again: back to the default 2");
+    }
 }
 
 // --- store cells: the async contract on a real store ------------------------
