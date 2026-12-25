@@ -182,7 +182,7 @@ Output: APPROVED or a list of specific gaps.
 | 02-kvq-stock-gate | COMPLETE | 1 | commit ecda9fc722; adjudicated fix = default T=1 in looped ctor (plan's passes==0 term was dead code); probe: default passes=1, env=2 refusal intact; lora 36/0, mtp 33/0, golden 97/0 |
 | 03/01-async-prefill-publish | COMPLETE | 0 | commit 5961174d79; gate 9/0 + 14/0; single-flight bail before shared-state staging; LLAMA_KVQ_PREFILL_SYNC fallback; call site wired |
 | 03/02-ubatch-pacing | COMPLETE | 0 | commit 957ed290e4; window knob read-once, 0=sync / 1=join-oldest / >=2 single-flight; enable log line; gate 16/0 + 14/0 |
-| 03/03-integration-bench | IN_PROGRESS | 0 | dispatched (wave 4, socrates build86) |
+| 03/03-integration-bench | COMPLETE | 1 | 03i: prefill 334.4 PASS / decode-median 15.4 FAIL -> followup arms: window=1 GATE PASS (prefill 377.8, decode median 43.3); sync control pins the backlog mechanism; addendum in BENCH-VERDICT.txt on socrates |
 | 04-arc-residency-spike | COMPLETE | 0 | commit 3d73b47b0b; design doc 431 lines, citations resolve, SC1 >= 39.6 hard gate, 8 owner decisions |
 
 ## Execution Budgets
@@ -220,12 +220,12 @@ Test leaves: 00T-test-gate.md - dispatched Phase 0, validated in-session.
 
 | # | Feature | Source | Unit tests | E2E tests | Status |
 |---|---------|--------|-----------|-----------|--------|
-| F1 | kvq engages at default depth (no loop env) | C1, R2 | test-kvq-gate (new, 00T) | kvq-ladder Phase-0 sanity | PENDING |
-| F2 | kvq still engages with LLAMA_LOOPED_PASSES=1 | C1 | test-kvq-gate | same | PENDING |
-| F3 | kvq still refuses T>=2 | C1 | test-kvq-gate | proof line grep | PENDING |
-| F4 | converter strips lora families, keeps MTP head + trunk | R1 | converter pytest (in-leaf) | check_head.py + load probe (in-leaf) | PENDING |
-| F5 | prefill_poll_async never blocks caller; sync fallback intact | C2 | test-kvq-prefill-async (00T) | 03/03 bench | PENDING |
-| F6 | pacing window bounds in-flight chunks; old path via env | C3 | test-kvq-prefill-async (00T) | 03/03 bench | PENDING |
+| F1 | kvq engages at default depth (no loop env) | C1, R2 | test-kvq-gate (new, 00T) | kvq-ladder Phase-0 sanity | DONE (gate 14/0; socrates row c: passes=1 without env, 0 refusals) |
+| F2 | kvq still engages with LLAMA_LOOPED_PASSES=1 | C1 | test-kvq-gate | same | DONE (gate green; socrates rows a-g all env=1 engaged) |
+| F3 | kvq still refuses T>=2 | C1 | test-kvq-gate | proof line grep | DONE (gate green; refusal line byte-identical) |
+| F4 | converter strips lora families, keeps MTP head + trunk | R1 | converter pytest (in-leaf) | check_head.py + load probe (in-leaf) | DONE (pytest 20/0; engine load + 24-tok greedy identical; tensor-level: only the 200 lora tensors differ) |
+| F5 | prefill_poll_async never blocks caller; sync fallback intact | C2 | test-kvq-prefill-async (00T) | 03/03 bench | DONE (gate 9/0 -> 16/0; live on socrates, 0 refusals, publish lines present) |
+| F6 | pacing window bounds in-flight chunks; old path via env | C3 | test-kvq-prefill-async (00T) | 03/03 bench | DONE (gate rows green; live: window=1 GATE PASS, window=2/4 + sync control measured) |
 
 Delta log: (none yet)
 
