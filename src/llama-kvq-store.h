@@ -655,12 +655,12 @@ public:
         return std::min(n, n_work);
     }
 
-    // KVQ_PREFILL_WINDOW: the prefill publish pacing window (default 2, 0 = the
+    // KVQ_PREFILL_WINDOW: the prefill publish pacing window (default 1, 0 = the
     // fully synchronous path). Read once by the caller, not per poll.
     static inline int32_t kvq_test_prefill_window() {
         const char * env = getenv("KVQ_PREFILL_WINDOW");
-        int32_t n = env ? (int32_t) atoi(env) : 2;
-        return n < 0 ? 2 : n;
+        int32_t n = env ? (int32_t) atoi(env) : 1;
+        return n < 0 ? 1 : n;
     }
 
     // ---- adaptive bits, fit-loop-only (issues #81 L1 + #82 L2; default OFF,
