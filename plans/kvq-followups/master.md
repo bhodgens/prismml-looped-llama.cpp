@@ -164,8 +164,8 @@ Output: APPROVED or a list of specific gaps.
 | 02-sync-doc-row | COMPLETE | 0 | commit 6d3721e6e3; one row, contract C2 wording |
 | 04/01T-test-gate | COMPLETE | 0 | commit 40e33305a1; RED proof live (5 undefined arc symbols); TESTS_VALIDATED for 02/03; anchor drift: place() :1780, cut_request :1733 |
 | 04/02-graded-placement | COMPLETE | 0 | commit 00834ca140; identity = pure branch; victim pool excludes sinks/trash/q.req; gate 12/0 + siblings green; one §50h fixture repair (band-rule simulation-proven, cell never ran RED) |
-| 04/03-ghost-state | IN_PROGRESS | 0 | dispatched (wave 4) |
-| 04/04-enable-log-and-doc | PENDING | 0 | |
+| 04/03-ghost-state | COMPLETE | 0 | commit d568e0ca3a; fused cut_request update (env-off untouched), denied-admission ghost feed, D6 bar from adaptive classes; determinism double-run proof; 12/0 + 389/0 + 16/0 + 14/0 |
+| 04/04-enable-log-and-doc | IN_PROGRESS | 0 | dispatched (wave 5) |
 | 04/05-bench-gate | PENDING | 0 | |
 
 ## Execution Budgets
