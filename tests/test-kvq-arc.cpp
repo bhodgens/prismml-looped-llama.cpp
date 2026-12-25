@@ -206,8 +206,9 @@ static void test_victim_ranking_lru() {
         bool four_oldest = oslot.size() == 4;
         if (four_oldest) {
             // all 8 evictable slots are free (none of rows 40..47 requested);
-            // oldest four stamps are slots 9, 8, 7, 6
-            four_oldest = oslot[0] == 9 && oslot[1] == 8 && oslot[2] == 7 && oslot[3] == 6;
+            // the core's band rule: the strictly older slots 7, 8, 9 in slot
+            // order, then the youngest band slot 6 (age 14 = the band a)
+            four_oldest = oslot[0] == 7 && oslot[1] == 8 && oslot[2] == 9 && oslot[3] == 6;
         }
         CHECK(four_oldest, "a 4-miss sweep takes the four oldest-stamp slots in order");
     }

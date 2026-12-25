@@ -840,6 +840,49 @@ public:
         }
     }
 
+    // ---- arc v1 (plans/kvq-followups/04-arc-v1): graded placement policy ----
+
+    // chunk-granular ghost/score state (design 4.1). Leaf 02 stub: the fields
+    // the victim ranking and the admission filter read; leaf 03 fills the
+    // counters and the fused h_sel/h_val update.
+    struct kvq_arc_state {
+        std::vector<uint16_t> ghost_hits; // [n_chunk], saturating
+        std::vector<uint16_t> resid_hits; // [n_chunk], saturating
+        std::vector<float>    score_ewma; // [n_chunk]
+        void resize(int32_t n) {
+            ghost_hits.assign((size_t) n, 0);
+            resid_hits.assign((size_t) n, 0);
+            score_ewma.assign((size_t) n, 0.0f);
+        }
+        // stub: leaf 03 replaces with the fused EWMA update
+        void update(int32_t c, float val, bool resident) {
+            if (c < 0 || c >= (int32_t) score_ewma.size()) {
+                return;
+            }
+            if (resident) {
+                resid_hits[(size_t) c] = (uint16_t) std::min<int32_t>(resid_hits[(size_t) c] + 1, 65535);
+            } else {
+                ghost_hits[(size_t) c] = (uint16_t) std::min<int32_t>(ghost_hits[(size_t) c] + 1, 65535);
+            }
+            score_ewma[(size_t) c] = val;
+        }
+    };
+
+    // LLAMA_KVQ_ARC: getenv-presence, read once at store init. Unset ->
+    // today's placement path bit-for-bit.
+    bool arc_enabled() const { return arc_on; }
+
+    // victim ranking (design 4.4): the lowest (score_ewma, now - stamp) slot
+    // among the evictable slots; sinks, the trash slot and q.req rows are
+    // never returned (I1/I2). -1 when no victim exists.
+    int32_t arc_pick_victim(const int32_t * ridx, const uint64_t * req,
+            const uint32_t * slot_stamp, const float * score_chunk,
+            int32_t n_sink, int32_t cap, int32_t n_bmw, uint32_t now, int32_t n_miss) const;
+
+    // admission filter (design 4.3): pass-through while the resident set has
+    // room; on overflow a chunk is denied until its ghost_hits reach 2
+    bool arc_admit(int32_t chunk_idx);
+
     // the tensors hold n_rows coarse rows, table sets of n_chunk_rows rows.
     // layer_ids: the attention layers of the store (the expanded slot sequence,
     // n_slots, under the looped overlay - fork gap G5: the rotation chains are
@@ -1117,6 +1160,11 @@ private:
     int32_t n_sink    = 0;
     int32_t cap_tot   = 0;
     int64_t n_bmw     = 0; // 64-bit words of a row bitmap
+
+    // arc v1: LLAMA_KVQ_ARC read once at init (never per poll)
+    bool arc_on       = false;
+    bool arc_overflow = false; // the placement wiring saw misses exceed the pool
+    kvq_arc_state arc_state;
     int32_t n_rot     = 0; // attention layers through the rotating buffers, 0: each layer its own buffer
     int32_t n_buf     = 0;
     int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
