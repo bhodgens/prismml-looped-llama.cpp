@@ -477,6 +477,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     // arc v1: the kill-switch env, read once (never per poll)
     arc_on = getenv("LLAMA_KVQ_ARC") != nullptr;
     arc_state.resize(n_chunk);
+    arc_cfg = kvq_adaptive_cfg_parse(); // D6: class evidence read once
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
@@ -1776,6 +1777,15 @@ void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t 
     for (int64_t i = 0; i < n_u; ++i) {
         kvq_bit_set(rq, u[i].row);
     }
+    if (arc_on) {
+        // arc v1 fused signal update (design 4.2/D3): fold the cut evidence
+        // into the per-chunk counters here, on the worker thread, no new
+        // pass and no device work. env-off -> the pass above is untouched.
+        const layer_seq & qs = ls(ub_seq[st], l);
+        for (const kvq_cand & c : u) {
+            arc_state.update(c.row/n_crow, c.val, kvq_bit(qs.res.data() + ((size_t) g)*n_bmw, c.row));
+        }
+    }
 }
 
 // arc v1 victim ranking (design 4.4): the lowest (score_ewma, now - stamp)
@@ -1806,11 +1816,18 @@ int32_t llama_kvq_store::arc_pick_victim(const int32_t * ridx, const uint64_t * 
     return best;
 }
 
+// D6: the hysteresis bar per chunk from the existing adaptive-bits position
+// classes (arc_cfg parsed once at init): the sink chunk (class 0) never
+// re-admits on ghost evidence, window/aged admit at >= 2. No new env.
+int32_t llama_kvq_store::arc_ghost_bar(int32_t chunk_idx) const {
+    const int32_t cls = kvq_adaptive_class(chunk_idx, 0, n_chunk, arc_cfg);
+    return cls == 0 ? 65535 : 2;
+}
+
 // arc v1 admission filter (design 4.3): pass-through while the resident set
 // has room; arc_overflow is set by place() when the misses exceed the free
-// pool. On overflow a chunk is denied until its ghost_hits reach 2 (the
-// hysteresis: one cold sweep cannot evict the hot set). Leaf 02 stub: the
-// counters live in arc_state; leaf 03 feeds them from the plan pass.
+// pool. On overflow a chunk is denied until its ghost_hits reach the D6 bar
+// (the hysteresis: one cold sweep cannot evict the hot set)
 bool llama_kvq_store::arc_admit(int32_t chunk_idx) {
     if (!arc_overflow) {
         return true;
@@ -1819,7 +1836,7 @@ bool llama_kvq_store::arc_admit(int32_t chunk_idx) {
     if (c < 0 || c >= (int32_t) arc_state.ghost_hits.size()) {
         return true;
     }
-    return arc_state.ghost_hits[(size_t) c] >= 2;
+    return arc_state.ghost_hits[(size_t) c] >= arc_ghost_bar(c);
 }
 
 // the rows of l.miss (by row, not resident) go to free slots: a slot is free if its row is not in l.req
@@ -1903,15 +1920,23 @@ void llama_kvq_store::place(layer & l, layer_seq & q, int32_t g, uint32_t now) {
     const int64_t n_admit = std::min(n_miss, n_free);
     // admission filter (design 4.3): on overflow only n_admit misses take
     // slots, the rest stay WARM (servable via the coarse codes); arc_admit
-    // denies a chunk until its ghost_hits reach 2 (leaf 03 bumps the denied
-    // ones - the ghost evidence of a denied admission)
+    // denies a chunk until its ghost_hits reach the D6 bar, and each denied
+    // miss bumps its chunk's ghost counter (design 4.3: denied admission IS
+    // ghost evidence - the hysteresis opens after a second denial)
     arc_overflow = n_admit < n_miss;
-    for (int64_t k = 0; k < n_admit; ++k) {
+    int64_t admitted = 0;
+    for (int64_t k = 0; k < n_miss && admitted < n_admit; ++k) {
+        const int32_t c = l.miss[(size_t) k]/n_crow;
+        if (!arc_admit(c)) {
+            arc_state.ghost_bump(c);
+            continue;
+        }
         const int32_t s = arc_pick_victim(q.ridx.data() + o, l.arc_req.data(), ss,
                 arc_state.score_ewma.data(), n_sink, cap, (int32_t) n_bmw, now, 1);
         GGML_ASSERT(s >= 0);
         layer::forget(q, g, s, cap_tot, n_bmw);
         l.assign(q, g, s, l.miss[k], cap_tot, n_bmw);
+        ++admitted;
     }
 }
 

@@ -842,9 +842,9 @@ public:
 
     // ---- arc v1 (plans/kvq-followups/04-arc-v1): graded placement policy ----
 
-    // chunk-granular ghost/score state (design 4.1). Leaf 02 stub: the fields
-    // the victim ranking and the admission filter read; leaf 03 fills the
-    // counters and the fused h_sel/h_val update.
+    // chunk-granular ghost/score state (design 4.1/4.2). Footprint (SC5):
+    // 3 arrays x n_chunk x 2-4 B = 8 B per chunk, host only, allocated at
+    // store init when the arc env is set
     struct kvq_arc_state {
         std::vector<uint16_t> ghost_hits; // [n_chunk], saturating
         std::vector<uint16_t> resid_hits; // [n_chunk], saturating
@@ -854,7 +854,15 @@ public:
             resid_hits.assign((size_t) n, 0);
             score_ewma.assign((size_t) n, 0.0f);
         }
-        // stub: leaf 03 replaces with the fused EWMA update
+        void ghost_bump(int32_t c) {
+            if (c < 0 || c >= (int32_t) ghost_hits.size()) {
+                return;
+            }
+            ghost_hits[(size_t) c] = (uint16_t) std::min<int32_t>(ghost_hits[(size_t) c] + 1, 65535);
+        }
+        // fused signal update (design 4.2): one saturating counter bump per
+        // surfaced row plus an EWMA fold of the row's max readback score
+        // into the owning chunk. alpha = 3/4 via exact *0.25f, no wall clock.
         void update(int32_t c, float val, bool resident) {
             if (c < 0 || c >= (int32_t) score_ewma.size()) {
                 return;
@@ -862,9 +870,9 @@ public:
             if (resident) {
                 resid_hits[(size_t) c] = (uint16_t) std::min<int32_t>(resid_hits[(size_t) c] + 1, 65535);
             } else {
-                ghost_hits[(size_t) c] = (uint16_t) std::min<int32_t>(ghost_hits[(size_t) c] + 1, 65535);
+                ghost_bump(c);
             }
-            score_ewma[(size_t) c] = val;
+            score_ewma[(size_t) c] += (val - score_ewma[(size_t) c]) * 0.25f;
         }
     };
 
@@ -880,8 +888,14 @@ public:
             int32_t n_sink, int32_t cap, int32_t n_bmw, uint32_t now, int32_t n_miss) const;
 
     // admission filter (design 4.3): pass-through while the resident set has
-    // room; on overflow a chunk is denied until its ghost_hits reach 2
+    // room; on overflow a chunk is denied until its ghost_hits reach the
+    // arc_ghost_bar hysteresis
     bool arc_admit(int32_t chunk_idx);
+
+    // D6: the ghost-evidence bar rides the adaptive-bits position classes
+    // (kvq_adaptive_class over the init-parsed cfg, no new env): the sink
+    // chunk never re-admits on ghost evidence, the rest admit at >= 2
+    int32_t arc_ghost_bar(int32_t chunk_idx) const;
 
     // the tensors hold n_rows coarse rows, table sets of n_chunk_rows rows.
     // layer_ids: the attention layers of the store (the expanded slot sequence,
@@ -1165,6 +1179,7 @@ private:
     bool arc_on       = false;
     bool arc_overflow = false; // the placement wiring saw misses exceed the pool
     kvq_arc_state arc_state;
+    kvq_adaptive_cfg arc_cfg; // D6: the class evidence, parsed once at init
     int32_t n_rot     = 0; // attention layers through the rotating buffers, 0: each layer its own buffer
     int32_t n_buf     = 0;
     int32_t up_rep    = 1; // LLAMA_KVQ_UP_REPEAT (test knob): every base upload k times
