@@ -166,7 +166,7 @@ Output: APPROVED or a list of specific gaps.
 | 04/02-graded-placement | COMPLETE | 0 | commit 00834ca140; identity = pure branch; victim pool excludes sinks/trash/q.req; gate 12/0 + siblings green; one §50h fixture repair (band-rule simulation-proven, cell never ran RED) |
 | 04/03-ghost-state | COMPLETE | 0 | commit d568e0ca3a; fused cut_request update (env-off untouched), denied-admission ghost feed, D6 bar from adaptive classes; determinism double-run proof; 12/0 + 389/0 + 16/0 + 14/0 |
 | 04/04-enable-log-and-doc | COMPLETE | 0 | commit b981844da0; arc-on log line after the window line; dial row per C3 verbatim; 12/0 |
-| 04/05-bench-gate | IN_PROGRESS | 0 | dispatched (wave 6, socrates build86) |
+| 04/05-bench-gate | COMPLETE | 2 | run3 CLEAN: ARC-VERDICT PASS - SC1 40.75 >= 39.6; SC2 378.05 vs 377.8; SC4 byte-identical decisions (16416 hits, 0 per-layer diffs, verified by orchestrator); SC3 delta 0 (informational, no tuning). run1 CPU-build invalid, run2 contaminated by orphan chain (killed) |
 
 ## Execution Budgets
 
@@ -202,11 +202,11 @@ Test leaves: 04/01T-test-gate.md. Coverage matrix:
 
 | # | Feature | Source | Unit tests | E2E tests | Status |
 |---|---------|--------|-----------|-----------|--------|
-| F1 | window default = 1 unset; negatives clamp to 1 | C1, R1 | test-kvq-prefill-async (new rows) | enable log line | PENDING |
-| F2 | sync doc row matches actual behavior | C2, R2 | none (doc) | grep | PENDING |
-| F3 | ARC env-off identity (placement decisions identical) | C3, R5 | 04/01T parity cell | socrates SC4 row | PENDING |
-| F4 | ARC env-on: admission filter + victim ranking + invariants | C3, R3 | 04/01T unit cells | socrates SC1/SC2 | PENDING |
-| F5 | no COLD-CODES / COLD-ROWS paths in v1 | R4 | grep (negative scope) | code review | PENDING |
+| F1 | window default = 1 unset; negatives clamp to 1 | C1, R1 | test-kvq-prefill-async (new rows) | enable log line | DONE (gate 16/0 updated rows; run3 enable log shows window = 1) |
+| F2 | sync doc row matches actual behavior | C2, R2 | none (doc) | grep | DONE (6d3721e6e3) |
+| F3 | ARC env-off identity (placement decisions identical) | C3, R5 | 04/01T parity cell | socrates SC4 row | DONE (run3: 16416 copy-hit lines identical, 0 per-layer/kind diffs, zero arc lines env-off) |
+| F4 | ARC env-on: admission filter + victim ranking + invariants | C3, R3 | 04/01T unit cells | socrates SC1/SC2 | DONE (run3: SC1 40.75 >= 39.6 PASS; SC2 378.05 vs 377.8 PASS) |
+| F5 | no COLD-CODES / COLD-ROWS paths in v1 | R4 | grep (negative scope) | code review | DONE (grep 0 hits) |
 
 Delta log: (none yet)
 
