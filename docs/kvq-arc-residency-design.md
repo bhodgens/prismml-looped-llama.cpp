@@ -95,7 +95,7 @@ on the device (src/llama-kvq-store.cpp:2341-2344 comment, 2496-2502).
   src/llama-kvq-store.cpp:2347+). `join_publish` applies or clears the result
   on the decode thread (src/llama-kvq-store.cpp:2537-2551); `set_n_coarse`
   joins before rolling back (src/llama-kvq-store.cpp:1270).
-- Branch 03 paces this with `KVQ_PREFILL_WINDOW=<N>` (default 2, 0 = the old
+- Branch 03 paces this with `KVQ_PREFILL_WINDOW=<N>` (default 1, 0 = the old
   synchronous join-before-return behavior; `LLAMA_KVQ_PREFILL_SYNC=1` takes
   precedence) (plans/kvq-no-loop/master.md:87-93; plans/kvq-no-loop/03/02-ubatch-pacing.md:31-35).
 
@@ -204,7 +204,7 @@ Nothing removes a capability: pf cap, lead, bits, tiles all keep working; a
   exactly as `set_n_coarse` already does (src/llama-kvq-store.cpp:1270), and
   honors `pub_state == 1` by deferring (the same defer the poll does,
   src/llama-kvq-store.cpp:2266-2271). The branch-03 window knob
-  (`KVQ_PREFILL_WINDOW`, default 2) bounds how many publishes can be in
+  (`KVQ_PREFILL_WINDOW`, default 1) bounds how many publishes can be in
   flight; the cold path joins at most that many, bounded.
 - I5: codes stay a pure function of cache contents (the determinism contract
   of the adaptive fitter, src/llama-kvq-store.cpp:2341-2344): residency
@@ -306,7 +306,7 @@ for chunk c in published chunks, oldest publish first:
             // recovery = re-prefill those positions via the branch-03 path
 ```
 
-Bounds: at most `KVQ_PREFILL_WINDOW` (default 2) publishes can be in flight
+Bounds: at most `KVQ_PREFILL_WINDOW` (default 1) publishes can be in flight
 (plans/kvq-no-loop/master.md:87-93); the cold sweeper joins before touching
 any page the sweeper's snapshot lists, so it can never race a fit unit
 reading `rows_ptr` (src/llama-kvq-store.cpp:2367). Sweeper cadence is a dial,
@@ -328,7 +328,7 @@ branch 03) - it does NOT invent a new fetch mechanism.
   already serialize on `join_publish` (src/llama-kvq-store.cpp:1270, 2537).
 - The window knob is respected, not changed: I4 defers cold actions behind
   in-flight publishes, and the in-flight count is bounded by
-  `KVQ_PREFILL_WINDOW` (default 2, 0 = sync). The design reads the knob once
+  `KVQ_PREFILL_WINDOW` (default 1, 0 = sync). The design reads the knob once
   at store init like every other kvq env (the env read pattern,
   src/llama-kvq-store.h:644-650 class of knobs).
 - Prefill scan resistance is the concrete win: a long prefill publishes many

@@ -163,6 +163,7 @@ struct llama_kvq_store::layer {
     std::vector<uint8_t> free_age; // their age in requests, 255 for 255 and more and for empty slots
     std::vector<int32_t> pick;     // the free slots that take the missing rows
     std::vector<kvq_cand> cand;    // cut: the union with the max score of each row
+    std::vector<uint64_t> arc_req; // arc v1: victim-exclusion scratch, one head
 
     // pinned host buffers
     int32_t * h_sel   = nullptr; // selection readback
@@ -473,6 +474,10 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         }
     }
     n_chunk   = (n_rows + n_chunk_rows - 1)/n_chunk_rows;
+    // arc v1: the kill-switch env, read once (never per poll)
+    arc_on = getenv("LLAMA_KVQ_ARC") != nullptr;
+    arc_state.resize(n_chunk);
+    arc_cfg = kvq_adaptive_cfg_parse(); // D6: class evidence read once
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
     nwv_row   = nwv + 1; // the per-row f16 gain word
@@ -1217,6 +1222,9 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             (long long) pages->n_pages(),
             (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
     LLAMA_LOG_INFO("kvq: prefill window = %d\n", kvq_test_prefill_window());
+    if (arc_enabled()) {
+        LLAMA_LOG_INFO("kvq: arc graded residency enabled\n");
+    }
     return true;
 }
 
@@ -1772,6 +1780,66 @@ void llama_kvq_store::cut_request(layer & l, layer_seq & q, int32_t st, int32_t 
     for (int64_t i = 0; i < n_u; ++i) {
         kvq_bit_set(rq, u[i].row);
     }
+    if (arc_on) {
+        // arc v1 fused signal update (design 4.2/D3): fold the cut evidence
+        // into the per-chunk counters here, on the worker thread, no new
+        // pass and no device work. env-off -> the pass above is untouched.
+        const layer_seq & qs = ls(ub_seq[st], l);
+        for (const kvq_cand & c : u) {
+            arc_state.update(c.row/n_crow, c.val, kvq_bit(qs.res.data() + ((size_t) g)*n_bmw, c.row));
+        }
+    }
+}
+
+// arc v1 victim ranking (design 4.4): the lowest (score_ewma, now - stamp)
+// slot among the evictable slots; sinks and the trash slot are outside the
+// pool by construction, a q.req row is skipped explicitly (I1/I2). Returns
+// -1 when no evictable slot exists.
+int32_t llama_kvq_store::arc_pick_victim(const int32_t * ridx, const uint64_t * req,
+        const uint32_t * slot_stamp, const float * score_chunk,
+        int32_t n_sink, int32_t cap, int32_t n_bmw, uint32_t now, int32_t n_miss) const {
+    (void) n_miss; // one victim per call; the caller loops
+    (void) n_bmw;  // the bitmap words: req rows are tested directly
+    int32_t best      = -1;
+    float   best_s    = 0.0f;
+    uint32_t best_age = 0;
+    for (int32_t s = n_sink; s < n_sink + cap; ++s) {
+        const int32_t row = ridx[s];
+        if (row < 0 || kvq_bit(req, std::max(row, 0))) {
+            continue; // empty or requested this ubatch: never a victim (I2)
+        }
+        const float    score = score_chunk[row/n_crow];
+        const uint32_t age   = now - slot_stamp[s];
+        if (best < 0 || score < best_s || (score == best_s && age > best_age)) {
+            best      = s;
+            best_s    = score;
+            best_age  = age;
+        }
+    }
+    return best;
+}
+
+// D6: the hysteresis bar per chunk from the existing adaptive-bits position
+// classes (arc_cfg parsed once at init): the sink chunk (class 0) never
+// re-admits on ghost evidence, window/aged admit at >= 2. No new env.
+int32_t llama_kvq_store::arc_ghost_bar(int32_t chunk_idx) const {
+    const int32_t cls = kvq_adaptive_class(chunk_idx, 0, n_chunk, arc_cfg);
+    return cls == 0 ? 65535 : 2;
+}
+
+// arc v1 admission filter (design 4.3): pass-through while the resident set
+// has room; arc_overflow is set by place() when the misses exceed the free
+// pool. On overflow a chunk is denied until its ghost_hits reach the D6 bar
+// (the hysteresis: one cold sweep cannot evict the hot set)
+bool llama_kvq_store::arc_admit(int32_t chunk_idx) {
+    if (!arc_overflow) {
+        return true;
+    }
+    const int32_t c = chunk_idx;
+    if (c < 0 || c >= (int32_t) arc_state.ghost_hits.size()) {
+        return true;
+    }
+    return arc_state.ghost_hits[(size_t) c] >= arc_ghost_bar(c);
 }
 
 // the rows of l.miss (by row, not resident) go to free slots: a slot is free if its row is not in l.req
@@ -1781,53 +1849,97 @@ void llama_kvq_store::place(layer & l, layer_seq & q, int32_t g, uint32_t now) {
     uint64_t * rq = q.req.data() + g*n_bmw;
     const size_t o = (size_t) g*cap_tot;
 
-    l.free_s.resize(cap + 1);
-    l.free_age.resize(cap + 1);
-    int32_t  * fs = l.free_s.data();
-    uint8_t  * fa = l.free_age.data();
+    if (!arc_enabled()) {
+        // identity (CB2): the env-off path is exactly today's placement
+        l.free_s.resize(cap + 1);
+        l.free_age.resize(cap + 1);
+        int32_t  * fs = l.free_s.data();
+        uint8_t  * fa = l.free_age.data();
+        uint32_t * ss = q.slot_stamp.data() + o;
+        int64_t    nf = 0;
+        for (int32_t s = n_sink; s < n_sink + cap; ++s) {
+            const int32_t  row = q.ridx[o + s];
+            const bool     in  = (row >= 0) & kvq_bit(rq, std::max(row, 0));
+            const uint32_t st  = ss[s];
+            ss[s]  = in ? now : st;
+            fs[nf] = s;
+            fa[nf] = row < 0 ? 255 : (uint8_t) std::min<uint32_t>(255, now - st);
+            nf += !in;
+        }
+        std::fill(rq, rq + n_bmw, 0);
+
+        const int64_t n_miss = (int64_t) l.miss.size();
+        GGML_ASSERT(nf >= n_miss);
+        if (n_miss == 0) {
+            return;
+        }
+        // the age a of the youngest free slot that is taken
+        int64_t hist[256] = { 0 };
+        for (int64_t j = 0; j < nf; ++j) {
+            hist[fa[j]]++;
+        }
+        int     a     = 255;
+        int64_t n_old = 0;
+        while (n_old + hist[a] < n_miss) {
+            n_old += hist[a--];
+        }
+        // the free slots older than a, then the first ones of age a, each in slot order
+        l.pick.resize(cap + 1);
+        int32_t * pk = l.pick.data();
+        int64_t   np = 0;
+        for (int64_t j = 0; j < nf; ++j) {
+            pk[np] = fs[j];
+            np += fa[j] > a;
+        }
+        for (int64_t j = 0; j < nf; ++j) {
+            pk[np] = fs[j];
+            np += (fa[j] == a) & (np < n_miss);
+        }
+        GGML_ASSERT(np == n_miss);
+        for (int64_t k = 0; k < n_miss; ++k) {
+            l.assign(q, g, pk[k], l.miss[k], cap_tot, n_bmw);
+        }
+        return;
+    }
+
+    // arc v1 (design 4.4): stamps of the req-resident rows refresh as today,
+    // then each miss evicts the lowest (score, LRU) evictable slot. Sinks and
+    // the trash slot are outside the pool by the slot bounds, a q.req row is
+    // skipped inside arc_pick_victim (I1/I2). Scores ride arc_state (leaf 03
+    // feeds the EWMA; zero scores reduce the ranking to pure LRU).
+    l.arc_req.assign((size_t) n_bmw, 0);
+    std::copy(rq, rq + n_bmw, l.arc_req.data());
     uint32_t * ss = q.slot_stamp.data() + o;
-    int64_t    nf = 0;
+    int64_t  n_free = 0;
     for (int32_t s = n_sink; s < n_sink + cap; ++s) {
-        const int32_t  row = q.ridx[o + s];
-        const bool     in  = (row >= 0) & kvq_bit(rq, std::max(row, 0));
-        const uint32_t st  = ss[s];
-        ss[s]  = in ? now : st;
-        fs[nf] = s;
-        fa[nf] = row < 0 ? 255 : (uint8_t) std::min<uint32_t>(255, now - st);
-        nf += !in;
+        const int32_t row = q.ridx[o + s];
+        const bool    in  = (row >= 0) & kvq_bit(rq, std::max(row, 0));
+        ss[s] = in ? now : ss[s];
+        n_free += !in;
     }
     std::fill(rq, rq + n_bmw, 0);
 
     const int64_t n_miss = (int64_t) l.miss.size();
-    GGML_ASSERT(nf >= n_miss);
-    if (n_miss == 0) {
-        return;
-    }
-    // the age a of the youngest free slot that is taken
-    int64_t hist[256] = { 0 };
-    for (int64_t j = 0; j < nf; ++j) {
-        hist[fa[j]]++;
-    }
-    int     a     = 255;
-    int64_t n_old = 0;
-    while (n_old + hist[a] < n_miss) {
-        n_old += hist[a--];
-    }
-    // the free slots older than a, then the first ones of age a, each in slot order
-    l.pick.resize(cap + 1);
-    int32_t * pk = l.pick.data();
-    int64_t   np = 0;
-    for (int64_t j = 0; j < nf; ++j) {
-        pk[np] = fs[j];
-        np += fa[j] > a;
-    }
-    for (int64_t j = 0; j < nf; ++j) {
-        pk[np] = fs[j];
-        np += (fa[j] == a) & (np < n_miss);
-    }
-    GGML_ASSERT(np == n_miss);
-    for (int64_t k = 0; k < n_miss; ++k) {
-        l.assign(q, g, pk[k], l.miss[k], cap_tot, n_bmw);
+    const int64_t n_admit = std::min(n_miss, n_free);
+    // admission filter (design 4.3): on overflow only n_admit misses take
+    // slots, the rest stay WARM (servable via the coarse codes); arc_admit
+    // denies a chunk until its ghost_hits reach the D6 bar, and each denied
+    // miss bumps its chunk's ghost counter (design 4.3: denied admission IS
+    // ghost evidence - the hysteresis opens after a second denial)
+    arc_overflow = n_admit < n_miss;
+    int64_t admitted = 0;
+    for (int64_t k = 0; k < n_miss && admitted < n_admit; ++k) {
+        const int32_t c = l.miss[(size_t) k]/n_crow;
+        if (!arc_admit(c)) {
+            arc_state.ghost_bump(c);
+            continue;
+        }
+        const int32_t s = arc_pick_victim(q.ridx.data() + o, l.arc_req.data(), ss,
+                arc_state.score_ewma.data(), n_sink, cap, (int32_t) n_bmw, now, 1);
+        GGML_ASSERT(s >= 0);
+        layer::forget(q, g, s, cap_tot, n_bmw);
+        l.assign(q, g, s, l.miss[k], cap_tot, n_bmw);
+        ++admitted;
     }
 }
 

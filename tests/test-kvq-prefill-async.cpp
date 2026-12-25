@@ -4,7 +4,7 @@
 //   F5: prefill_poll_async(seq, p0, p1) enqueues on the worker and returns
 //       before the publish joins; the sync fallback (LLAMA_KVQ_PREFILL_SYNC=1)
 //       keeps prefill_poll's exact semantics
-//   F6: KVQ_PREFILL_WINDOW=<N> bounds the in-flight publish count (default 2,
+//   F6: KVQ_PREFILL_WINDOW=<N> bounds the in-flight publish count (default 1,
 //       0 = the old fully synchronous path)
 // RED state: the async symbol does not exist yet, so this file must fail at
 // BUILD/LINK (undefined prefill_poll_async), not at assert time.
@@ -63,9 +63,9 @@ static void test_publish_boundary_arith() {
     // socrates bench leaf (03/03) verifies the window live.
     printf("pure cells: kvq_test_prefill_window (leaf 03b)\n");
     {
-        // default (unset): 2
-        CHECK(llama_kvq_store::kvq_test_prefill_window() == 2,
-                "window default is 2 when KVQ_PREFILL_WINDOW is unset");
+        // default (unset): 1
+        CHECK(llama_kvq_store::kvq_test_prefill_window() == 1,
+                "window default is 1 when KVQ_PREFILL_WINDOW is unset");
         // 0 = the fully synchronous path
         CHECK(setenv("KVQ_PREFILL_WINDOW", "0", 1) == 0
                 && llama_kvq_store::kvq_test_prefill_window() == 0,
@@ -78,14 +78,14 @@ static void test_publish_boundary_arith() {
                 "window 4 reads through verbatim");
         // negative clamps to the default, junk parses as 0 (= sync, safe)
         CHECK(setenv("KVQ_PREFILL_WINDOW", "-3", 1) == 0
-                && llama_kvq_store::kvq_test_prefill_window() == 2,
-                "negative window clamps to the default 2");
+                && llama_kvq_store::kvq_test_prefill_window() == 1,
+                "negative window clamps to the default 1");
         CHECK(setenv("KVQ_PREFILL_WINDOW", "junk", 1) == 0
                 && llama_kvq_store::kvq_test_prefill_window() == 0,
                 "junk window parses as 0 (sync, fail-safe)");
         unsetenv("KVQ_PREFILL_WINDOW");
-        CHECK(llama_kvq_store::kvq_test_prefill_window() == 2,
-                "unset again: back to the default 2");
+        CHECK(llama_kvq_store::kvq_test_prefill_window() == 1,
+                "unset again: back to the default 1");
     }
 }
 
