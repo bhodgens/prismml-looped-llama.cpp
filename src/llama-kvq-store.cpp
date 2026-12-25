@@ -1222,6 +1222,9 @@ bool llama_kvq_store::enable(const llama_kvq_params & p0, const llama_kv_cache &
             (long long) pages->n_pages(),
             (long long) ((n_pg*page_b + mir_b + stag_b)/1048576));
     LLAMA_LOG_INFO("kvq: prefill window = %d\n", kvq_test_prefill_window());
+    if (arc_enabled()) {
+        LLAMA_LOG_INFO("kvq: arc graded residency enabled\n");
+    }
     return true;
 }
 
