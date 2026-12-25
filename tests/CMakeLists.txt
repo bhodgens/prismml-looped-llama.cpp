@@ -684,6 +684,16 @@ llama_build_and_test(test-kvq-prefill-async.cpp
     LABEL kvq LINK llama)
 target_include_directories(test-kvq-prefill-async PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# kvq arc v1 test gate (plans/kvq-followups/04-arc-v1 leaf 01T). Encodes CB1
+# (arc_enabled / kvq_arc_state / arc_pick_victim / arc_admit) and CB2 (env-off
+# identity) before the implementation exists; RED at link until leaf 02/03 land
+# the arc symbols. The pure kvq_test_place_rows cells (identity parity on the
+# shared LRU core, the pure-LRU tie rule) run CPU-only, the store cells skip
+# with an explicit marker on a host without a kvq-capable device.
+llama_build_and_test(test-kvq-arc.cpp
+    LABEL kvq LINK llama)
+target_include_directories(test-kvq-arc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 # kvq leaf 00T test gate (plans/kvq/). Leaf 01 landed the real headers, so
 # KVQ_API_AVAILABLE flips and the stub TU compiles away; the codec symbols
 # come from the production TU (src/llama-kvq-codec.cpp, CA-4 orchestrator
