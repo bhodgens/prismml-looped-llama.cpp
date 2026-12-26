@@ -144,9 +144,9 @@ unconditionally at detach like the existing kvq enable lines).
 
 | Child | Status | Iterations | Review Notes |
 |-------|--------|------------|-------------|
-| 00T-test-gate | PENDING | 0 | |
-| 01-arc-stats | PENDING | 0 | |
-| 02-bench-overflow-ladder | PENDING | 0 | |
+| 00T-test-gate | COMPLETE | 0 | commit 6eb4f314e6; compile-stage RED proven (missing type/members); T6/T7/T8 appended, existing cells byte-identical |
+| 01-arc-stats | COMPLETE | 0 | commit 19d613e9e7; gate 20/0; conservation exact by construction; summary line at destructor (driver greps shutdown); :139 counters correctly rejected as numerator source |
+| 02-bench-overflow-ladder | IN_PROGRESS | 0 | dispatched (wave 3, socrates) |
 
 ## Execution Budgets
 
