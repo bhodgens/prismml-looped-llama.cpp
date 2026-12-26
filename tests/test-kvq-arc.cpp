@@ -260,6 +260,73 @@ static void touch_arc_surface(llama_kvq_store & st) {
     arc.update(3, 0.5f, admit);
 }
 
+// --- SC3 gate cells (plans/kvq-arc-sc3/00T-test-gate.md) --------------------
+//
+// C1 pins the kvq_arc_stats struct, the arc_stats() accessor and the
+// kvq_test_arc_stats_accum CPU helper; C2 pins the normative hit-rate formula
+// hit_rate = (req_rows - miss_rows) / req_rows. RED at link until leaf 01
+// lands the symbols in src/llama-kvq-store.h/.cpp.
+
+// T6: accum arithmetic - two partial stat blocks sum exactly, integer math
+static void test_stats_accum_arith() {
+    llama_kvq_store::kvq_arc_stats a;
+    a.pf_fires = 10; a.pf_rows = 100;
+    a.req_rows = 600; a.miss_rows = 360;
+    a.admitted = 7; a.denied = 3; a.ghost_bumps = 5;
+    llama_kvq_store::kvq_arc_stats b;
+    b.pf_fires = 1; b.pf_rows = 11;
+    b.req_rows = 400; b.miss_rows = 240;
+    b.admitted = 2; b.denied = 9; b.ghost_bumps = 4;
+    const llama_kvq_store::kvq_arc_stats s = llama_kvq_store::kvq_test_arc_stats_accum(a, b);
+    CHECK(s.pf_fires == 11 && s.pf_rows == 111, "T6 accum: pf fields sum exactly");
+    CHECK(s.req_rows == 1000 && s.miss_rows == 600, "T6 accum: req/miss rows sum exactly");
+    CHECK(s.admitted == 9 && s.denied == 12, "T6 accum: admission outcomes sum exactly");
+    CHECK(s.ghost_bumps == 9, "T6 accum: ghost bumps sum exactly");
+}
+
+// T7: the normative hit-rate formula, hand-checked values
+// arm A accumulates two partials to req=1000 miss=600 -> 0.4
+// arm B is req=8000 miss=2000 -> 0.75; the SC3 multiple is a ratio of rates
+static void test_hit_rate_formula() {
+    llama_kvq_store::kvq_arc_stats p1;
+    p1.req_rows = 600; p1.miss_rows = 360;
+    llama_kvq_store::kvq_arc_stats p2;
+    p2.req_rows = 400; p2.miss_rows = 240;
+    const llama_kvq_store::kvq_arc_stats arm_a = llama_kvq_store::kvq_test_arc_stats_accum(p1, p2);
+    const float hr_a = (arm_a.req_rows - arm_a.miss_rows) / (float)arm_a.req_rows;
+    CHECK(hr_a > 0.4f - 1e-6f && hr_a < 0.4f + 1e-6f, "T7 hit-rate: (1000-600)/1000 == 0.4");
+
+    llama_kvq_store::kvq_arc_stats arm_b;
+    arm_b.req_rows = 8000; arm_b.miss_rows = 2000;
+    const float hr_b = (arm_b.req_rows - arm_b.miss_rows) / (float)arm_b.req_rows;
+    CHECK(hr_b > 0.75f - 1e-6f && hr_b < 0.75f + 1e-6f, "T7 hit-rate: (8000-2000)/8000 == 0.75");
+
+    llama_kvq_store::kvq_arc_stats off;
+    off.req_rows = 1000; off.miss_rows = 800;
+    const float hr_off = (off.req_rows - off.miss_rows) / (float)off.req_rows;
+    CHECK(hr_off > 0.2f - 1e-6f && hr_off < 0.2f + 1e-6f, "T7 hit-rate: (1000-800)/1000 == 0.2");
+    const float multiple = hr_a / hr_off;
+    CHECK(multiple > 2.0f - 1e-6f && multiple < 2.0f + 1e-6f, "T7 hit-rate: ratio of rates 0.4/0.2 == 2.0");
+}
+
+// T8: the arc_stats() accessor is the C1 surface the summary log line reads;
+// the arc-on-only print contract is pinned at the symbol level here (the
+// print itself lands in leaf 01 at its chosen site)
+static void touch_stats_surface(llama_kvq_store & st) {
+    // never executed on this RED build: the declarations alone must exist
+    if (getenv("LLAMA_KVQ_GATE_UNREACHABLE") == nullptr) {
+        return;
+    }
+    const llama_kvq_store::kvq_arc_stats & s = st.arc_stats();
+    if (s.denied > 0) {
+        printf("kvq: arc stats pf=%lld/%lld miss=%lld/%lld adm=%lld/%lld ghost=%lld\n",
+               (long long)s.pf_fires, (long long)s.pf_rows,
+               (long long)s.miss_rows, (long long)s.req_rows,
+               (long long)s.admitted, (long long)s.denied,
+               (long long)s.ghost_bumps);
+    }
+}
+
 static bool dev_is_kvq_capable() {
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     return dev != nullptr && ggml_backend_dev_supports_kvq_attn(dev);
@@ -270,6 +337,11 @@ int main() {
 
     test_identity_parity();
     test_victim_ranking_lru();
+
+    // SC3 pure cells (CPU-only, leaf 01 lands the symbols; the cells above
+    // keep the file RED until then)
+    test_stats_accum_arith();
+    test_hit_rate_formula();
 
     printf("negative scope (F5): v1 ships NO cold-path symbols; reviewer greps\n");
     printf("  cold_codes|COLD_CODES|cold_rows|COLD_ROWS|re_prefill in src/ (expect zero hits)\n");
@@ -287,6 +359,7 @@ int main() {
     llama_kvq_store * st = nullptr;
     if (st != nullptr) {
         touch_arc_surface(*st);
+        touch_stats_surface(*st);
     }
     printf("store cells land with leaf 02/03; the arc symbol surface above is the RED proof\n");
 
