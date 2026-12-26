@@ -878,7 +878,24 @@ public:
 
     // LLAMA_KVQ_ARC: getenv-presence, read once at store init. Unset ->
     // today's placement path bit-for-bit.
+    // SC3 stats surface (plans/kvq-arc-sc3): per-store aggregate counters for
+    // the hit-rate formula hit_rate = (req_rows - miss_rows) / req_rows.
+    // Zero-init; reset at enable(); counters move only under arc_on.
+    struct kvq_arc_stats {
+        int64_t pf_fires;
+        int64_t pf_rows;
+        int64_t req_rows;
+        int64_t miss_rows;
+        int64_t admitted;
+        int64_t denied;
+        int64_t ghost_bumps;
+    };
+
     bool arc_enabled() const { return arc_on; }
+
+    const kvq_arc_stats & arc_stats() const { return arc_stats_m; }
+
+    static kvq_arc_stats kvq_test_arc_stats_accum(const kvq_arc_stats & a, const kvq_arc_stats & b);
 
     // victim ranking (design 4.4): the lowest (score_ewma, now - stamp) slot
     // among the evictable slots; sinks, the trash slot and q.req rows are
@@ -1179,6 +1196,7 @@ private:
     bool arc_on       = false;
     bool arc_overflow = false; // the placement wiring saw misses exceed the pool
     kvq_arc_state arc_state;
+    kvq_arc_stats arc_stats_m = {}; // SC3 aggregate, reset at enable()
     kvq_adaptive_cfg arc_cfg; // D6: the class evidence, parsed once at init
     int32_t n_rot     = 0; // attention layers through the rotating buffers, 0: each layer its own buffer
     int32_t n_buf     = 0;
