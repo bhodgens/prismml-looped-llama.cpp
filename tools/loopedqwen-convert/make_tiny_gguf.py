@@ -37,7 +37,7 @@ N_HEAD = 8
 N_HEAD_KV = 2
 N_FF = 128
 VOCAB = 128
-CTX = 64
+CTX = int(__import__("os").environ.get("LOOPED_TINY_CTX", "64"))
 N_EMBD_HEAD = 8         # attention head dim (q/k); q width = head*2 per q gate
 FULL_ATTN_INTERVAL = 4  # layers 3 and 7 are full attention
 SSM_D_STATE = 16        # head dim for GDN; CUDA dispatch covers S_v in {16,32,64,128} (issue #29)

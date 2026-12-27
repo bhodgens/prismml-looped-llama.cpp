@@ -519,9 +519,35 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_sect(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    // sparse-prefill seam (plans/sparse-prefill leaf 05): with the flag on and
+    // a deep enough cache, the FA node takes the key-norm proxy selection mask
+    // + n_kv_max so the backend gathers only the selected cells. Flag off or a
+    // shallow cache -> {nullptr, 0} -> today's exact graph.
+    ggml_tensor * kq_mask_sparse = nullptr;
+    int64_t sparse_n_kv_max = 0;
+    if (cparams.flash_attn && inp->mctx) {
+        const auto * mctx_kv = static_cast<const llama_kv_cache_context *>(inp->mctx);
+        ggml_tensor * k_cache_view = mctx_kv->get_k(ctx0, il);
+        if (k_cache_view && k_cache_view->ne[2] >= 4096) {
+            const auto sel = looped_sparse_build_mask(ctx0, k_cache_view, n_tokens);
+            if (sel.mask && sel.n_kv_max > 0) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LLAMA_LOG_INFO("%s: sparse-prefill engaged (layer %d): n_kv_max = %d of n_kv = %d cells\n",
+                            __func__, il, (int) sel.n_kv_max, (int) k_cache_view->ne[2]);
+                }
+                kq_mask_sparse = sel.mask;
+                sparse_n_kv_max = sel.n_kv_max;
+                ggml_build_forward_expand(gf, sel.mask);
+            }
+        }
+    }
+
     cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+                Qcur, Kcur, Vcur, kq_mask_sparse, nullptr, nullptr, kq_scale, il,
+                nullptr, sparse_n_kv_max);
     cb(cur, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);

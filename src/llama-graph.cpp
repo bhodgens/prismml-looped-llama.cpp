@@ -4215,7 +4215,8 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il,
-            ggml_tensor * wo_s) const {
+            ggml_tensor * wo_s,
+            int64_t n_kv_max_hint) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -4271,7 +4272,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto * pm = inp->get_posmask();
     const bool pm_ok = pm && kq_b == nullptr;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, nullptr, kq_b, nullptr, sinks, v_mla, n_kv_max_hint, kq_scale, il,
             pm_ok ? pm->get_kpos() : nullptr, pm_ok ? pm->get_qpos() : nullptr, pm ? pm->n_window : 0,
             pm ? pm->dev : nullptr);
     cb(cur, "kqv_out", il);

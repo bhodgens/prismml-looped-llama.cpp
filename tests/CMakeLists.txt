@@ -620,6 +620,22 @@ if (Python3_Interpreter_FOUND)
         DEPENDS test-looped-golden looped-lora-fixtures
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM)
+
+    # plans/sparse-prefill leaf 05: flag-off identity + flag-on engagement for
+    # the key-norm proxy sparse prefill. Needs the 8192-context looped fixture
+    # (the sparse seam gates on n_kv >= 4096); drives the llama API directly.
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/big-looped.gguf"
+        COMMAND ${CMAKE_COMMAND} -E env LOOPED_TINY_CTX=8192
+            Python3::Interpreter "${TINYGEN}" --flavor looped
+            --out "${CMAKE_CURRENT_BINARY_DIR}/big-looped.gguf"
+        DEPENDS "${TINYGEN}"
+        VERBATIM)
+    llama_build_and_test(test-looped-sparse-smoke.cpp LABEL behavior ARGS
+        "${CMAKE_CURRENT_BINARY_DIR}/big-looped.gguf" "4200")
+    add_dependencies(test-looped-sparse-smoke looped-lora-fixtures)
+    set_tests_properties(test-looped-sparse-smoke PROPERTIES
+        ENVIRONMENT "LLAMA_Q35_SPARSE_PREFILL=")
 endif()
 
 # posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
