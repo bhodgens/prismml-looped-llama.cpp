@@ -146,7 +146,7 @@ unconditionally at detach like the existing kvq enable lines).
 |-------|--------|------------|-------------|
 | 00T-test-gate | COMPLETE | 0 | commit 6eb4f314e6; compile-stage RED proven (missing type/members); T6/T7/T8 appended, existing cells byte-identical |
 | 01-arc-stats | COMPLETE | 0 | commit 19d613e9e7; gate 20/0; conservation exact by construction; summary line at destructor (driver greps shutdown); :139 counters correctly rejected as numerator source |
-| 02-bench-overflow-ladder | IN_PROGRESS | 0 | dispatched (wave 3, socrates) |
+| 02-bench-overflow-ladder | COMPLETE | 0 | run CLEAN: SC3-VERDICT STOPPED-WITH-EVIDENCE - denied=0 at ALL caps (stats line zeros, arc_on cells); root cause: KIND_PREFETCH anchors never emit in ring mode (stat_pf_placed=0 everywhere, decode graphs reused from n_coarse=0), so place() arc branch unreachable - cap alone cannot create overflow. SC4' PASS, SC1' parity PASS at 8192/512/256 (+128 noise). Redesign question to owner: re-arm decode graphs post-publish / feed place() from publish boundary / re-scope SC3 |
 
 ## Execution Budgets
 
