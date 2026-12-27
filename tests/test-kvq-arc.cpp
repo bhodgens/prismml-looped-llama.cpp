@@ -327,6 +327,42 @@ static void touch_stats_surface(llama_kvq_store & st) {
     }
 }
 
+// --- PF re-arm gate cells (plans/kvq-pf-rearm/00T-test-gate.md) --------------
+//
+// C1 pins the LLAMA_KVQ_PF_REARM knob helper (env presence, the
+// kvq_test_prefill_window pattern) and the 0->>0 transition helper: the
+// re-arm bump fires ONCE per session, only on the 0 -> >0 edge of n_coarse,
+// never per publish. RED at compile until leaf 01 lands the symbols in
+// src/llama-kvq-store.h/.cpp.
+
+// T9: knob presence - unset -> false, set -> true (presence, not value)
+static void test_pf_rearm_knob() {
+    unsetenv("LLAMA_KVQ_PF_REARM");
+    CHECK(!llama_kvq_store::kvq_test_pf_rearm(), "T9 knob: LLAMA_KVQ_PF_REARM unset -> false");
+    setenv("LLAMA_KVQ_PF_REARM", "1", 1);
+    CHECK(llama_kvq_store::kvq_test_pf_rearm(), "T9 knob: LLAMA_KVQ_PF_REARM set -> true");
+    unsetenv("LLAMA_KVQ_PF_REARM");
+}
+
+// T10: transition edge table, hand-checked - the bump fires once per
+// session, only on the 0 -> >0 edge; growth and the 0 -> 0 no-op are false
+static void test_pf_rearm_transition() {
+    CHECK(llama_kvq_store::kvq_test_pf_rearm_transition(0, 8192), "T10 transition: (0, 8192) fires");
+    CHECK(!llama_kvq_store::kvq_test_pf_rearm_transition(5, 8192), "T10 transition: (5, 8192) no re-fire");
+    CHECK(!llama_kvq_store::kvq_test_pf_rearm_transition(0, 0), "T10 transition: (0, 0) no bump");
+    CHECK(!llama_kvq_store::kvq_test_pf_rearm_transition(8192, 16384), "T10 transition: (8192, 16384) growth is not re-arm");
+}
+
+// touch: pins the helper surface plus the pf_rearm_on member path (the
+// member wiring itself is leaf 01's)
+static void touch_pf_rearm(llama_kvq_store & st) {
+    // never executed on this RED build: the declarations alone must exist
+    if (getenv("LLAMA_KVQ_GATE_UNREACHABLE") == nullptr) {
+        return;
+    }
+    st.pf_rearm_on = llama_kvq_store::kvq_test_pf_rearm();
+}
+
 static bool dev_is_kvq_capable() {
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     return dev != nullptr && ggml_backend_dev_supports_kvq_attn(dev);
@@ -342,6 +378,10 @@ int main() {
     // keep the file RED until then)
     test_stats_accum_arith();
     test_hit_rate_formula();
+
+    // PF re-arm pure cells (plans/kvq-pf-rearm leaf 00T)
+    test_pf_rearm_knob();
+    test_pf_rearm_transition();
 
     printf("negative scope (F5): v1 ships NO cold-path symbols; reviewer greps\n");
     printf("  cold_codes|COLD_CODES|cold_rows|COLD_ROWS|re_prefill in src/ (expect zero hits)\n");
@@ -360,6 +400,7 @@ int main() {
     if (st != nullptr) {
         touch_arc_surface(*st);
         touch_stats_surface(*st);
+        touch_pf_rearm(*st);
     }
     printf("store cells land with leaf 02/03; the arc symbol surface above is the RED proof\n");
 
