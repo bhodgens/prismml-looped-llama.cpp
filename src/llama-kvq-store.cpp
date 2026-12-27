@@ -477,6 +477,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     // arc v1: the kill-switch env, read once (never per poll)
     arc_on = getenv("LLAMA_KVQ_ARC") != nullptr;
     arc_state.resize(n_chunk);
+    arc_stats_m = {}; // SC3: the aggregate restarts with each enable
     arc_cfg = kvq_adaptive_cfg_parse(); // D6: class evidence read once
     nwk       = (bits_k*(int32_t) D + 31)/32;
     nwv       = (bits_v*(int32_t) D + 31)/32;
@@ -832,6 +833,15 @@ llama_kvq_store::~llama_kvq_store() {
             __func__, (long long) stat_pf_placed, (long long) stat_pf,
             (long long) stat_rows, (long long) stat_fit,
             (long long) stat_tile_rows, (long long) stat_tile_stale);
+    if (arc_on) {
+        // SC3 summary (C1): per-store aggregate, complete at destruction -
+        // the bench driver greps this at server shutdown per cell
+        LLAMA_LOG_INFO("kvq: arc stats pf=%lld/%lld miss=%lld/%lld adm=%lld/%lld ghost=%lld\n",
+                (long long) arc_stats_m.pf_fires, (long long) arc_stats_m.pf_rows,
+                (long long) arc_stats_m.miss_rows, (long long) arc_stats_m.req_rows,
+                (long long) arc_stats_m.admitted, (long long) arc_stats_m.denied,
+                (long long) arc_stats_m.ghost_bumps);
+    }
     LLAMA_LOG_INFO("%s: adaptive stats: chunks_refitted=%lld bms_gate_on=%lld bms_gate_off=%lld\n",
             __func__, (long long) stat_refit, (long long) stat_bms_on, (long long) stat_bms_off);
     // kvq auto bits (issue #83): the controller schedule of the session, one line
@@ -1821,10 +1831,23 @@ int32_t llama_kvq_store::arc_pick_victim(const int32_t * ridx, const uint64_t * 
 
 // D6: the hysteresis bar per chunk from the existing adaptive-bits position
 // classes (arc_cfg parsed once at init): the sink chunk (class 0) never
-// re-admits on ghost evidence, window/aged admit at >= 2. No new env.
+// re-admits on ghost evidence, window/aged admit at >= 2
 int32_t llama_kvq_store::arc_ghost_bar(int32_t chunk_idx) const {
     const int32_t cls = kvq_adaptive_class(chunk_idx, 0, n_chunk, arc_cfg);
     return cls == 0 ? 65535 : 2;
+}
+
+// SC3 gate helper (C1): exact integer sum of two partial stat blocks
+llama_kvq_store::kvq_arc_stats llama_kvq_store::kvq_test_arc_stats_accum(const kvq_arc_stats & a, const kvq_arc_stats & b) {
+    kvq_arc_stats s;
+    s.pf_fires    = a.pf_fires    + b.pf_fires;
+    s.pf_rows     = a.pf_rows     + b.pf_rows;
+    s.req_rows    = a.req_rows    + b.req_rows;
+    s.miss_rows   = a.miss_rows   + b.miss_rows;
+    s.admitted    = a.admitted    + b.admitted;
+    s.denied      = a.denied      + b.denied;
+    s.ghost_bumps = a.ghost_bumps + b.ghost_bumps;
+    return s;
 }
 
 // arc v1 admission filter (design 4.3): pass-through while the resident set
@@ -1917,6 +1940,10 @@ void llama_kvq_store::place(layer & l, layer_seq & q, int32_t g, uint32_t now) {
         ss[s] = in ? now : ss[s];
         n_free += !in;
     }
+    int64_t n_req = 0;
+    for (int64_t w = 0; w < n_bmw; ++w) {
+        n_req += kvq_popcount(rq[w]);
+    }
     std::fill(rq, rq + n_bmw, 0);
 
     const int64_t n_miss = (int64_t) l.miss.size();
@@ -1928,10 +1955,14 @@ void llama_kvq_store::place(layer & l, layer_seq & q, int32_t g, uint32_t now) {
     // ghost evidence - the hysteresis opens after a second denial)
     arc_overflow = n_admit < n_miss;
     int64_t admitted = 0;
+    int64_t denied   = 0;
+    int64_t bumps    = 0;
     for (int64_t k = 0; k < n_miss && admitted < n_admit; ++k) {
         const int32_t c = l.miss[(size_t) k]/n_crow;
         if (!arc_admit(c)) {
             arc_state.ghost_bump(c);
+            ++denied;
+            ++bumps;
             continue;
         }
         const int32_t s = arc_pick_victim(q.ridx.data() + o, l.arc_req.data(), ss,
@@ -1941,6 +1972,17 @@ void llama_kvq_store::place(layer & l, layer_seq & q, int32_t g, uint32_t now) {
         l.assign(q, g, s, l.miss[k], cap_tot, n_bmw);
         ++admitted;
     }
+    // SC3 stats (arc-on only): req/miss/pf partition this placement's rows -
+    // pf_rows = req - miss (served from resident slots, no fetch), so
+    // pf_rows + miss_rows == req_rows holds exactly. admitted/denied are the
+    // admission-filter outcomes over the miss set. fires = arc-on placements.
+    arc_stats_m.pf_fires   += 1;
+    arc_stats_m.req_rows   += n_req;
+    arc_stats_m.miss_rows  += n_miss;
+    arc_stats_m.pf_rows    += n_req - n_miss;
+    arc_stats_m.admitted   += admitted;
+    arc_stats_m.denied     += denied;
+    arc_stats_m.ghost_bumps += bumps;
 }
 
 // the plan of every stream of the ubatch, one after the other
