@@ -751,6 +751,14 @@ llama_build_and_test(test-kvq-autobits.cpp
     LABEL kvq LINK ggml)
 target_include_directories(test-kvq-autobits PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
+# plans/sparse-prefill leaf 01: the Quest page scorer - bound factorization vs
+# brute force, selection coverage of the true top by attention score, the first
+# page and the neighbor window boundaries, the short-selection edge, the head
+# sum and the GQA grouping. CPU-only.
+llama_build_and_test(test-quest-scorer.cpp ../src/llama-quest-scorer.cpp
+    LABEL sparse LINK ggml)
+target_include_directories(test-quest-scorer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+
 # issue #83: the CPU e2e cell - the real publish-fit path (kvq_test_fit_unit)
 # with the frob probe live, 3 publish events, decision lines captured
 llama_build_and_test(test-kvq-autobits-e2e.cpp ../src/llama-kvq-pool.cpp

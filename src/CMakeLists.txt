@@ -41,6 +41,7 @@ set(LLAMA_CORE_SOURCES
     llama-kvq-codec.cpp
     llama-kvq-store.cpp
     llama-kvq-pool.cpp
+    llama-quest-scorer.cpp
     llama-sampler.cpp
     llama-vocab.cpp
     unicode-data.cpp
