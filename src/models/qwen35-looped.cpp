@@ -175,6 +175,17 @@ void llama_model_qwen35_looped::load_arch_hparams(llama_model_loader & ml) {
     // gh #69: optional; absent key keeps the default-OFF T=1 identity
     ml.get_key<bool>("qwen35_looped.loop.coda_attach_at_t1", cfg.coda_attach_at_t1, false);
 
+    // sparse-prefill leaf 02: LLAMA_Q35_QUEST=1 sizes the Quest indexer
+    // (quest scorer head_dim, 64-cell pages) so the memory layer instantiates
+    // llama_memory_hybrid_idx. Zero keeps the dense hybrid (identity).
+    if (getenv("LLAMA_Q35_QUEST")) {
+        hparams.indexer_head_size = hparams.n_embd_head_k();
+        hparams.indexer_kpool     = 64;
+        hparams.indexer_kpool_row = 1; // per-token rows only, no pooled sidecar
+        LLAMA_LOG_INFO("%s: LLAMA_Q35_QUEST set, Quest indexer head_size %u kpool %u\n",
+                __func__, hparams.indexer_head_size, hparams.indexer_kpool);
+    }
+
     // n_layer_all here is still the physical block count (expansion below)
     const uint32_t n_phys = hparams.n_layer_all;
 

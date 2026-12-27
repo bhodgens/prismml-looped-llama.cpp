@@ -636,6 +636,15 @@ if (Python3_Interpreter_FOUND)
     add_dependencies(test-looped-sparse-smoke looped-lora-fixtures)
     set_tests_properties(test-looped-sparse-smoke PROPERTIES
         ENVIRONMENT "LLAMA_Q35_SPARSE_PREFILL=")
+
+    # plans/sparse-prefill leaf 02: hybrid_idx wiring smoke. Flag off keeps the
+    # dense hybrid, flag on instantiates llama_memory_hybrid_idx (the tiny
+    # looped fixture works: the wiring smoke decodes 64 tokens, no 8K ctx).
+    llama_build_and_test(test-looped-hybrid-idx-wiring.cpp LABEL behavior ARGS
+        "${CMAKE_CURRENT_BINARY_DIR}/tiny-looped.gguf")
+    add_dependencies(test-looped-hybrid-idx-wiring looped-lora-fixtures)
+    set_tests_properties(test-looped-hybrid-idx-wiring PROPERTIES
+        ENVIRONMENT "LLAMA_Q35_QUEST=")
 endif()
 
 # posmask leaf 00T test gate (plans/posmask/). Links the deliberately-red
