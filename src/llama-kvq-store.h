@@ -663,6 +663,17 @@ public:
         return n < 0 ? 1 : n;
     }
 
+    // LLAMA_KVQ_PF_REARM: getenv-presence knob (plans/kvq-pf-rearm), re-arms
+    // the packed decode graphs on the first publish. Unset -> no behavior change.
+    static inline bool kvq_test_pf_rearm() {
+        return getenv("LLAMA_KVQ_PF_REARM") != nullptr;
+    }
+
+    // re-arm fires only on the 0 -> >0 edge of n_coarse, once per session
+    static inline bool kvq_test_pf_rearm_transition(int32_t prev, int32_t now) {
+        return prev == 0 && now > 0;
+    }
+
     // ---- adaptive bits, fit-loop-only (issues #81 L1 + #82 L2; default OFF,
     // byte-identical codes when the knobs are unset) ----
 
@@ -1127,6 +1138,8 @@ public:
 
     // the pool of pages
     llama_kvq_pool & get_pool() const { return *pages; }
+
+    bool pf_rearm_on  = false; // LLAMA_KVQ_PF_REARM, read once at init (never per publish)
 
     // the pinned budget print (review-checklist requirement) and the OOM
     // degrade query: false after a refused enable / failed reserve
