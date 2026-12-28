@@ -1823,11 +1823,13 @@ int32_t llama_kvq_store::arc_pick_victim(const int32_t * ridx, const uint64_t * 
     uint32_t best_age = 0;
     for (int32_t s = n_sink; s < n_sink + cap; ++s) {
         const int32_t row = ridx[s];
-        if (row < 0 || kvq_bit(req, std::max(row, 0))) {
-            continue; // empty or requested this ubatch: never a victim (I2)
+        if (row >= 0 && kvq_bit(req, std::max(row, 0))) {
+            continue; // requested this ubatch: never a victim (I2);
+                      // an EMPTY slot is the ideal victim (first-fill):
+                      // nothing to drop, score 0, age max
         }
-        const float    score = score_chunk[row/n_crow];
-        const uint32_t age   = now - slot_stamp[s];
+        const float    score = row < 0 ? 0.0f : score_chunk[row/n_crow];
+        const uint32_t age   = row < 0 ? UINT32_MAX : now - slot_stamp[s];
         if (best < 0 || score < best_s || (score == best_s && age > best_age)) {
             best      = s;
             best_s    = score;
