@@ -124,7 +124,7 @@ Repo style per AGENTS.md. Env: LLAMA_KVQ_PF_REARM presence-check
 |-------|--------|------------|-------------|
 | 00T-test-gate | COMPLETE | 0 | commit 462102662a; RED proven (8 compile errors on frozen names); 20 existing checks byte-identical |
 | 01-pf-rearm | COMPLETE | 0 | commit 3d0ac90e01; single edge-gated bump in finish_publish; arc 26/0 + all suites green (lora cell child-reported as fail was transient: 8x green re-run incl. stash-verify); pf_rearm_on public for gate cell (documented) |
-| 02-bench-sc3-rerun | IN_PROGRESS | 0 | dispatched (wave 3, socrates) |
+| 02-bench-overflow-ladder | COMPLETE | 3 | run3 canaries PASS: re-arm fires (cap 8192, 1024 anchors); cap 128 anchors fire + stats show pf=4096/0 miss=127328/127328 adm=127328/0 denied=0 - SC3-VERDICT STOPPED-WITH-EVIDENCE #3 (design-level): (a) misses/place bounded by prefetch_n <= resident_cap (enable() enforces), eviction always covers -> admission filter unreachable; (b) tight-cap hit-rate 0 both arms (zero reuse within cap for the 128K decode request pattern) -> no policy can score >= 2x. Redesign = owner question: chunk-level admission at publish time, or workload with real locality |
 
 ## Execution Budgets
 
