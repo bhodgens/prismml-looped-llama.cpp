@@ -572,6 +572,14 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         buft = b;
         layer_of_il[l.il] = i;
     }
+    // gh #40: the pf target lookup reads the registered layers, ascending -
+    // the loopres rebranch (e0d4e81e7) dropped this fill, silently disabling
+    // the prefetch anchor (empty vector -> kvq_test_pf_target returns -1)
+    il_sorted.reserve(layers.size());
+    for (const auto & l : layers) {
+        il_sorted.push_back(l.il);
+    }
+    std::sort(il_sorted.begin(), il_sorted.end());
     G   = (int32_t) (layers[0].k_cache->ne[0]/D);
     dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
