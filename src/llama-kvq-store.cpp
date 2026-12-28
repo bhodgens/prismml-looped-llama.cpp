@@ -476,6 +476,7 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
     n_chunk   = (n_rows + n_chunk_rows - 1)/n_chunk_rows;
     // arc v1: the kill-switch env, read once (never per poll)
     arc_on = getenv("LLAMA_KVQ_ARC") != nullptr;
+    pf_rearm_on = kvq_test_pf_rearm(); // LLAMA_KVQ_PF_REARM, read once (never per publish)
     arc_state.resize(n_chunk);
     arc_stats_m = {}; // SC3: the aggregate restarts with each enable
     arc_cfg = kvq_adaptive_cfg_parse(); // D6: class evidence read once
@@ -2707,9 +2708,16 @@ void llama_kvq_store::publish_fit_range(int32_t nth, double * ph_acc, bool prof,
 // the coarse region moves to bound only here, after every section is on the device
 void llama_kvq_store::finish_publish(int32_t bound, int32_t n_chunks, const double * ph_acc,
         bool prof, double t0, int32_t nth) {
+    const int32_t prev_coarse = seqs[pub_seq].n_coarse;
     seqs[pub_seq].n_coarse = bound;
     stat_fit += n_chunks;
     residency = true;
+    // pf re-arm (plans/kvq-pf-rearm): the first publish arms the packed decode
+    // graphs; the bump is edge-gated, one per session, and knob-gated
+    if (pf_rearm_on && kvq_test_pf_rearm_transition(prev_coarse, (int32_t) seqs[pub_seq].n_coarse) && is_packed) {
+        epoch++;
+        LLAMA_LOG_INFO("kvq: pf re-arm: n_coarse 0 -> %d, graphs rebuild\n", (int) seqs[pub_seq].n_coarse);
+    }
     LLAMA_LOG_INFO("kvq: published %d chunk(s), n_coarse = %d of %d rows, %.1f ms (%.2f bits/row), fit on %d thread(s)\n",
             n_chunks, bound, n_rows_, 1e3*(kvq_now() - t0),
             (double) (auto_on ? fit_k + fit_v : params.bits_k + params.bits_v)*D/8.0, nth);
