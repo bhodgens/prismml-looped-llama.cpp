@@ -567,11 +567,24 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
             throw std::runtime_error("packed two-tier mode needs a q8_0 V cache");
         }
         const ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(l.k_cache->buffer);
-        if (buft != nullptr && b != buft) {
+        // gh #97: the fit is by physical device, not buffer-type identity - a single-device run can
+        // present different buffer types per layer (multi-buffer wrappers, extra bufts); true
+        // multi-device still refuses
+        ggml_backend_dev_t b_dev = ggml_backend_buft_get_device(b);
+        if (dev_kvq != nullptr && b_dev != dev_kvq) {
             throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
         }
+        if (buft != nullptr && b != buft) {
+            LLAMA_LOG_WARN("%s: kvq: layer %d cache buffer type %s (%s) differs from %s, same device - accepted\n",
+                    __func__, l.il, ggml_backend_buft_name(b),
+                    b_dev ? ggml_backend_dev_name(b_dev) : "?", ggml_backend_buft_name(buft));
+        }
+        dev_kvq = b_dev;
         buft = b;
         layer_of_il[l.il] = i;
+    }
+    if (dev_kvq != nullptr && dev != dev_kvq) {
+        throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
     }
     // gh #40: the pf target lookup reads the registered layers, ascending -
     // the loopres rebranch (e0d4e81e7) dropped this fill, silently disabling

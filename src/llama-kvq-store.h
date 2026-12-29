@@ -1247,6 +1247,7 @@ private:
     llama_kvq_params params;
 
     ggml_backend_buffer_type_t buft      = nullptr;
+    ggml_backend_dev_t      dev_kvq    = nullptr; // gh #97: the one physical device every layer must sit on
     ggml_backend_buffer_type_t buft_host = nullptr;
     ggml_backend_dev_t         dev       = nullptr;
 
