@@ -1,0 +1,118 @@
+SC3-VERDICT: STOPPED-WITH-EVIDENCE (#2)
+plan tree plans/kvq-pf-rearm, bench leaf 02, socrates RTX 3090 (sm_86), 2026-12-28
+Branch plan/kvq-pf-rearm tip 104a771c17 (leaf 01 re-arm verified live: strings
+'kvq: pf re-arm: n_coarse 0 -> %d, graphs rebuild' + leaf-arc-01 stats surface
+'kvq: arc stats pf=%lld/%lld ...' both present in
+arc-sc3-wt/build86-cuda128/bin/libllama.so; incremental build EXIT=0).
+
+CANARY: GREEN on the mechanism leaf 01 added, but the producer it feeds is dead.
+LLAMA_KVQ_PF_REARM=1 + LLAMA_KVQ_ARC=1, cap 512, 49,060-token prompt (6 chunk
+boundaries -> publishes): the fix-specific line FIRED exactly as designed -
+  'kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild'
+store enabled tier=host pages=17 device=CUDA0 (10384 MiB), prefill window = 1,
+zero 'no GPU-resident', arc graded residency enabled. The re-arm works; it did
+not change the outcome.
+
+WHY STILL STOPPED: pf_placed = 0 in EVERY cell (all 8 ladder arms, both
+rearm-off control and every rearm-on arm, all caps). Evidence:
+
+1. PER-CELL SHUTDOWN LINES (leaf-01-of-arc-sc3 surface, grepped at every
+   arc-on cell destruction): EVERY arc-on cell printed
+   kvq: arc stats pf=0/0 miss=0/0 adm=0/0 ghost=0 -> denied = 0 at ALL caps.
+   Every cell also printed (destructor): residency stats: pf_placed=0
+   pf_fires=0 pf_rows=0 chunks_fit=15 tile_rows=0 tile_stale=0.
+
+2. RUN_PREFETCH TRACE (the requested producer path audit): the producer is
+   never reached because the ANCHOR is never built. build_decode_graph
+   (llama-kvq-store.cpp:2801) calls
+     kvq_test_pf_target(il_sorted, il, params.lead)
+   -> std::lower_bound over 'il_sorted' = the ascending registered-kvq-layer
+   list. THE VECTOR IS EMPTY AT RUNTIME. Commit 903a12b20 (gh #40 retarget)
+   added the ctor fill:
+     il_sorted.reserve(ids.size());
+     for (const auto & l : layers) il_sorted.push_back(l.il);
+     std::sort(il_sorted.begin(), il_sorted.end());
+   Commit e0d4e81e7 ('wip(rebranch): loopres store union into looped-qwen35
+   post-merge build fixes', also in main) DELETED that block (alongside
+   dev_kvq cleanup) while keeping both the declaration (llama-kvq-store.h:1255)
+   and the consumer (store.cpp:2801). lower_bound over an empty vector returns
+   end() -> il_t = -1 -> layer_of_il lookup skipped -> the whole
+   KIND_PREFETCH anchor block never runs, gated or not. With no anchor:
+   no readback, no plan, no plan_stream, no place(), no miss set -> n_miss >
+   n_free can never be evaluated -> arc_overflow structurally unreachable.
+   stat_pf_placed has NO increment lines in any cell log (0 everywhere).
+   Zero 'kvq-dbg: pf placed' lines; all 32,800 copy-hit lines per cell are
+   kind 1 (KIND_JOIN). The re-arm's epoch bump is real (graphs rebuilt; the
+   log line proves the 0 -> >0 publish edge) but rebuilding an anchor-less
+   builder produces the same anchor-less graph.
+
+   NOTE: this is a REGRESSION, not a residual of the n_coarse=0 mechanism
+   leaf 01 fixed. Even at cap 8192 with the re-arm the anchor is absent;
+   kvq_test_pf_place is simply never called. git -S confirms the fill block
+   is present in 903a12b20, absent since e0d4e81e7.
+
+THE GRID (prompt_n=126060, decode 512, median of runs 1..3, run 0 warmup
+discarded, paired same-session, tier-2 K2V1, -fa on, -c 135000,
+LLAMA_LOOPED_PASSES=1, LLAMA_ATTN_POS_MASK_DISABLE=1, KVQ_PREFILL_WINDOW
+unset, threads 8, port 47835, CUDA_VISIBLE_DEVICES=0, GPU2 untouched;
+TEST_GEOM=8192,<cap>,<cap> at caps < 8192, symmetric across arms; rearm ON in
+all T3 cells per leaf; LLAMA_KVQ_PF_REARM=1 arm of T2 marked):
+
+cap    arm                   pp_med   tg_med   VRAM MiB  denied  pf_placed  'pf re-arm' line  stats line
+8192   arc-off rearm-OFF     381.49   43.86    10880     -       0          (none)            (none: arc-off)   [T2 control]
+8192   arc-off rearm-ON      381.82   42.96    10880     -       0          1                 (none: arc-off)   [T2 arm]
+512    arc-off               381.50   45.41    10394     -       0          1                 (none: arc-off)
+512    arc-on                381.25   45.39    10394     0       0          1                 pf=0/0 miss=0/0 adm=0/0 ghost=0
+256    arc-off               381.73   45.69    10378     -       0          1                 (none: arc-off)
+256    arc-on                381.85   45.46    10378     0       0          1                 pf=0/0 miss=0/0 adm=0/0 ghost=0
+128    arc-off               381.59   42.88    10372     -       0          1                 (none: arc-off)
+128    arc-on                381.51   45.63    10372     0       0          1                 pf=0/0 miss=0/0 adm=0/0 ghost=0
+
+T2 gh#40 PARITY ROW (cap 8192, arc-off, rearm OFF vs ON - the prefetch
+pipeline's own A/B):
+  pp: 381.49 -> 381.82 (+0.09%, noise) | tg: 43.86 -> 42.96 (-2.0%)
+  KIND_PREFETCH kvq-dbg lines: 0 in BOTH arms. The prefetch pipeline NEVER
+  ENGAGED in either arm - there is nothing to A/B; the row is the finding
+  (the rebranch dropped the producer's target list). Engagement proof sets are
+  otherwise byte-identical (32,800 copy hits, 2,050 packed-attn, 15 publishes,
+  0 no-GPU-resident, 0 refused). The -2.0% tg delta is within the run spread
+  observed inside cells (e.g. c128-arc-off 42.6-45.8) and is NOT attributable
+  to prefetch work: no prefetch ran. No parity claim is made.
+
+T3 SC3 HIT-RATE MULTIPLES: NOT SCOREABLE. Vacuity rule (denied > 0 AND
+pf_placed > 0) fails BOTH prongs in every arc-on cell: denied = 0 AND
+pf_placed = 0 at ALL caps with rearm ON. hit_rate = (req - miss)/req is 0/0.
+No >= 2x claim is made or implied. Per the leaf: STOPPED-#2.
+
+SC1' DECODE PARITY at same cap (arc-on tg_med >= arc-off tg_med), reported not
+scored (vacuity): 512: 45.39 vs 45.41 (-0.04%, noise); 256: 45.46 vs 45.69
+(-0.5%, noise); 128: 45.63 vs 42.88 (+6.4%, driven by the arc-off median
+sitting on a low run). Absolute tg ~45.4-45.7 at tight caps, NOT the 39.6
+gate - expected, not a gate.
+
+SC4' COMPARABILITY (rearm-off arc-off at 8192 vs the arc-sc3 baseline row):
+PASS. pp 381.49 vs 381.76, tg 43.86 vs 43.57 (run noise); engagement proof
+byte-identical to the arc-sc3 8192 rows (32,800 / 2,050 / 15 / 0 / 0). The
+protocol reproduces the baseline run-for-run.
+
+FIX REQUIRED BEFORE ANY RE-RUN (one-line, owner ruling): restore the
+il_sorted ctor fill in llama_kvq_store.cpp after the layer_of_il loop
+(reserve + push_back + sort from 903a12b20), which rebranch e0d4e81e7
+dropped. Leaf 01's re-arm can then be re-benched with the anchor actually
+buildable. This bench made NO engine changes (leaf rule: no code, no commit).
+
+CLEANUP PROOF: post-run pgrep -ax llama-server = empty; the canary server was
+killed before the ladder (port 47835 verified free); ladder driver exited
+(DONE). GPU0 1 MiB, GPU1 0 MiB, GPU2 9 MiB (untouched). Load < 2 pre-cell
+throughout (build tail 5.7 decaying before cell 1; run 0 warmups discarded).
+Nothing committed. Baseline dirs kvq-ladder/{VERDICT.txt,pipeline,arc-v1,arc-sc3}
+untouched (read-only). Artifacts: /home/caimlas/kvq-ladder/pf-rearm/
+{results.json, BENCH-VERDICT.txt, pf_rearm_ladder.py, canary.sh,
+canary-server.log, ladder.log, c<cell>-server.log x8}.
+
+Deviations from leaf protocol:
+  1. Prompt tokens 126060 vs the 127561 nominal - identical filler-trim choice
+     as the arc-sc3 run, required to fit -c 135000 with decode 512; identical
+     across every cell, so pairs and multiples remain valid.
+  2. No other deviations. TEST_GEOM knob, port, threads, env knobs all match
+     the arc-sc3 protocol; port 47835 per assignment.

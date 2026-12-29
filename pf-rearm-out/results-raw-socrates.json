@@ -1,0 +1,451 @@
+{
+ "c8192-arc-off-rearm-off": {
+  "name": "c8192-arc-off-rearm-off",
+  "cap": 8192,
+  "arc": "off",
+  "rearm": "off",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 141.33089999029417,
+    "tg_tps": 42.6788735483441,
+    "wall": 904.1
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.5948006700388,
+    "tg_tps": 43.85972441330108,
+    "wall": 342.2
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.4851257100466,
+    "tg_tps": 42.031200969596476,
+    "wall": 342.8
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.29936818821733,
+    "tg_tps": 44.047600371206634,
+    "wall": 342.4
+   }
+  ],
+  "median_pp_tok_s": 381.4851257100466,
+  "median_tg_tok_s": 43.85972441330108,
+  "steady_tg_tok_s": 44.047600371206634,
+  "vram_mib": "10880",
+  "memavail_kib": "24367532",
+  "arc_stats_line": null,
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 0,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c8192-arc-off-rearm-on": {
+  "name": "c8192-arc-off-rearm-on",
+  "cap": 8192,
+  "arc": "off",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 143.51112256452672,
+    "tg_tps": 43.88348393984717,
+    "wall": 890.3
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.93616457831115,
+    "tg_tps": 41.98831689461968,
+    "wall": 342.4
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.7892812401858,
+    "tg_tps": 43.898122337280356,
+    "wall": 342.0
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.8216129424333,
+    "tg_tps": 42.95977191471703,
+    "wall": 342.2
+   }
+  ],
+  "median_pp_tok_s": 381.8216129424333,
+  "median_tg_tok_s": 42.95977191471703,
+  "steady_tg_tok_s": 42.95977191471703,
+  "vram_mib": "10880",
+  "memavail_kib": "24355200",
+  "arc_stats_line": null,
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 0,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c512-arc-off": {
+  "name": "c512-arc-off",
+  "cap": 512,
+  "arc": "off",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 145.3095141814772,
+    "tg_tps": 44.6796425908387,
+    "wall": 879.1
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.60620205797744,
+    "tg_tps": 45.41351090164216,
+    "wall": 341.8
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.42737464085695,
+    "tg_tps": 43.280257282919656,
+    "wall": 342.5
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.4981461251024,
+    "tg_tps": 45.485635262529556,
+    "wall": 341.9
+   }
+  ],
+  "median_pp_tok_s": 381.4981461251024,
+  "median_tg_tok_s": 45.41351090164216,
+  "steady_tg_tok_s": 45.485635262529556,
+  "vram_mib": "10394",
+  "memavail_kib": "24798624",
+  "arc_stats_line": null,
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 0,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c512-arc-on": {
+  "name": "c512-arc-on",
+  "cap": 512,
+  "arc": "on",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 144.99601832606123,
+    "tg_tps": 45.01792920520978,
+    "wall": 881.0
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.24832041379074,
+    "tg_tps": 45.700332101004356,
+    "wall": 342.0
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.2148798685345,
+    "tg_tps": 42.86179210940409,
+    "wall": 342.8
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.4312686406718,
+    "tg_tps": 45.39342060122208,
+    "wall": 342.0
+   }
+  ],
+  "median_pp_tok_s": 381.24832041379074,
+  "median_tg_tok_s": 45.39342060122208,
+  "steady_tg_tok_s": 45.39342060122208,
+  "vram_mib": "10394",
+  "memavail_kib": "24779156",
+  "arc_stats_line": "kvq: arc stats pf=0/0 miss=0/0 adm=0/0 ghost=0",
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "arc_enabled": "kvq: arc graded residency enabled",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 1,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c256-arc-off": {
+  "name": "c256-arc-off",
+  "cap": 256,
+  "arc": "off",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 145.86233221268537,
+    "tg_tps": 44.027520388145234,
+    "wall": 876.0
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.7367150308653,
+    "tg_tps": 45.68989188484037,
+    "wall": 341.6
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.687859138686,
+    "tg_tps": 43.06218482862767,
+    "wall": 342.3
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.7319096798318,
+    "tg_tps": 45.76515988833301,
+    "wall": 341.6
+   }
+  ],
+  "median_pp_tok_s": 381.7319096798318,
+  "median_tg_tok_s": 45.68989188484037,
+  "steady_tg_tok_s": 45.76515988833301,
+  "vram_mib": "10378",
+  "memavail_kib": "24766548",
+  "arc_stats_line": null,
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 0,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c256-arc-on": {
+  "name": "c256-arc-on",
+  "cap": 256,
+  "arc": "on",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 146.01463106911967,
+    "tg_tps": 44.06653201222273,
+    "wall": 875.2
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.71976795108145,
+    "tg_tps": 45.47250875390288,
+    "wall": 341.7
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.85333591933,
+    "tg_tps": 42.80754498478196,
+    "wall": 342.2
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.8663155459513,
+    "tg_tps": 45.460421098724105,
+    "wall": 341.6
+   }
+  ],
+  "median_pp_tok_s": 381.85333591933,
+  "median_tg_tok_s": 45.460421098724105,
+  "steady_tg_tok_s": 45.460421098724105,
+  "vram_mib": "10378",
+  "memavail_kib": "24741172",
+  "arc_stats_line": "kvq: arc stats pf=0/0 miss=0/0 adm=0/0 ghost=0",
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "arc_enabled": "kvq: arc graded residency enabled",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 1,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c128-arc-off": {
+  "name": "c128-arc-off",
+  "cap": 128,
+  "arc": "off",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 145.94789307561894,
+    "tg_tps": 45.8320997084056,
+    "wall": 875.1
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.58994229168025,
+    "tg_tps": 42.628736490089985,
+    "wall": 342.5
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.18547594435705,
+    "tg_tps": 45.83190239437159,
+    "wall": 342.1
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.6681268414405,
+    "tg_tps": 42.87804485513388,
+    "wall": 342.4
+   }
+  ],
+  "median_pp_tok_s": 381.58994229168025,
+  "median_tg_tok_s": 42.87804485513388,
+  "steady_tg_tok_s": 42.87804485513388,
+  "vram_mib": "10372",
+  "memavail_kib": "24724048",
+  "arc_stats_line": null,
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 0,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ },
+ "c128-arc-on": {
+  "name": "c128-arc-on",
+  "cap": 128,
+  "arc": "on",
+  "rearm": "on",
+  "status": "ok",
+  "runs": [
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 145.82549887113123,
+    "tg_tps": 45.170012945495884,
+    "wall": 876.0
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.7688181568523,
+    "tg_tps": 45.6342450091005,
+    "wall": 341.6
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.5146012849948,
+    "tg_tps": 42.96253860007535,
+    "wall": 342.5
+   },
+   {
+    "prompt_n": 126060,
+    "pred_n": 512,
+    "pp_tps": 381.1667463913735,
+    "tg_tps": 45.84801374471413,
+    "wall": 342.1
+   }
+  ],
+  "median_pp_tok_s": 381.5146012849948,
+  "median_tg_tok_s": 45.6342450091005,
+  "steady_tg_tok_s": 45.84801374471413,
+  "vram_mib": "10372",
+  "memavail_kib": "24688168",
+  "arc_stats_line": "kvq: arc stats pf=0/0 miss=0/0 adm=0/0 ghost=0",
+  "engagement_proof": {
+   "store_enabled": "kvq_store_init: kvq: store enabled, tier=host, pages=17, device=CUDA0",
+   "prefill_window": "kvq: prefill window = 1",
+   "arc_enabled": "kvq: arc graded residency enabled",
+   "pf_rearm_lines": 1,
+   "pf_rearm_example": "kvq: pf re-arm: n_coarse 0 -> 8192, graphs rebuild",
+   "no_gpu_resident_lines": 0,
+   "refused_lines": 0,
+   "packed_attn_lines": 2050,
+   "arc_log_lines": 1,
+   "copy_hit_lines": 32800,
+   "pf_anchor_lines": 0,
+   "stat_pf_placed_last": null
+  }
+ }
+}

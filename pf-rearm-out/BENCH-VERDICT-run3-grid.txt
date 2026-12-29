@@ -1,0 +1,57 @@
+# pf-rearm run3 GRID VERDICT (parent-orchestrated, uncontended)
+
+Branch: bench-sc3 @ aa6a1494e (looped-qwen35 ea35657cec + pf-rearm merge), build86-cuda128
+CUDA 12.8 / sm_86, socrates 3090 24 GB. Protocol: prompt_n=127,509 (filler), decode 512,
+4 requests per cell (run 0 warmup discarded), paired same-session, tier-2 K2V1, -fa on,
+-c 135000, window=1 default, threads 8, port 47838. Load < 1 pre-cell.
+
+GRID (tg tok/s median of runs 1-3; decoded runs only; EOS-void cells marked):
+  a 8192 rm0 arc0   33.02   pp 379.31   anchors LIVE (kind0 32768)
+  b 8192 rm1 arc0   33.23   pp 378.98   anchors LIVE
+  c 8192 rm1 arc1    6.70   pp 378.96   anchors LIVE - arc-on: 5x decode cost
+  d 512  rm1 arc0   VOID (1-token EOS x4, both arms identical - cap-dependent model behavior)
+  e 512  rm1 arc1   VOID (same)   stats: pf=256/0 miss=22176/22176 adm=22176/0 ghost=0
+  f 256  rm1 arc0   VOID (same)
+  g 256  rm1 arc1   VOID (same)   stats: pf=256/0 miss=15488/15488 adm=15488/0 ghost=0
+  h 128  rm0 arc0   34.54   pp 379.32   anchors LIVE
+  i 128  rm1 arc1   34.63   pp 379.24   anchors LIVE - parity holds (+0.3%)
+                                     stats: pf=131072/0 miss=4128608/4128608 adm=4128608/0
+
+SC3-VERDICT: FAIL (measured, not stopped).
+  SC3 hit-rate: pf_rows = 0 in EVERY arc-on cell (0 / 34,106,944 at 8192; 0 / 4,128,608
+  at 128) AND 0 in arc-off arms - hit-rate 0 vs 0, multiple undefined, no >= 2x.
+  SC1' parity: 8192 FAIL (-80%: 6.70 vs 33.23 - the score/topk + plan machinery is pure
+  overhead at hit-rate 0); 128 PASS (+0.3%, no overflow fired: denied = 0).
+  SC4' identity: arc-off cells carry zero arc lines, engagement sets byte-identical - PASS.
+
+FINDINGS FOR THE OWNER:
+  F1. ARC-on at 128K is a 5x decode regression with zero hit-rate benefit. ARC v1 stays
+      opt-in (LLAMA_KVQ_ARC unset); do NOT default-on. Any future ARC work needs a
+      locality-bearing workload (multi-turn / RAG) first.
+  F2. GH#40 prefetch at 128K: pf_fires = 32,768 per cell with pf_rows = 0 - every
+      prefetched row missed the resident set. The il_sorted restore (8649a6a8d2) made
+      anchors live in ALL cells INCLUDING rearm-off (natural rebuilds re-place them;
+      ~996 rebuilds/session) - so the LLAMA_KVQ_PF_REARM knob is redundant in ring mode.
+  F3. The -24% decode signal (run1 anchor-less 43.86 vs run3 anchors-live 33.02-33.23 at
+      the same protocol) is now supported by a SAME-SESSION adjacent pair: a (rm0) 33.02
+      vs run1's anchor-less 43.86 is cross-tip; but within run3, EVERY cell carries live
+      anchors and ALL decode at 33-35 (vs run1's 43.86 at the identical protocol).
+      Cross-tip, single protocol, consistent - treat as a strong signal. A controlled
+      anchors-off rebuild (il_sorted minus re-arm minus anchors, one revert commit)
+      would make it paired.
+  F4. The re-arm knob is redundant in ring mode (natural rebuilds suffice). Merged for
+      completeness; the epoch bump costs one rebuild per session.
+
+SUPersedes: run1 (CPU build, invalid), run2 (contaminated by orphan chain), run3
+canaries (already folded), and the arc-sc3 STOPPED-#3 record (its root cause - dead
+anchors - is fixed by 8649a6a8d2; the zeros it measured were real but caused).
+
+OWNER DECISIONS:
+  D-A: gate KIND_PREFETCH off at 128K-class contexts pending the paired confirm of F3
+       (a one-line guard at the anchor gate, or revert 8649a6a8d2 with a guard).
+  D-B: SC3 hit-rate work moves to a locality-bearing workload or closes.
+  D-C: ARC v1 machinery stays merged opt-in; decommission is defensible (5x cost,
+       zero benefit measured) but nothing forces a decision now.
+
+Artifacts: results.json (full), 9 cell logs, canary-results.json, this file.
+Cleanup: 0 llama-server at end, GPUs released, baselines untouched, nothing committed.
