@@ -583,7 +583,15 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         buft = b;
         layer_of_il[l.il] = i;
     }
-    if (dev_kvq != nullptr && dev != dev_kvq) {
+    G   = (int32_t) (layers[0].k_cache->ne[0]/D);
+    dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
+        throw std::runtime_error("packed two-tier mode needs the attention cache on a GPU");
+    }
+    // gh #97: the decode-side device fit must match the layer-side device, checked
+    // AFTER dev is assigned (the gh #97 restore initially checked before, with dev
+    // still nullptr - every tier-2 launch refused and silently ran dense)
+    if (dev != dev_kvq) {
         throw std::runtime_error("packed two-tier mode needs all attention layers on one device");
     }
     // gh #40: the pf target lookup reads the registered layers, ascending -
@@ -594,11 +602,6 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         il_sorted.push_back(l.il);
     }
     std::sort(il_sorted.begin(), il_sorted.end());
-    G   = (int32_t) (layers[0].k_cache->ne[0]/D);
-    dev = ggml_backend_buft_get_device(buft);
-    if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
-        throw std::runtime_error("packed two-tier mode needs the attention cache on a GPU");
-    }
     buft_host = ggml_backend_dev_host_buffer_type(dev);
     if (buft_host == nullptr) {
         buft_host = ggml_backend_cpu_buffer_type();
