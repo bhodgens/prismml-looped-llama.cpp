@@ -1,7 +1,7 @@
 // kvq arc v1 test gate (plans/kvq-followups/04-arc-v1/01T-test-gate.md).
 //
 // Encodes the ARC v1 contracts CB1/CB2 before any implementation exists:
-//   F3: LLAMA_KVQ_ARC unset -> arc_enabled() == false, placement identical
+//   RETIRED (2026-12-29, owner ruling): arc_on is hard-false at the ctor - the env cannot activate the policy. F3 identity is now trivially permanent.
 //       to today (identity parity on the shared LRU core)
 //   F4: env-on policy behavior: victim ranking (score-then-LRU, sinks/trash/
 //       req rows excluded), admission filter with ghost-hit hysteresis,

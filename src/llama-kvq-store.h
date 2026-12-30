@@ -976,8 +976,12 @@ public:
     // gh #40: the fetch of the next kvq layer at or past il + lead places at il,
     // once armed. lead is a minimum distance: on hybrid models the next kvq
     // layer can sit farther ahead than il + lead.
+    // RETIRED (2026-12-29, D-A ruling): measured -11..-12% decode at 8-32K,
+    // -24% at 128K, pf_rows = 0 everywhere (zero reuse at every length).
+    // The gate is hard-off; the machinery stays for the diagnostic counters.
     static bool kvq_test_pf_place(int32_t il, int32_t il_t, int32_t lead, int32_t state) {
-        return state >= 1 && il_t >= il + lead;
+        (void) il; (void) il_t; (void) lead; (void) state;
+        return false;
     }
 
     // the prefetch target for layer il: the first kvq layer at or past il + lead.

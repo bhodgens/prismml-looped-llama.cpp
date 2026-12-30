@@ -474,9 +474,14 @@ llama_kvq_store::llama_kvq_store(const llama_kv_cache & kv, int64_t head_dim, in
         }
     }
     n_chunk   = (n_rows + n_chunk_rows - 1)/n_chunk_rows;
-    // arc v1: the kill-switch env, read once (never per poll)
-    arc_on = getenv("LLAMA_KVQ_ARC") != nullptr;
-    pf_rearm_on = kvq_test_pf_rearm(); // LLAMA_KVQ_PF_REARM, read once (never per publish)
+    // arc v1 (plans/kvq-arc-sc3 + kvq-pf-rearm): RETIRED (owner ruling, 2026-12-29).
+    // arc-on measured -80% decode at 8192 (6.70 vs 33.23 tok/s) with hit-rate 0 in
+    // every workload class (single-prompt AND multi-turn locality), denied=0 at every
+    // cap - the admission filter has no firing condition in this architecture. The
+    // env is dead: arc_on is never set, so nothing can activate the policy even if
+    // it tries. The stats surface + the first-fill crash fix remain as diagnostics.
+    arc_on = false; // was: getenv("LLAMA_KVQ_ARC") != nullptr (retired)
+    pf_rearm_on = false; // was: kvq_test_pf_rearm() (retired with the pf gate)
     arc_state.resize(n_chunk);
     arc_stats_m = {}; // SC3: the aggregate restarts with each enable
     arc_cfg = kvq_adaptive_cfg_parse(); // D6: class evidence read once

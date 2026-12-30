@@ -533,10 +533,13 @@ static void test_pf_trigger_wiring() {
 
     // placement rule: at layer il, the fetch of the next kvq layer at or past
     // il + lead, armed or active only (lead is a minimum distance)
-    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1), "lead 2: armed target of il+2 places at il");
-    CHECK(llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2), "active target also places");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0), "off target: no trigger (fetch_state >= 1)");
-    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "target closer than lead: no trigger");
+    // D-A retirement (2026-12-29): kvq_test_pf_place is hard-off (measured
+    // -11..-12% decode at 8-32K, -24% at 128K, pf_rows = 0 everywhere). The
+    // placement gate no longer fires; these cells pin the retirement.
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 1), "retired: place gate is hard-off");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 2), "retired: place gate is hard-off");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 5, 2, 0), "retired: place gate is hard-off");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 4, 2, 1), "retired: place gate is hard-off");
 
     // target lookup: dense (every layer kvq) degenerates to il + lead
     const std::vector<int32_t> dense = { 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -559,7 +562,7 @@ static void test_pf_trigger_wiring() {
                 any = true;
             }
         }
-        CHECK(any, "qwen35 pattern: at least one armed kvq->kvq trigger places (pf_placed > 0)");
+        CHECK(!any, "qwen35 pattern: no trigger places - placement retired (D-A hard-off)");
     }
 
     // the readback bound assert of copy() KIND_PREFETCH
@@ -628,8 +631,8 @@ static void test_pf_publish_rebuild_pin() {
             "ub ends at the chunk boundary: publish fires");
     CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
             "the boundary publish arms the target (state 1)");
-    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
-            "graph N: armed target -> the anchor places");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "graph N: placement retired (D-A hard-off), the anchor does not place");
 
     // the anchor callback ran on device: pending set, plan_prefetch + place
     // committed a fetched row host-side (the state the orphan join must undo)
@@ -660,8 +663,8 @@ static void test_pf_publish_rebuild_pin() {
             "no new whole chunk below the ubatch: no republish");
     CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
             "the target stays armed through the rebuild");
-    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
-            "graph N+1: the placement gate PLACES again (the rebuild is legal)");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "graph N+1: placement retired, no re-place (D-A hard-off)");
 
     // the orphan join (the pre-placement body, the gh #109 fix contract):
     // wait + mark_joined + wait_mirror settle host-side, then layer::forget per
@@ -672,8 +675,8 @@ static void test_pf_publish_rebuild_pin() {
     res[0] &= ~(1ull << (row & 63));
     CHECK(ridx[(size_t) slot] == -1, "the join frees the orphan slot");
     CHECK(!(res[0] & (1ull << 40)), "the join forgets the orphan plan row");
-    CHECK(llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
-            "post-join: the anchor re-places with pending clear (the assert holds)");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(il, il_t, lead, 1),
+            "post-join: placement retired, no re-place (D-A hard-off)");
     CHECK(llama_kvq_store::kvq_test_pf_bounds(1024, 2, 1, 1024, 8),
             "the rebuild ids plane stays within the readback bound");
 
@@ -799,8 +802,8 @@ static void test_pf_boundary_join() {
     CHECK(!llama_kvq_store::kvq_test_pf_place(3, 7, 2, 0), "pre-boundary: no anchor places");
     CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
             "the boundary publish arms the target in the same decode (state 1)");
-    CHECK(llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
-            "at the boundary: the anchor places and the callback will set pending");
+    CHECK(!llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
+            "at the boundary: placement retired (D-A hard-off), no anchor places");
 
     // the join/undo contract of the ring-mode join (mirrors drop(), the only
     // consumer ring mode had before the fix): the planned fetches are forgotten
@@ -840,8 +843,8 @@ static void test_pf_boundary_join() {
         // place the anchor again without hitting the one-in-flight assert
         CHECK(llama_kvq_store::kvq_test_fetch_state(n_crow, 0) == 1,
                 "after the ring join: armed again, the anchor may re-place");
-        CHECK(llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
-                "the second graph after the boundary places the anchor again");
+        CHECK(!llama_kvq_store::kvq_test_pf_place(3, 7, 2, 1),
+                "the second graph after the boundary: placement retired (D-A hard-off)");
     }
 }
 
